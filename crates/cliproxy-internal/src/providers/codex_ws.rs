@@ -1304,6 +1304,7 @@ fn turn_error(lost: &ExecError) -> ExecError {
         ExecError {
             diagnostic: lost.diagnostic.clone(),
             sourced: None,
+            renewal_rejection: None,
             ..message_too_big()
         }
     } else {

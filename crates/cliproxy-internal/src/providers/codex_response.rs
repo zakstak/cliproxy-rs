@@ -310,6 +310,7 @@ pub(crate) fn status_error_raw(code: u16, message: &str, headers: HeaderMap, mod
         addon: None,
         diagnostic: None,
         sourced: None,
+        renewal_rejection: None,
     }
 }
 

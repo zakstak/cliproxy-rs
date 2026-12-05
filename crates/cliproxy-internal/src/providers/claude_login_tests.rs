@@ -579,3 +579,22 @@ async fn managed_login_hands_out_a_256_bit_state_and_the_console_scope() {
     assert_eq!(bodies[0]["code"], "fake-code");
     assert!(bodies[0].get("scope").is_none(), "no scope on the code exchange");
 }
+
+#[test]
+fn relogin_clears_account_hold_but_preserves_manual_disablement() {
+    for (reason, expected_disabled) in [(Some("account_on_hold"), None), (None, Some(&Value::Bool(true)))] {
+        let mut existing = json!({"type":"claude","disabled":true,"note":"keep me","refresh_token":"old-fake"})
+            .as_object()
+            .unwrap()
+            .clone();
+        if let Some(reason) = reason {
+            existing.insert("disabled_reason".into(), reason.into());
+        }
+        let mut target = BTreeMap::from([("refresh_token".into(), Value::from("new-fake"))]);
+        merge_existing(&mut target, &existing);
+        assert_eq!(target.get("disabled"), expected_disabled);
+        assert!(!target.contains_key("disabled_reason"));
+        assert_eq!(target["note"], "keep me");
+        assert_eq!(target["refresh_token"], "new-fake");
+    }
+}

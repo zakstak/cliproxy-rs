@@ -317,6 +317,73 @@ async fn a_refused_refresh_keeps_only_a_known_error_code() {
 }
 
 #[tokio::test]
+async fn terminal_refresh_rejection_is_typed_and_does_not_expose_raw_provider_details() {
+    use crate::execution::RenewalRejection::{AccountOnHold, RefreshTokenExpired};
+    for (status, body, expected) in [
+        (
+            400,
+            r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#,
+            Some(RefreshTokenExpired),
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant","error_description":"account_on_hold","error_uri":"https://claude.ai/restricted?ref=PRIVATE"}"#,
+            Some(AccountOnHold),
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant","error_uri":"https://claude.ai/restricted/appeal?ref=PRIVATE"}"#,
+            Some(AccountOnHold),
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant","error_uri":"https://claude.ai.evil.test/restricted?ref=PRIVATE"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant","error_uri":"https://claude.ai:444/restricted?ref=PRIVATE"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant","error_uri":"https://claude.ai/restricted-other?ref=PRIVATE"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_request","error_description":"account_on_hold"}"#,
+            None,
+        ),
+        (
+            403,
+            r#"{"error":"invalid_grant","error_description":"account_on_hold"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant","error_description":"PRIVATE account_on_hold"}"#,
+            None,
+        ),
+        (400, r#"account_on_hold"#, None),
+    ] {
+        let raw = format!(
+            "HTTP/1.1 {status} Rejected\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let error = refresh_against_raw(Box::leak(raw.into_bytes().into_boxed_slice())).await;
+        assert_eq!(error.renewal_rejection, expected, "{body}");
+        if let Some(reason) = expected {
+            assert_eq!(
+                error.body,
+                format!("Claude OAuth acquisition failed: {}", reason.code())
+            );
+        }
+        assert!(!format!("{error:?}").contains("PRIVATE"));
+    }
+}
+
+#[tokio::test]
 async fn a_canceled_caller_stops_retrying() {
     let mock = Arc::new(Mock {
         token_statuses: Mutex::new([503].into()),

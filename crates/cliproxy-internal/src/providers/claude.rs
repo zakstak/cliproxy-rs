@@ -840,6 +840,7 @@ fn upstream_error(
             addon: None,
             diagnostic: None,
             sourced: None,
+            renewal_rejection: None,
         };
     }
     let error = ExecError {
@@ -858,6 +859,7 @@ fn upstream_error(
         addon: None,
         diagnostic: None,
         sourced: None,
+        renewal_rejection: None,
     };
     quota::classify(error, model_level_cooling)
 }

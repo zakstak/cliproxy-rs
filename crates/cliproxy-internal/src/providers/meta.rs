@@ -598,6 +598,7 @@ fn upstream_error(status: u16, body: &[u8]) -> ExecError {
         addon: None,
         diagnostic: None,
         sourced: None,
+        renewal_rejection: None,
     }
 }
 
