@@ -717,7 +717,7 @@ enum Upstream {
 }
 
 /// An error contributes only its [`ExecError::addon`] (Go `executionErrorMessage` reads
-/// `Headers()`); speech errors, like most, carry none.
+/// `Headers()`, through a Home round marker too); speech errors, like most, carry none.
 fn upstream_headers(cfg: &Config, result: &Result<Done, Failure>) -> Option<Upstream> {
     if !respond::passthrough_headers(cfg) {
         return None;
@@ -727,6 +727,13 @@ fn upstream_headers(cfg: &Config, result: &Result<Done, Failure>) -> Option<Upst
             Some(Upstream::Success(respond::filter_upstream_headers(headers)))
         }
         Err(Failure::Exec(error)) if !error.direct => error.addon.as_deref().cloned().map(Upstream::Error),
+        // The marker's trusted `Retry-After` outranks the addon's (Go
+        // `HasTrustedRetryDeadline`).
+        Err(Failure::Remote { error, .. }) if !error.direct => error.addon.as_deref().map(|addon| {
+            let mut addon = addon.clone();
+            addon.remove(axum::http::header::RETRY_AFTER);
+            Upstream::Error(addon)
+        }),
         Err(_) => None,
     }
 }
@@ -2661,6 +2668,34 @@ mod tests {
         assert_eq!(response.status().as_u16(), 429);
         assert_eq!(response.headers()["content-type"], "text/plain");
         assert!(response.headers().get("retry-after").is_none());
+    }
+
+    /// #265: an upstream error a Home round marker wraps keeps its passthrough headers,
+    /// except a `Retry-After`, which stays the marker's trusted one.
+    #[test]
+    fn a_home_round_marker_keeps_the_error_addon_but_its_own_retry_after() {
+        let mut error = ExecError::local(429, crate::execution::FailureScope::Model, "limited");
+        let mut addon = HeaderMap::new();
+        addon.insert("anthropic-ratelimit-requests-remaining", "0".parse().unwrap());
+        addon.insert(axum::http::header::RETRY_AFTER, "7200".parse().unwrap());
+        error.addon = Some(Box::new(addon));
+        let failure = Err(Failure::Remote {
+            error,
+            retry_after: Some(2),
+        });
+        let on = Config::parse("requests:\n  passthrough-headers: true\n").unwrap();
+        let Some(Upstream::Error(headers)) = upstream_headers(&on, &failure) else {
+            panic!("the addon is lost under the marker");
+        };
+        assert_eq!(headers["anthropic-ratelimit-requests-remaining"], "0");
+        assert!(!headers.contains_key(axum::http::header::RETRY_AFTER));
+        let off = Config::parse("requests:\n  passthrough-headers: false\n").unwrap();
+        assert!(upstream_headers(&off, &failure).is_none());
+        let Err(failure) = &failure else { unreachable!() };
+        let mut response = crate::gateway::errors::claude(failure);
+        respond::write_error_headers(response.headers_mut(), &headers);
+        assert_eq!(response.headers()["retry-after"], "2");
+        assert_eq!(response.headers()["anthropic-ratelimit-requests-remaining"], "0");
     }
 
     /// A stream's usage record publishes once its upstream stream is gone, so it has the
