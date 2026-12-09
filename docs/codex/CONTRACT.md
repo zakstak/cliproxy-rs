@@ -1432,7 +1432,13 @@ A token count reads the body the request would send: the client's own bytes for 
 Responses client, after the [request boundary](#request-boundary), or the strict
 conversion. No Codex-client rewrite, default or payload
 rule changes it. The response carries `x-cliproxy-token-count: local-estimate`, because
-the number is this proxy's tokenizer estimate, not provider usage.
+the number is this proxy's tokenizer estimate, not provider usage. The estimate uses
+`o200k_base` for `gpt-6`, `gpt-6.N` and `gpt-6-*` models and for models whose names
+start with `gpt-5`, `gpt-4.1` or `gpt-4o`, and `cl100k_base` for every other model. OpenAI's
+`tiktoken` maps GPT-5 to `o200k_base`. Unknown: GPT-6's tokenizer, which neither
+`tiktoken` 0.14.0 nor OpenAI's model pages name; GPT-6 reuses GPT-5's encoding as an
+estimate. Test: `codex_tokens_tests.rs`
+`gpt6_token_estimates_use_o200k_and_other_models_keep_their_family`.
 
 The Images API adapter has two paths. Neither runs payload rules or input-ID rewrites,
 and neither synthesizes a prompt-cache key. Both read the client's JSON through the

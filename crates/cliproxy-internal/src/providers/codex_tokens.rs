@@ -9,14 +9,26 @@ use crate::text::trim_space;
 
 use crate::providers::tokenizer::{Encoding, encoder};
 
-/// `tokenizerForCodexModel`: o200k for GPT-5, GPT-4.1 and GPT-4o, cl100k otherwise.
+/// `tokenizerForCodexModel`: o200k for GPT-6, GPT-5, GPT-4.1 and GPT-4o, cl100k
+/// otherwise.
 pub(crate) fn encoding_for_model(model: &str) -> Encoding {
     let model = model.trim().go_lower();
-    if ["gpt-5", "gpt-4.1", "gpt-4o"].iter().any(|p| model.starts_with(p)) {
+    if is_gpt6_family(&model) || ["gpt-5", "gpt-4.1", "gpt-4o"].iter().any(|p| model.starts_with(p)) {
         Encoding::O200kBase
     } else {
         Encoding::Cl100kBase
     }
+}
+
+/// `gpt-6`, a `gpt-6.N` version or a `gpt-6-name` variant; not `gpt-60` or `gpt-6x`.
+///
+/// ponytail: OpenAI publishes no GPT-6 tokenizer (tiktoken 0.14.0 maps GPT-5 to
+/// o200k_base and has no GPT-6 entry), so GPT-6 is estimated with GPT-5's o200k_base,
+/// as Go does since `fff7817b`. Switch when tiktoken or OpenAI names its encoding.
+fn is_gpt6_family(model: &str) -> bool {
+    model
+        .strip_prefix("gpt-6")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
 }
 
 /// `countCodexInputTokens`: instructions, message text, function calls and outputs, other
