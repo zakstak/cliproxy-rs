@@ -304,7 +304,6 @@ struct State {
     message_id: Vec<u8>,
     model: Vec<u8>,
     saw_tool_call: bool,
-    content_len: usize,
     tools: BTreeMap<i64, ToolCall>,
     text_started: bool,
     thinking_started: bool,
@@ -430,7 +429,6 @@ impl State {
                         Some(("delta.text", &text)),
                     ));
                 }
-                self.content_len += text.len();
             }
             let calls = delta.get("tool_calls");
             if calls.is_array() {
@@ -464,17 +462,12 @@ impl State {
         if has_usage {
             self.usage = usage_tokens(&usage);
         }
-        let trailing_usage = has_usage
-            && !root.get("choices.0").exists()
-            && (!self.finish_reason.is_empty()
-                || self.saw_tool_call
-                || self.text_started
-                || self.thinking_started
-                || self.content_len > 0
-                || !self.interleaved.is_empty());
-        // A finish_reason with preliminary usage does not end the message: authoritative
-        // counts (such as cached tokens) can arrive in the trailing usage-only chunk,
-        // and [DONE] ends it otherwise.
+        // Only a usage-only chunk after a finish_reason ends the message (Go b5978ab2).
+        // One before it reports usage so far, and content can still follow. A
+        // finish_reason with preliminary usage does not end the message either:
+        // authoritative counts (such as cached tokens) can arrive in the trailing
+        // usage-only chunk, and [DONE] ends it otherwise.
+        let trailing_usage = has_usage && !root.get("choices.0").exists() && !self.finish_reason.is_empty();
         if !self.delta_sent && trailing_usage {
             self.finalize_blocks(out);
             self.message_delta(out);

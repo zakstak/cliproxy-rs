@@ -149,6 +149,19 @@ fn data(body: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+/// The tool-call deltas of a Chat stream, in order.
+fn tool_deltas(body: &[u8]) -> Vec<Value> {
+    data(body)
+        .iter()
+        .flat_map(|c| {
+            c["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 fn schema() -> Value {
     json!({"type": "object", "properties": {
         "not[labels]": {"type": "string", "description": "Exclude labels"},
@@ -228,14 +241,13 @@ async fn translated_routes_rename_and_restore_rejected_property_keys() {
         let (sent, _) = last_sent(&up);
         assert_eq!(sent["properties"]["also"]["$ref"], "#/properties/not_labels_", "{sent}");
         let arguments = if stream {
-            data(&body)
+            // The renamed tool opens at once and gets its restored arguments in one
+            // delta at block stop (#240).
+            let deltas = tool_deltas(&body);
+            assert_eq!(deltas.len(), 2, "{deltas:?}");
+            assert_eq!(deltas[0]["function"]["arguments"], "");
+            deltas
                 .iter()
-                .flat_map(|c| {
-                    c["choices"][0]["delta"]["tool_calls"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                })
                 .filter_map(|c| c["function"]["arguments"].as_str().map(str::to_owned))
                 .collect::<String>()
         } else {
@@ -268,4 +280,40 @@ async fn native_messages_keep_the_clients_schema() {
     assert!(String::from_utf8_lossy(&body).contains("Property keys should match pattern"));
     let (sent, _) = last_sent(&up);
     assert_eq!(sent, schema(), "native schema reaches Claude unchanged");
+}
+
+/// A tool Claude accepts as declared streams its arguments to a Chat client fragment by
+/// fragment, after a delta that opens the call (#240).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_stream_forwards_argument_fragments_as_they_arrive() {
+    let dir = auth_dir("chat-fragments");
+    let up = Arc::new(Up::default());
+    let upstream_url = serve(axum::Router::new().fallback(upstream).with_state(up.clone())).await;
+    let url = proxy(&dir, &upstream_url).await;
+    let schema = json!({"type": "object", "properties": {
+        "labels_not": {"type": "string", "description": "Exclude labels"},
+        "state": {"type": "string"}
+    }});
+    let chat = json!({"model": "claude-opus-4-6", "stream": true,
+        "tools": [{"type": "function", "function": {"name": "list_merge_requests", "parameters": schema}}],
+        "messages": [{"role": "user", "content": "hi"}]});
+    let (status, body) = post(&url, "/v1/chat/completions", &chat).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (sent, _) = last_sent(&up);
+    assert_eq!(
+        sent["properties"]["labels_not"]["description"], "Exclude labels",
+        "{sent}"
+    );
+    // The mock splits `input` in two `input_json_delta` fragments.
+    let input = json!({"labels_not": "bug", "state": "opened"}).to_string();
+    let (a, b) = input.split_at(input.len() / 2);
+    assert_eq!(
+        tool_deltas(&body),
+        [
+            json!({"index": 0, "id": "toolu_1", "type": "function",
+                "function": {"name": "list_merge_requests", "arguments": ""}}),
+            json!({"index": 0, "function": {"arguments": a}}),
+            json!({"index": 0, "function": {"arguments": b}}),
+        ]
+    );
 }
