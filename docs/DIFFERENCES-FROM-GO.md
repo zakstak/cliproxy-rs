@@ -86,6 +86,39 @@ host. Unrelated peers can no longer use that entry to supply a forwarded client
 address. Explicit CIDR entries keep their configured network boundaries; use an
 explicit CIDR when a range is intended.
 
+## Legacy Completions prompts and null fields
+
+`/v1/completions` converts a request to one Chat Completions user turn. The
+[Completions API](https://platform.openai.com/docs/api-reference/completions/create)
+takes `prompt` as a string, an array of strings, an array of token IDs or an array
+of token-ID arrays. A flat token-ID array is one prompt; in the other array forms
+each element is a separate prompt with its own choices. A string, or an array holding one string, becomes the turn's text. A
+missing, null or empty prompt still becomes `Complete this:`. A request whose
+prompt array holds more than one prompt, holds token IDs, is empty or has other
+element types is refused with a 400 `invalid_request_error` before any upstream
+request, and so is a `prompt` that is a number, boolean or object. Go v8.0.35
+sends such a prompt as its JSON text, for example `["a","b"]`. Go v8.1.19
+([`9b1484c7`](https://github.com/router-for-me/CLIProxyAPI/commit/9b1484c7))
+joins the non-empty strings with newlines and replaces any other array with the
+default prompt.
+
+Every optional Completions parameter is nullable, and a null now means the API
+default: `max_tokens`, `temperature`, `top_p`, `frequency_penalty`,
+`presence_penalty`, `stop`, `stream`, `logprobs`, `top_logprobs` and `echo` are
+left out of the Chat request. Go v8.0.35 sends `max_tokens: 0`, zero sampling
+values, `stop: null` and `false` flags. A numeric `logprobs`, the Completions
+count of most likely tokens returned with the sampled one, becomes
+`logprobs: true` with that count as `top_logprobs`, unless the request sets
+`top_logprobs`. Go v8.0.35 sends `logprobs: true` without a count, and `false`
+for `0`. Codex refuses `logprobs: true`, so a Codex request with a numeric
+`logprobs` now gets a 400 instead of an answer without log probabilities;
+other providers' translators handle the Chat fields as before.
+
+In the response, an unfinished choice's `finish_reason` is `null`, where Go
+v8.0.35 sends `""`, and a `usage: null` from the Chat answer is left out. A
+streamed Chat chunk with no text, no finish reason and `usage: null` is dropped,
+as one without `usage` already was.
+
 ## Compatibility policy
 
 This fork keeps four built-in upstreams: Claude (`claude`), Codex (`codex`), Grok (`xai`) and Muse (`meta`). Functional behaviour is the contract: supported clients, configs and credential files keep working, and provider documentation, first-party clients and verified wire behaviour decide provider behaviour. Go CLIProxyAPI is a source, not an oracle. Go-compatible behaviour stays where a real client, an operator's config or a saved credential needs it, and historical regression inputs retain their original provenance. Active tests specify expected behavior independently. Go parser quirks and Go's exact wire output are not requirements on their own, and no Go comparison or benchmark gates a change ([#45](https://github.com/zakstak/cliproxy-rs/issues/45)). Codex follows its own [contract](codex/CONTRACT.md). A difference that an operator moving from Go would notice is listed on this page.

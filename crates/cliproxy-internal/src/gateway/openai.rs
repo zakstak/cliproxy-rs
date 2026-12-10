@@ -162,7 +162,10 @@ pub async fn completions(
     };
     let root: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let stream = root.get("stream") == Some(&Value::Bool(true));
-    let chat = completions_to_chat(&root);
+    let chat = match completions_to_chat(&root) {
+        Ok(chat) => chat,
+        Err(refusal) => return respond::error_detail(400, refusal, "invalid_request_error"),
+    };
     let model = gojson::gjson_string(root.get("model"));
     let req = Request {
         caller,
@@ -213,12 +216,45 @@ fn go_int(v: &Value) -> i64 {
     }
 }
 
-/// Go `convertCompletionsRequestToChatCompletions`.
-fn completions_to_chat(root: &Value) -> String {
-    let mut prompt = gojson::gjson_string(root.get("prompt"));
-    if prompt.is_empty() {
-        prompt = "Complete this:".into();
-    }
+/// The single prompt a legacy Completions request carries, as Chat Completions text.
+///
+/// The Completions API takes a string, an array of strings, an array of token IDs or
+/// an array of token-ID arrays. A flat token-ID array is one prompt; in the other
+/// array forms each element is a separate prompt that gets its own choices. One chat turn carries one text prompt, so a one-string array is that
+/// string, and several prompts or token IDs are refused instead of being joined or
+/// sent as JSON text. A missing, null or empty prompt keeps the default.
+fn completion_prompt(prompt: Option<&Value>) -> Result<String, &'static str> {
+    let text = match prompt {
+        None | Some(Value::Null) => "",
+        Some(Value::String(text)) => text,
+        Some(Value::Array(items)) => match items.as_slice() {
+            [Value::String(text)] => text,
+            [] => return Err("`prompt` is an empty array; send a string prompt"),
+            items if items.iter().all(Value::is_string) => {
+                return Err(
+                    "`prompt` holds more than one prompt, which asks for a completion per prompt; \
+                     this route sends one prompt per request",
+                );
+            }
+            items if items.iter().all(is_tokens) || items.iter().all(Value::is_number) => {
+                return Err("`prompt` holds token IDs, which this route cannot send; send the prompt as text");
+            }
+            _ => return Err("`prompt` must be a string or an array of strings"),
+        },
+        Some(_) => return Err("`prompt` must be a string or an array of strings"),
+    };
+    Ok(if text.is_empty() { "Complete this:" } else { text }.to_owned())
+}
+
+/// A token-ID array: one tokenized prompt.
+fn is_tokens(v: &Value) -> bool {
+    v.as_array().is_some_and(|ids| ids.iter().all(Value::is_number))
+}
+
+/// Go `convertCompletionsRequestToChatCompletions` (v8.1.19 9b1484c7 for null fields
+/// and integer `logprobs`): a null option is the API default and is left out.
+fn completions_to_chat(root: &Value) -> Result<String, &'static str> {
+    let prompt = completion_prompt(root.get("prompt"))?;
     let model = gojson::gjson_string(root.get("model"));
     let message = Object::new()
         .str("role", "user")
@@ -227,7 +263,7 @@ fn completions_to_chat(root: &Value) -> String {
     let mut out = Object::new()
         .raw("model", &gojson::sjson_string(&model))
         .raw("messages", &format!("[{message}]"));
-    let get = |k: &str| root.get(k);
+    let get = |k: &str| root.get(k).filter(|v| !v.is_null());
     if let Some(v) = get("max_tokens") {
         out = out.raw("max_tokens", &go_int(v).to_string());
     }
@@ -239,18 +275,28 @@ fn completions_to_chat(root: &Value) -> String {
     if let Some(v) = get("stop") {
         out = out.raw("stop", &v.to_string());
     }
-    for key in ["stream", "logprobs"] {
-        if let Some(v) = get(key) {
-            out = out.raw(key, &truthy(v).to_string());
-        }
+    if let Some(v) = get("stream") {
+        out = out.raw("stream", &truthy(v).to_string());
     }
-    if let Some(v) = get("top_logprobs") {
-        out = out.raw("top_logprobs", &go_int(v).to_string());
+    // The Completions `logprobs` is a count of the most likely tokens to return beside
+    // the sampled one (0 returns only the sampled token's); Chat Completions splits it
+    // into `logprobs: true` and `top_logprobs`. An explicit `top_logprobs` wins.
+    let mut top_logprobs = get("top_logprobs").map(go_int);
+    match get("logprobs") {
+        Some(v @ Value::Number(_)) => {
+            out = out.raw("logprobs", "true");
+            top_logprobs.get_or_insert(go_int(v));
+        }
+        Some(v) => out = out.raw("logprobs", &truthy(v).to_string()),
+        None => {}
+    }
+    if let Some(n) = top_logprobs {
+        out = out.raw("top_logprobs", &n.to_string());
     }
     if let Some(v) = get("echo") {
         out = out.raw("echo", &truthy(v).to_string());
     }
-    out.finish_string()
+    Ok(out.finish_string())
 }
 
 fn completion_head(root: &Value) -> Object {
@@ -259,6 +305,20 @@ fn completion_head(root: &Value) -> Object {
         .str("object", "text_completion")
         .raw("created", &root.get("created").map_or(0, go_int).to_string())
         .raw("model", &gojson::sjson_string(&gojson::gjson_string(root.get("model"))))
+}
+
+/// A Completions `finish_reason`: the Chat reason, or null while a choice is unfinished
+/// (a Chat null or empty reason; Go v8.1.19 9b1484c7).
+fn finish_reason(reason: &Value) -> Value {
+    match gojson::gjson_string(Some(reason)) {
+        r if r.is_empty() || r == "null" => Value::Null,
+        r => r.into(),
+    }
+}
+
+/// The Chat `usage` object; a null `usage` (sent on chunks before the last) is absent.
+fn usage(root: &Value) -> Option<&Value> {
+    root.get("usage").filter(|u| u.is_object())
 }
 
 /// Go `convertChatCompletionsResponseToCompletions`.
@@ -272,7 +332,7 @@ fn chat_to_completions(root: &Value) -> String {
             c.insert("text".into(), gojson::gjson_string(Some(content)).into());
         }
         if let Some(reason) = choice.get("finish_reason") {
-            c.insert("finish_reason".into(), gojson::gjson_string(Some(reason)).into());
+            c.insert("finish_reason".into(), finish_reason(reason));
         }
         if let Some(logprobs) = choice.get("logprobs") {
             c.insert("logprobs".into(), logprobs.clone());
@@ -285,7 +345,7 @@ fn chat_to_completions(root: &Value) -> String {
         gojson::sorted(&Value::Array(choices))
     };
     let mut out = completion_head(root).raw("choices", &choices);
-    if let Some(usage) = root.get("usage") {
+    if let Some(usage) = usage(root) {
         out = out.raw("usage", &usage.to_string());
     }
     out.finish_string()
@@ -302,7 +362,7 @@ fn chat_chunk_to_completions(root: &Value) -> Option<String> {
         let reason = choice.get("finish_reason").map(|r| gojson::gjson_string(Some(r)));
         text.is_some_and(|t| !t.is_empty()) || reason.is_some_and(|r| !r.is_empty() && r != "null")
     });
-    if !has_content && root.get("usage").is_none() {
+    if !has_content && usage(root).is_none() {
         return None;
     }
     let mut choices = Vec::new();
@@ -315,12 +375,8 @@ fn chat_chunk_to_completions(root: &Value) -> Option<String> {
             .map(|c| gojson::gjson_string(Some(c)))
             .unwrap_or_default();
         c.insert("text".into(), text.into());
-        if let Some(reason) = choice
-            .get("finish_reason")
-            .map(|r| gojson::gjson_string(Some(r)))
-            .filter(|r| r != "null")
-        {
-            c.insert("finish_reason".into(), reason.into());
+        if let Some(reason) = choice.get("finish_reason") {
+            c.insert("finish_reason".into(), finish_reason(reason));
         }
         if let Some(logprobs) = choice.get("logprobs") {
             c.insert("logprobs".into(), logprobs.clone());
@@ -333,7 +389,7 @@ fn chat_chunk_to_completions(root: &Value) -> Option<String> {
         gojson::sorted(&Value::Array(choices))
     };
     let mut out = completion_head(root).raw("choices", &choices);
-    if let Some(usage) = root.get("usage") {
+    if let Some(usage) = usage(root) {
         out = out.raw("usage", &usage.to_string());
     }
     Some(out.finish_string())
@@ -1112,6 +1168,11 @@ mod tests {
         );
     }
 
+    fn to_chat(body: &str) -> Result<Value, &'static str> {
+        let root: Value = serde_json::from_str(body).unwrap();
+        completions_to_chat(&root).map(|chat| serde_json::from_str(&chat).unwrap())
+    }
+
     #[test]
     fn completions_requests_map_prompt_options_and_streaming() {
         let root: Value = serde_json::from_str(
@@ -1119,11 +1180,104 @@ mod tests {
         )
         .unwrap();
         assert_json(
-            completions_to_chat(&root),
+            completions_to_chat(&root).unwrap(),
             r#"{"model":"m","messages":[{"role":"user","content":"hi <b>"}],"max_tokens":5,"temperature":1,"top_p":0.25,"stop":["\n"],"stream":true,"echo":false}"#,
         );
         let empty: Value = serde_json::from_str(r#"{"model":"m"}"#).unwrap();
-        assert!(completions_to_chat(&empty).contains(r#""content":"Complete this:""#));
+        assert!(
+            completions_to_chat(&empty)
+                .unwrap()
+                .contains(r#""content":"Complete this:""#)
+        );
+    }
+
+    /// The Completions API's `prompt` forms: a string, an array of strings, an array of
+    /// token IDs or an array of token-ID arrays, where each array element is one prompt.
+    #[test]
+    fn completions_prompts_carry_one_text_prompt_and_refuse_the_rest() {
+        let accepted = [
+            (r#""def fib(n):""#, "def fib(n):"),
+            (r#"["def fib(n):"]"#, "def fib(n):"),
+            // Text that looks like JSON stays text.
+            (r#""[\"a\", \"b\"]""#, r#"["a", "b"]"#),
+            (r#"["{\"k\": 1}"]"#, r#"{"k": 1}"#),
+            (r#""""#, "Complete this:"),
+            (r#"[""]"#, "Complete this:"),
+            ("null", "Complete this:"),
+        ];
+        for (prompt, content) in accepted {
+            let chat = to_chat(&format!(r#"{{"model":"m","prompt":{prompt}}}"#)).unwrap();
+            assert_eq!(
+                chat["messages"],
+                serde_json::json!([{"role": "user", "content": content}]),
+                "{prompt}"
+            );
+        }
+        let refused = [
+            (r#"["a","b"]"#, "more than one prompt"),
+            (r#"["","hello"]"#, "more than one prompt"),
+            ("[]", "empty array"),
+            ("[1212, 318]", "token IDs"),
+            ("[[1212, 318]]", "token IDs"),
+            ("[[1212], [318]]", "token IDs"),
+            (r#"["a", 1]"#, "string or an array of strings"),
+            (r#"[["a"]]"#, "string or an array of strings"),
+            ("[null]", "string or an array of strings"),
+            ("7", "string or an array of strings"),
+            ("true", "string or an array of strings"),
+            (r#"{"text":"a"}"#, "string or an array of strings"),
+        ];
+        for (prompt, reason) in refused {
+            let refusal = to_chat(&format!(r#"{{"model":"m","prompt":{prompt}}}"#)).unwrap_err();
+            assert!(refusal.contains(reason), "{prompt}: {refusal}");
+            assert!(
+                !refusal.contains(prompt),
+                "{prompt}: the refusal names no prompt content"
+            );
+        }
+    }
+
+    /// Every optional Completions parameter is nullable; null is the API default.
+    #[test]
+    fn completions_null_options_are_left_out() {
+        let chat = to_chat(
+            r#"{"model":"m","prompt":"hi","max_tokens":null,"temperature":null,"top_p":null,"frequency_penalty":null,"presence_penalty":null,"stop":null,"stream":null,"logprobs":null,"top_logprobs":null,"echo":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            chat,
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        );
+        let chat = to_chat(
+            r#"{"model":"m","prompt":"hi","max_tokens":128,"temperature":0,"frequency_penalty":0.2,"presence_penalty":-0.1,"stop":"END","stream":false,"echo":true}"#,
+        )
+        .unwrap();
+        assert_eq!(chat["max_tokens"], 128);
+        assert_eq!(chat["temperature"], 0);
+        assert_eq!(chat["frequency_penalty"], 0.2);
+        assert_eq!(chat["presence_penalty"], -0.1);
+        assert_eq!(chat["stop"], "END");
+        assert_eq!(chat["stream"], false);
+        assert_eq!(chat["echo"], true);
+    }
+
+    /// The Completions `logprobs` is a count of top tokens; Chat takes a flag and a count.
+    #[test]
+    fn completions_logprobs_counts_become_chat_top_logprobs() {
+        let cases = [
+            (r#""logprobs":3"#, Some(true), Some(3)),
+            (r#""logprobs":0"#, Some(true), Some(0)),
+            (r#""logprobs":3,"top_logprobs":5"#, Some(true), Some(5)),
+            (r#""logprobs":3,"top_logprobs":null"#, Some(true), Some(3)),
+            (r#""logprobs":true,"top_logprobs":2"#, Some(true), Some(2)),
+            (r#""logprobs":false"#, Some(false), None),
+            (r#""top_logprobs":2"#, None, Some(2)),
+        ];
+        for (fields, logprobs, top) in cases {
+            let chat = to_chat(&format!(r#"{{"model":"m","prompt":"hi",{fields}}}"#)).unwrap();
+            assert_eq!(chat.get("logprobs").and_then(Value::as_bool), logprobs, "{fields}");
+            assert_eq!(chat.get("top_logprobs").and_then(Value::as_i64), top, "{fields}");
+        }
     }
 
     #[test]
@@ -1144,7 +1298,42 @@ mod tests {
         let delta: Value = serde_json::from_str(r#"{"id":"c","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}"#).unwrap();
         assert_json(
             chat_chunk_to_completions(&delta).unwrap(),
-            r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[{"finish_reason":"","index":0,"text":"x"}]}"#,
+            r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[{"finish_reason":null,"index":0,"text":"x"}]}"#,
+        );
+    }
+
+    /// Chat sends `usage: null` on every chunk before the last when usage is streamed,
+    /// and `finish_reason: null` until a choice ends; neither is a Completions value.
+    #[test]
+    fn completions_responses_treat_null_usage_and_finish_reason_as_absent() {
+        let empty: Value = serde_json::from_str(
+            r#"{"id":"c","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}"#,
+        )
+        .unwrap();
+        assert_eq!(chat_chunk_to_completions(&empty), None);
+        let last: Value = serde_json::from_str(
+            r#"{"id":"c","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}"#,
+        )
+        .unwrap();
+        assert_json(
+            chat_chunk_to_completions(&last).unwrap(),
+            r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[{"finish_reason":"stop","index":0,"text":""}]}"#,
+        );
+        let usage_only: Value = serde_json::from_str(
+            r#"{"id":"c","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#,
+        )
+        .unwrap();
+        assert_json(
+            chat_chunk_to_completions(&usage_only).unwrap(),
+            r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#,
+        );
+        let buffered: Value = serde_json::from_str(
+            r#"{"id":"c","created":1,"model":"m","choices":[{"index":0,"message":{"content":"hi"},"finish_reason":null}],"usage":null}"#,
+        )
+        .unwrap();
+        assert_json(
+            chat_to_completions(&buffered),
+            r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[{"finish_reason":null,"index":0,"text":"hi"}]}"#,
         );
     }
 
