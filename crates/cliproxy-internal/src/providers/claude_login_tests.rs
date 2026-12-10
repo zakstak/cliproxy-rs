@@ -331,6 +331,51 @@ fn legacy_migration_requires_matching_account_identity() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Two accounts with one email can share a file name (it holds only eight hex digits of
+/// the organization or account ID). A login leaves a file that stores another account
+/// alone and still replaces a file of the same account, in any case.
+#[test]
+fn login_refuses_to_replace_another_accounts_file() {
+    let dir = temp_dir();
+    let patch = || MetadataPatch {
+        set: json!({"type":"claude","email":"a@example.invalid","organization_uuid":"org-1",
+            "account_uuid":"acct-1","access_token":"sk-ant-oat-new-fake"})
+        .as_object()
+        .unwrap()
+        .clone(),
+        remove: Vec::new(),
+    };
+    let path = dir.join(credential_file_name("a@example.invalid", "org-1", "acct-1"));
+    for other in [
+        r#"{"type":"claude","email":"a@example.invalid","organization_uuid":"org-1","account_uuid":"acct-2","access_token":"other"}"#,
+        r#"{"type":"claude","email":"a@example.invalid","organization_uuid":"org-2","account_uuid":"acct-1","access_token":"other"}"#,
+        r#"{"type":"claude","email":"b@example.invalid","organization_uuid":"org-1","access_token":"other"}"#,
+    ] {
+        std::fs::write(&path, other).unwrap();
+        let error = write_login(&dir, patch()).unwrap_err();
+        assert_eq!(
+            String::from_utf8_lossy(&error.body),
+            crate::providers::login::OTHER_ACCOUNT_FILE
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            other,
+            "the other account's file is untouched"
+        );
+    }
+    for same in [
+        r#"{"type":"claude","email":"A@Example.invalid","organization_uuid":"ORG-1","account_uuid":"ACCT-1","access_token":"old"}"#,
+        r#"{"type":"claude","email":"a@example.invalid","access_token":"old","note":"kept"}"#,
+    ] {
+        std::fs::write(&path, same).unwrap();
+        assert_eq!(write_login(&dir, patch()).unwrap(), path, "{same}");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["access_token"], "sk-ant-oat-new-fake", "{same}");
+        assert_eq!(saved["account_uuid"], "acct-1", "{same}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_wrong_state_fails_the_login_without_writing() {
     let dir = temp_dir();

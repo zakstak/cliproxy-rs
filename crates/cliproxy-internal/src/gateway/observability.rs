@@ -351,32 +351,70 @@ fn logged_query(path: &str, raw: &str) -> String {
 }
 
 pub(crate) fn mask_query(raw: &str) -> String {
+    mask_query_by(raw, go_sensitive_name, hidden_value)
+}
+
+/// Go's sensitive query names, lowercased. v8.0.35 adds `value`: deleting a client key
+/// passes it as `?value=`.
+fn go_sensitive_name(lower: &str) -> bool {
+    lower == "key"
+        || lower == "value"
+        || ["api-key", "apikey", "api_key", "token", "secret"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
+/// [`mask_query`] for a configured upstream URL, which a provider may key or sign with
+/// other names. Deliberate difference: Go masks upstream queries like client queries;
+/// this also masks names containing `key`, `auth`, `password` or `sig` (so `signature`).
+pub(crate) fn mask_upstream_query(raw: &str) -> String {
+    mask_query_by(raw, upstream_sensitive_name, hidden_value)
+}
+
+/// [`mask_upstream_query`] for a URL inside free-form error text, whose end is not
+/// certain: the value of a sensitive name may run into the text after the URL, and
+/// [`hide_key`] shows more of a longer value, so the value becomes `<redacted>` whole.
+pub(crate) fn redact_upstream_query(raw: &str) -> String {
+    mask_query_by(raw, upstream_sensitive_name, |value| {
+        if value.is_empty() {
+            String::new()
+        } else {
+            "<redacted>".to_owned()
+        }
+    })
+}
+
+fn upstream_sensitive_name(lower: &str) -> bool {
+    go_sensitive_name(lower)
+        || ["key", "token", "secret", "auth", "password", "sig"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
+/// A sensitive value as Go logs it: [`hide_key`], then query-escaped.
+fn hidden_value(value: &[u8]) -> String {
+    hide_key(value)
+        .iter()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (*b as char).to_string(),
+            b' ' => "+".to_owned(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn mask_query_by(raw: &str, sensitive: impl Fn(&str) -> bool, hide: impl Fn(&[u8]) -> String) -> String {
     raw.split('&')
         .map(|part| {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
             let decoded = crate::gateway::access::unescape(key).unwrap_or_else(|| key.as_bytes().to_owned());
             let lower = crate::text::lower_bytes(crate::config::go_trim_space(&decoded));
             let lower = lower.strip_suffix("[]").unwrap_or(&lower);
-            // v8.0.35 adds `value`: deleting a client key passes it as `?value=`.
-            if !(lower == "key"
-                || lower == "value"
-                || ["api-key", "apikey", "api_key", "token", "secret"]
-                    .iter()
-                    .any(|word| lower.contains(word)))
-            {
+            if !sensitive(lower) {
                 return part.to_owned();
             }
             let value = crate::gateway::access::unescape(value).unwrap_or_else(|| value.as_bytes().to_owned());
-            let value = hide_key(crate::config::go_trim_space(&value));
-            let escaped: String = value
-                .iter()
-                .map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (*b as char).to_string(),
-                    b' ' => "+".to_owned(),
-                    _ => format!("%{b:02X}"),
-                })
-                .collect();
-            format!("{key}={escaped}")
+            format!("{key}={}", hide(crate::config::go_trim_space(&value)))
         })
         .collect::<Vec<_>>()
         .join("&")

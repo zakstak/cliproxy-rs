@@ -208,6 +208,54 @@ async fn existing_file_keeps_user_fields_but_never_old_tokens() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Two accounts can share a file name (it holds only eight hex digits of the account
+/// ID). A login leaves a file that stores another account alone and still replaces a
+/// file of the same account, whatever the case of its stored email or account ID.
+#[tokio::test]
+async fn login_refuses_to_replace_another_accounts_file() {
+    let dir = std::env::temp_dir().join(format!("codex-login-{}", random_state().unwrap()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tokens = Tokens {
+        id_token: String::new(),
+        access_token: "at-new".into(),
+        refresh_token: "rt-new".into(),
+        account_id: "acct-new".into(),
+        email: "user@example.invalid".into(),
+        plan_type: String::new(),
+        expired: "2026-10-12T12:00:00Z".into(),
+    };
+    let path = dir.join("codex-user@example.invalid-free.json");
+    for other in [
+        r#"{"type":"codex","email":"user@example.invalid","account_id":"acct-other","access_token":"at-other"}"#,
+        r#"{"type":"codex","email":"someone@example.invalid","account_id":"acct-new","access_token":"at-other"}"#,
+    ] {
+        std::fs::write(&path, other).unwrap();
+        let error = write_login(&dir, &tokens).unwrap_err();
+        assert_eq!(error.status, 409, "{other}");
+        assert_eq!(
+            String::from_utf8_lossy(&error.body),
+            crate::providers::login::OTHER_ACCOUNT_FILE
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            other,
+            "the other account's file is untouched"
+        );
+    }
+    for same in [
+        r#"{"type":"codex","email":"USER@example.invalid","account_id":"ACCT-NEW","access_token":"at-old"}"#,
+        r#"{"type":"codex","account_id":"acct-new","access_token":"at-old"}"#,
+        r#"{"type":"codex","access_token":"at-old"}"#,
+    ] {
+        std::fs::write(&path, same).unwrap();
+        assert_eq!(write_login(&dir, &tokens).unwrap(), path, "{same}");
+        let saved: Map<String, Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["access_token"], "at-new", "{same}");
+        assert_eq!(saved["account_id"], "acct-new", "{same}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn exchange_and_refresh_send_typed_oauth_grants_and_parse_token_identity() {
     let mock = Mock::start().await;

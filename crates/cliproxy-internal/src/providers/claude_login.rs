@@ -683,6 +683,19 @@ fn write_canonical(
     }
     let name = credential_file_name(&email, &string("organization_uuid"), &string("account_uuid"));
     let path = target.map_or_else(|| directory.join(&name), Path::to_path_buf);
+    // A targeted re-login confirmed its file's account before this save.
+    if target.is_none()
+        && crate::providers::login::other_account_file(
+            &path,
+            &email,
+            &[
+                ("account_uuid", &string("account_uuid")),
+                ("organization_uuid", &string("organization_uuid")),
+            ],
+        )
+    {
+        return Err(login_error(crate::providers::login::OTHER_ACCOUNT_FILE));
+    }
     let mut metadata: BTreeMap<String, Value> = patch.set.clone().into_iter().collect();
     for key in &patch.remove {
         metadata.remove(key);

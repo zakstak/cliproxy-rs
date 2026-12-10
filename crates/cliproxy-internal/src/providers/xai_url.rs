@@ -499,6 +499,71 @@ pub(crate) fn statusless(message: impl Into<String>) -> crate::execution::ExecEr
     crate::execution::ExecError::local(0, crate::execution::FailureScope::Model, message)
 }
 
+/// [`parse`] of a configured upstream URL, refused as a [`statusless`] error. The error
+/// reaches the client, usage records and request logs, and Go's text quotes the URL.
+/// Deliberate difference: when `raw` has a part that can hold a credential
+/// ([`may_hold_credentials`]), the error says `parse "<redacted>": invalid URL`, because
+/// Go's reason can quote a piece of the URL too (a port, an escape).
+pub(crate) fn parse_configured(raw: &str) -> Result<GoUrl, crate::execution::ExecError> {
+    parse(raw).map_err(|message| {
+        if may_hold_credentials(raw) {
+            statusless("parse \"<redacted>\": invalid URL")
+        } else {
+            statusless(message)
+        }
+    })
+}
+
+/// Whether `raw` has a part that can hold a credential: an `@` anywhere (user info, or
+/// text a parser could read as such), a fragment, an authority that can hide user info
+/// (see [`plain_authority`]), or a query parameter whose name contains `key`, `token`,
+/// `secret`, `auth`, `password` or `sig`, or is escaped. A secret in an ordinary path
+/// segment cannot be told apart and is kept.
+fn may_hold_credentials(raw: &str) -> bool {
+    if raw.contains(['@', '#']) {
+        return true;
+    }
+    // A scheme-relative `//host/...` has an authority too.
+    if let Some(rest) = raw
+        .strip_prefix("//")
+        .or_else(|| raw.split_once("://").map(|(_, rest)| rest))
+    {
+        let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+        if !plain_authority(authority) {
+            return true;
+        }
+    }
+    let Some((_, query)) = raw.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let name = pair.split_once('=').map_or(pair, |(name, _)| name).to_ascii_lowercase();
+        name.contains('%')
+            || ["key", "token", "secret", "auth", "password", "sig"]
+                .iter()
+                .any(|word| name.contains(word))
+    })
+}
+
+/// Whether a URL's authority cannot hide user info: no escaped `@` or `:` (`%40`,
+/// `%3A`), and a port, if any, that is all digits.
+fn plain_authority(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    if lower.contains("%40") || lower.contains("%3a") {
+        return false;
+    }
+    let host_end = if authority.starts_with('[') {
+        authority.find(']').map_or(authority.len(), |i| i + 1)
+    } else {
+        authority.find(':').unwrap_or(authority.len())
+    };
+    let port = &authority[host_end..];
+    port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether the HTTP client, which parses URLs with WHATWG rules (`url`), would contact
 /// the same scheme, host and port that [`parse`] reads from `raw`. `false` when either
 /// parser refuses `raw`: [`parse`] refuses `https://evil.example\[::1%25.x.ai]/` (an
@@ -556,6 +621,46 @@ mod tests {
             assert_eq!(transport.path(), input.path(), "{raw}");
             assert_eq!(transport.query(), input.query(), "{raw}");
         }
+    }
+
+    /// A refused configured URL keeps Go's `parse` text unless the URL has a part that
+    /// can hold a credential. The values are synthetic.
+    #[test]
+    fn refused_configured_urls_hide_parts_that_can_hold_credentials() {
+        let body = |raw: &str| {
+            let error = parse_configured(raw).expect_err(raw);
+            assert_eq!(
+                (error.status, error.scope),
+                (0, crate::execution::FailureScope::Model),
+                "{raw}"
+            );
+            String::from_utf8_lossy(&error.body).into_owned()
+        };
+        for raw in [
+            "http://user:placeholder-a@relay.example:9x/v1",
+            "http://relay.example:9x/v1?key=placeholder-b",
+            "http://relay.example/v1#%zz-placeholder-c",
+            "https://user:placeholder-d%40relay/v1",
+            "https://relay:bad/v1/placeholder-e",
+            "http://[::1]:9x/v1",
+            "//user:placeholder-f%40relay/v1",
+        ] {
+            let text = body(raw);
+            assert_eq!(text, r#"parse "<redacted>": invalid URL"#, "{raw}");
+            assert!(!text.contains("placeholder"), "{raw}");
+        }
+        // Nothing in these URLs can hold a credential, so Go's text stays.
+        assert_eq!(
+            body("https://%61pi.example/v1"),
+            r#"parse "https://%61pi.example/v1": invalid URL escape "%61""#
+        );
+        assert_eq!(
+            body("https://relay.example/a%zz?alt=sse"),
+            r#"parse "https://relay.example/a%zz?alt=sse": invalid URL escape "%zz""#
+        );
+        // A URL that parses is returned as parsed.
+        let ok = parse_configured("https://relay.example/v1?key=placeholder-g").unwrap();
+        assert_eq!(ok.raw_query, "key=placeholder-g");
     }
 
     #[test]
