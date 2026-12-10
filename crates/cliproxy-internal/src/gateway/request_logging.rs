@@ -1580,8 +1580,9 @@ fn logged_url(url: &str) -> String {
 /// The text of an upstream `Error:` line, with every URL in it passed through
 /// [`logged_url`]: error texts can quote the upstream URL, query key included. A URL
 /// starts at its scheme before `://`, or at a `//` that starts a word (a
-/// scheme-relative URL), and runs to the next whitespace, quote or angle bracket, less
-/// trailing sentence punctuation; punctuation inside it is masked with it. A span that
+/// scheme-relative URL), and runs to the next whitespace, quote, angle bracket or
+/// backtick. Punctuation after the URL is masked with it: a masked value shows its last
+/// bytes, so leaving trailing punctuation out would show more of the value. A span that
 /// holds a second `//` after its authority (another URL glued to it) is replaced whole.
 /// The caller scrubs the values the request carried first, since masking would
 /// otherwise leave pieces of them that the scrub no longer recognises. Walks the text
@@ -1610,8 +1611,6 @@ fn logged_text(text: &str) -> String {
         let end = rest[after..]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
             .map_or(rest.len(), |j| after + j);
-        // Sentence punctuation after the URL stays in the text.
-        let end = (start + rest[start..end].trim_end_matches([')', ',', '.', ';', ':', '\'']).len()).max(after);
         out.push_str(&rest[..start]);
         let masked = logged_url(&rest[start..end]);
         // Another URL glued to this one (`https://a/x,https://b/y?token=t`) was not
@@ -4220,7 +4219,7 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains("Error: error sending request for uri (https://proxy.example/v1?key=AIza...rr-1): client error (Connect)"),
+            content.contains("Error: error sending request for uri (https://proxy.example/v1?key=AIza...-1%29%3A client error (Connect)"),
             "{content}"
         );
         let line = |prefix: &str| {
@@ -4273,7 +4272,7 @@ mod tests {
     fn error_lines_mask_the_urls_they_quote() {
         assert_eq!(
             logged_text("uri (https://h.example/v1?key=AIza-0123456789): client error (Connect)"),
-            "uri (https://h.example/v1?key=AIza...6789): client error (Connect)"
+            "uri (https://h.example/v1?key=AIza...89%29%3A client error (Connect)"
         );
         assert_eq!(
             logged_text("a http://u:p@h.example/x b \"wss://h.example/y?token=abcdefghijkl\" c"),
@@ -4284,10 +4283,10 @@ mod tests {
             logged_text("Post \"https://h.example/v1?alt=sse\": EOF."),
             "Post \"https://h.example/v1?alt=sse\": EOF."
         );
-        // Legal URL punctuation does not end the URL early.
+        // Punctuation does not end the URL: it is masked with the value it may belong to.
         assert_eq!(
             logged_text("(https://h.example/a)b?key=SENTINEL-0001)"),
-            "(https://h.example/a)b?key=SENT...0001)"
+            "(https://h.example/a)b?key=SENT...001%29"
         );
         assert_eq!(
             logged_text("https://u:p)w@h.example/x"),
@@ -4300,7 +4299,7 @@ mod tests {
             "https://a.example/x#f,https://b.example/y?key=SENTINEL-0003",
             "https://a.example/x,//u:pw@b.example/y",
         ] {
-            assert_eq!(logged_text(&format!("({glued}): x")), "(<redacted>): x", "{glued}");
+            assert_eq!(logged_text(&format!("({glued}): x")), "(<redacted> x", "{glued}");
         }
         // Multibyte text around a URL.
         assert_eq!(
@@ -4312,10 +4311,14 @@ mod tests {
         // is not.
         assert_eq!(
             logged_text("refused (//u:p@relay.example/v1?key=SENTINEL-0004): x"),
-            "refused (//<redacted>@relay.example/v1?key=SENT...0004): x"
+            "refused (//<redacted>@relay.example/v1?key=SENT...04%29%3A x"
         );
         assert_eq!(logged_text("a//b c // d"), "a//b c // d");
-        assert_eq!(logged_text("https://a.example/x//u:p@b.example/y: x"), "<redacted>: x");
+        assert_eq!(logged_text("https://a.example/x//u:p@b.example/y: x"), "<redacted> x");
+        assert_eq!(
+            logged_text("(https://h.example/v1?alt=sse). x"),
+            "(https://h.example/v1?alt=sse). x"
+        );
         // A scheme-like text inside a query value is masked with the value.
         assert_eq!(
             logged_text("https://h.example/v1?token=abc://SENTINEL-0001"),
