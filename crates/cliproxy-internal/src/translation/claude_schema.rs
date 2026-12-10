@@ -21,13 +21,22 @@
 //! names, so a folded `anyOf` or `oneOf` of several alternatives accepts arguments the
 //! caller's schema rejects, as does an `allOf` whose branches hold more than agreeing
 //! declarations or add members the root's `additionalProperties` judged.
-//! [`ToolSchema::widened`] names that keyword, and a translator refuses a `strict` tool
-//! then rather than send Claude a wider schema to enforce.
+//! So does a fold that leaves a reference pointing into the removed keyword
+//! (`#/allOf/0/properties/b`): that reference no longer resolves. A root `type` that
+//! allows no object becomes `object` here, which accepts what it refused.
+//! [`ToolSchema::widened`] names each loss, and [`ToolSchema::strict_refusal`] is the
+//! 400 a translator returns for a tool whose caller set `strict: true`, rather than send
+//! Claude a wider schema to enforce. Chat Completions and Responses document a strict
+//! tool's arguments as always matching its schema, and refuse a root `anyOf` or an
+//! `allOf` under `strict: true` themselves; without `strict` (Chat) or with
+//! `strict: false`, the call is best effort, and Responses falls back to that for a
+//! schema strict mode cannot take when `strict` is omitted. Such tools get the fold.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::protocol::json::{self as gj, Kind, Res, WALK_DEPTH_LIMIT};
+use crate::translation::Error;
 
 const EMPTY_SCHEMA: &[u8] = br#"{"type":"object","properties":{}}"#;
 
@@ -55,9 +64,42 @@ const UNEVALUATED: [&str; 2] = ["unevaluatedProperties", "unevaluatedItems"];
 /// A Claude tool input schema.
 pub(crate) struct ToolSchema {
     pub(crate) schema: Vec<u8>,
-    /// The root keyword (`anyOf`, `oneOf`, `allOf`) whose fold made `schema` accept
-    /// arguments the caller's schema rejects; `None` when the fold kept its meaning.
-    pub(crate) widened: Option<&'static str>,
+    /// Why `schema` accepts arguments the caller's schema rejects; `None` when the fold
+    /// kept its meaning.
+    pub(crate) widened: Option<Widened>,
+}
+
+/// What makes a folded schema accept more than the caller's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Widened {
+    /// The fold of this root keyword (`anyOf`, `oneOf`, `allOf`) cannot keep what its
+    /// branches required.
+    Branches(&'static str),
+    /// A reference may point into this removed root keyword, and would not resolve.
+    Reference(&'static str),
+    /// The root `type` (or a `false` schema) allows no object, and the fold sends
+    /// `type: object`.
+    RootType,
+}
+
+impl ToolSchema {
+    /// The refusal of a tool the caller declared with `strict: true`, named `tool` as
+    /// the caller sent it, when the fold widened its schema.
+    pub(crate) fn strict_refusal(&self, tool: &[u8]) -> Option<Error> {
+        let tool = String::from_utf8_lossy(tool);
+        let message = match self.widened? {
+            Widened::Branches(keyword) => format!(
+                "tool `{tool}` is strict, but Claude cannot take its root `{keyword}`: an input schema there must be one object, and folding the branches into one would accept arguments the schema rejects; send it without `strict: true` or as one object schema"
+            ),
+            Widened::Reference(keyword) => format!(
+                "tool `{tool}` is strict, but Claude cannot take its root `{keyword}`: an input schema there must be one object, and a reference into `{keyword}` would not resolve once its branches are folded; send it without `strict: true` or without references into `{keyword}`"
+            ),
+            Widened::RootType => format!(
+                "tool `{tool}` is strict, but its schema allows no object: Claude takes tool arguments only as an object schema; send it without `strict: true` or as an object schema"
+            ),
+        };
+        Some(Error(message))
+    }
 }
 
 /// [`tool_input_schema`]'s schema.
@@ -68,18 +110,24 @@ pub(crate) fn normalize_tool_input_schema(schema: Option<&[u8]>) -> Vec<u8> {
 /// util.NormalizeClaudeToolInputSchema: always an object schema, with root union
 /// branches folded into the root (module docs).
 pub(crate) fn tool_input_schema(schema: Option<&[u8]>) -> ToolSchema {
-    let Some(mut root) = schema.filter(|s| !s.is_empty()).and_then(raw_object) else {
+    let schema = schema.filter(|s| !s.is_empty());
+    let Some(mut root) = schema.and_then(raw_object) else {
+        // `false` refuses every argument; anything else here is no schema (`null` and
+        // a missing `parameters` mean no parameters).
+        let refuses_all = schema.is_some_and(|s| gj::valid(s) && gj::parse(s).kind == Kind::False);
         return ToolSchema {
             schema: EMPTY_SCHEMA.to_vec(),
-            widened: None,
+            widened: refuses_all.then_some(Widened::RootType),
         };
     };
-    let mut widened = None;
+    let mut widened = (!schema_can_be_object(&root)).then_some(Widened::RootType);
     let mut properties = object(root.get("properties"));
+    let mut removed = vec![];
     for union in ["anyOf", "oneOf", "allOf"] {
         let Some(raw) = root.remove(union) else {
             continue;
         };
+        removed.push(union);
         let exact = match branches(&raw) {
             None => false,
             // One alternative is a conjunction with the root, as `allOf` is.
@@ -93,8 +141,14 @@ pub(crate) fn tool_input_schema(schema: Option<&[u8]>) -> ToolSchema {
             }
         };
         if !exact {
-            widened.get_or_insert(union);
+            widened.get_or_insert(Widened::Branches(union));
         }
+    }
+    if widened.is_none()
+        && !removed.is_empty()
+        && let Some(keyword) = reference_into(schema.unwrap_or_default(), &removed, root.contains_key("$id"))
+    {
+        widened = Some(Widened::Reference(keyword));
     }
     root.insert("type".into(), br#""object""#.to_vec());
     root.insert("properties".into(), marshal_raw_map(&properties));
@@ -209,7 +263,8 @@ fn fold_union(properties: &mut BTreeMap<String, Vec<u8>>, branches: Vec<Vec<u8>>
 /// `$id`, a reference resolved against that resource; at the root it would not, so a
 /// property holding one becomes `true` there.
 /// ponytail: a JSON Pointer into a branch (`#/oneOf/0/$defs/d`) dangles once the branch
-/// is folded, as in Go; rewriting such pointers to the folded locations is the upgrade.
+/// is folded, as in Go. A strict tool is refused then ([`reference_into`]); other tools
+/// are sent so. Rewriting such pointers to the folded locations is the upgrade.
 fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     let mut properties = object(branch.get("properties"));
     if branch.contains_key("$id") {
@@ -220,6 +275,69 @@ fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec
         }
     }
     properties
+}
+
+/// The removed root keyword a reference anywhere in `schema` may point into, read in
+/// one walk. A reference without a URI part resolves against the closest enclosing
+/// `$id`, so it points into the root only outside every nested resource; one with a URI
+/// part may name the root when the root has an `$id`. Its fragment is percent-decoded
+/// and its first JSON Pointer segment compared (no removed keyword holds `~` or `/`).
+/// Data (`const`, `default`, ...) is walked too, which can only refuse more. Past
+/// [`WALK_DEPTH_LIMIT`], the first removed keyword is reported.
+fn reference_into(schema: &[u8], removed: &[&'static str], root_has_id: bool) -> Option<&'static str> {
+    fn points_into(
+        reference: &[u8],
+        removed: &[&'static str],
+        in_root: bool,
+        root_has_id: bool,
+    ) -> Option<&'static str> {
+        let hash = reference.iter().position(|&b| b == b'#')?;
+        if !(if hash == 0 { in_root } else { root_has_id }) {
+            return None;
+        }
+        let decoded = crate::translation::claude_property_keys::percent_decode(&reference[hash + 1..])?.0;
+        let pointer = decoded.strip_prefix(b"/")?;
+        let first = pointer.split(|&b| b == b'/').next().unwrap_or_default();
+        removed.iter().copied().find(|k| k.as_bytes() == first)
+    }
+    fn walk(
+        value: &Res<'_>,
+        depth: usize,
+        in_root: bool,
+        removed: &[&'static str],
+        root_has_id: bool,
+    ) -> Result<(), &'static str> {
+        if !matches!(value.kind, Kind::Json) {
+            return Ok(());
+        }
+        if depth >= WALK_DEPTH_LIMIT {
+            return Err(removed[0]);
+        }
+        let mut found = Ok(());
+        if value.is_array() {
+            value.each(|_, item| {
+                found = walk(&item, depth + 1, in_root, removed, root_has_id);
+                found.is_ok()
+            });
+            return found;
+        }
+        // A nested `$id` other than a plain-name fragment starts another resource.
+        let id = value.get("$id");
+        let in_root = in_root && (depth == 0 || id.kind != Kind::String || id.s.first() == Some(&b'#'));
+        value.each(|key, member| {
+            if member.kind == Kind::String
+                && REFERENCES.iter().any(|r| r.as_bytes() == &*key.s)
+                && let Some(keyword) = points_into(&member.s, removed, in_root, root_has_id)
+            {
+                found = Err(keyword);
+            } else {
+                found = walk(&member, depth + 1, in_root, removed, root_has_id);
+            }
+            found.is_ok()
+        });
+        found
+    }
+    walk(&gj::parse(schema), 0, true, removed, root_has_id).err()
 }
 
 /// A property schema, as a merge reads it.
@@ -741,7 +859,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn fold(schema: Value) -> (Value, Option<&'static str>) {
+    fn fold(schema: Value) -> (Value, Option<Widened>) {
         let out = tool_input_schema(Some(schema.to_string().as_bytes()));
         (serde_json::from_slice(&out.schema).unwrap(), out.widened)
     }
@@ -961,13 +1079,13 @@ mod tests {
             (json!({"properties": {"a": {}}, "anyOf": null}), None),
             (
                 json!({"oneOf": [s(json!({"a": {}})), s(json!({"b": {}}))]}),
-                Some("oneOf"),
+                Some(Widened::Branches("oneOf")),
             ),
             (
                 json!({"anyOf": [s(json!({"a": {}})), s(json!({"c": {}}))], "oneOf": [s(json!({"b": {}})), true]}),
-                Some("anyOf"),
+                Some(Widened::Branches("anyOf")),
             ),
-            (json!({"anyOf": {"type": "object"}}), Some("anyOf")),
+            (json!({"anyOf": {"type": "object"}}), Some(Widened::Branches("anyOf"))),
             // Conjunctions of declarations fold exactly.
             (
                 json!({"properties": {"a": {"type": "string"}}, "allOf": [
@@ -979,17 +1097,17 @@ mod tests {
             ),
             (
                 json!({"properties": {"a": {"type": "string"}}, "allOf": [s(json!({"a": {"minLength": 1}}))]}),
-                Some("allOf"),
+                Some(Widened::Branches("allOf")),
             ),
             (
                 json!({"allOf": [{"type": "object", "minProperties": 1}]}),
-                Some("allOf"),
+                Some(Widened::Branches("allOf")),
             ),
-            (json!({"allOf": [{"type": "string"}]}), Some("allOf")),
+            (json!({"allOf": [{"type": "string"}]}), Some(Widened::Branches("allOf"))),
             // The root's `additionalProperties` judged the branch's member.
             (
                 json!({"properties": {"a": {}}, "additionalProperties": false, "allOf": [{"properties": {"b": {}}}]}),
-                Some("allOf"),
+                Some(Widened::Branches("allOf")),
             ),
             (
                 json!({"properties": {"a": {}}, "additionalProperties": false, "allOf": [{"properties": {"a": {}}, "required": ["a"]}]}),
@@ -1007,9 +1125,9 @@ mod tests {
             (json!({"oneOf": [true]}), None),
             (
                 json!({"oneOf": [{"type": "object", "minProperties": 1}]}),
-                Some("oneOf"),
+                Some(Widened::Branches("oneOf")),
             ),
-            (json!({"allOf": [false]}), Some("allOf")),
+            (json!({"allOf": [false]}), Some(Widened::Branches("allOf"))),
         ] {
             assert_eq!(fold(input.clone()).1, widened, "{input}");
         }
@@ -1019,6 +1137,122 @@ mod tests {
         assert_eq!(out["required"], json!(["a", "b"]));
         let (out, _) = fold(json!({"oneOf": [{"properties": {"b": {}}, "required": ["b"]}]}));
         assert_eq!(out["required"], json!(["b"]));
+    }
+
+    /// An exact fold removes the root keyword, so a reference into it would dangle; a
+    /// reference elsewhere, or one a nested resource resolves, keeps its target.
+    #[test]
+    fn references_into_a_removed_keyword_widen_an_exact_fold() {
+        let all_of = |extra: Value| {
+            let mut schema = json!({"properties": {"a": {"type": "string"}},
+                "allOf": [{"properties": {"b": {"type": "integer"}}, "required": ["b"]}]});
+            schema
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            schema
+        };
+        let reference = Some(Widened::Reference("allOf"));
+        for (input, widened) in [
+            (all_of(json!({})), None),
+            // Into the removed branch, from a root property, a definition or the
+            // branch itself; percent-encoded too.
+            (
+                all_of(json!({"properties": {"c": {"$ref": "#/allOf/0/properties/b"}}})),
+                reference,
+            ),
+            (
+                all_of(json!({"$defs": {"d": {"items": {"$ref": "#/all%4Ff/0"}}}})),
+                reference,
+            ),
+            (
+                json!({"allOf": [{"properties": {"b": {"type": "integer"}, "c": {"$ref": "#/allOf/0/properties/b"}}}]}),
+                reference,
+            ),
+            (
+                json!({"oneOf": [{"properties": {"c": {"$dynamicRef": "#/oneOf/0/properties/b", "type": "string"}}}]}),
+                Some(Widened::Reference("oneOf")),
+            ),
+            // Under the root's `$id`, a URI part may name the root.
+            (
+                all_of(json!({"$id": "https://example.test/t.json", "properties": {"c": {"$ref": "t.json#/allOf/0"}}})),
+                reference,
+            ),
+            // Elsewhere, the root itself, or a nested resource's own `allOf`.
+            (
+                all_of(json!({"properties": {"c": {"$ref": "#/properties/a"}, "d": {"$ref": "#"}}})),
+                None,
+            ),
+            (
+                all_of(json!({"$defs": {"n": {"$id": "n.json", "allOf": [{"type": "string"}], "$ref": "#/allOf/0"}}})),
+                None,
+            ),
+            (
+                all_of(json!({"properties": {"c": {"$ref": "other.json#/allOf/0"}}})),
+                None,
+            ),
+            // A plain-name fragment `$id` is an anchor and starts no resource.
+            (
+                all_of(json!({"$defs": {"n": {"$id": "#n", "$ref": "#/allOf/0"}}})),
+                reference,
+            ),
+            // A property named like a reference keyword holds a schema.
+            (all_of(json!({"properties": {"$ref": {"type": "string"}}})), None),
+        ] {
+            let (out, got) = fold(input.clone());
+            assert_eq!(got, widened, "{input}");
+            assert!(out.get("allOf").is_none() && out.get("oneOf").is_none());
+        }
+        // A fold that is already wider names its branches.
+        let (_, got) = fold(json!({"oneOf": [
+            {"properties": {"a": {}}}, {"properties": {"b": {"$ref": "#/oneOf/0/properties/a"}}}
+        ]}));
+        assert_eq!(got, Some(Widened::Branches("oneOf")));
+        // Past the walk's depth, the reference cannot be ruled out.
+        let deep = format!(
+            r#"{{"allOf":[{{"properties":{{"b":{{}}}}}}],"$defs":{{"d":{}{{}}{}}}}}"#,
+            r#"{"items":"#.repeat(WALK_DEPTH_LIMIT),
+            "}".repeat(WALK_DEPTH_LIMIT)
+        );
+        assert_eq!(
+            tool_input_schema(Some(deep.as_bytes())).widened,
+            Some(Widened::Reference("allOf"))
+        );
+    }
+
+    #[test]
+    fn a_root_that_allows_no_object_is_widened() {
+        for (input, widened) in [
+            (json!({"type": "string"}), Some(Widened::RootType)),
+            (json!({"type": ["string", "null"]}), Some(Widened::RootType)),
+            (json!(false), Some(Widened::RootType)),
+            (json!({"type": ["object", "null"]}), None),
+            (json!(true), None),
+            (Value::Null, None),
+        ] {
+            let (out, got) = fold(input.clone());
+            assert_eq!(got, widened, "{input}");
+            assert_eq!(out["type"], "object");
+        }
+        assert_eq!(tool_input_schema(None).widened, None);
+        let refusal = fold_refusal(json!({"type": "string"}));
+        assert!(
+            refusal.contains("tool `t` is strict, but its schema allows no object"),
+            "{refusal}"
+        );
+        let refusal =
+            fold_refusal(json!({"allOf": [{"properties": {"b": {}}}], "properties": {"c": {"$ref": "#/allOf/0"}}}));
+        assert!(
+            refusal.contains("a reference into `allOf` would not resolve"),
+            "{refusal}"
+        );
+    }
+
+    fn fold_refusal(schema: Value) -> String {
+        tool_input_schema(Some(schema.to_string().as_bytes()))
+            .strict_refusal(b"t")
+            .unwrap()
+            .0
     }
 
     #[test]

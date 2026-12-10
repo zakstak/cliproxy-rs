@@ -1726,7 +1726,7 @@ impl UriCache {
 
 /// `text` percent-decoded, and where each decoded byte starts in it (one past the end
 /// last), or `None` for an invalid `%` escape.
-fn percent_decode(text: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
+pub(crate) fn percent_decode(text: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
     let mut decoded = Vec::with_capacity(text.len());
     let mut from = Vec::with_capacity(text.len() + 1);
     let mut i = 0;

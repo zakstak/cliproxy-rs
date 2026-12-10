@@ -362,4 +362,42 @@ async fn chat_union_schemas_fold_and_strict_ones_are_refused() {
     let body: Value = serde_json::from_slice(&body).unwrap();
     let call = &body["choices"][0]["message"]["tool_calls"][0]["function"];
     assert_eq!(args(&call["arguments"]), want());
+
+    // Responses documents strict arguments as matching the schema too, and an omitted
+    // `strict` as falling back to best effort for a schema strict mode cannot take.
+    let responses = |strict: Value| {
+        let mut tool = json!({"type": "function", "name": "list_merge_requests", "parameters": schema});
+        if !strict.is_null() {
+            tool["strict"] = strict;
+        }
+        json!({"model": "claude-opus-4-6", "tools": [tool],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]})
+    };
+    let before = up.bodies.lock().unwrap().len();
+    let (status, body) = post(&url, "/v1/responses", &responses(json!(true))).await;
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("`list_merge_requests`") && text.contains("`oneOf`"),
+        "{text}"
+    );
+    assert_eq!(up.bodies.lock().unwrap().len(), before, "nothing reaches Claude");
+    for strict in [json!(false), Value::Null] {
+        let (status, body) = post(&url, "/v1/responses", &responses(strict.clone())).await;
+        assert_eq!(status, 200, "{strict}: {}", String::from_utf8_lossy(&body));
+        let (sent, _) = last_sent(&up);
+        assert_eq!(
+            sent["properties"]["state"],
+            json!({"enum": ["opened", "closed"]}),
+            "{strict}"
+        );
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let call = body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "function_call")
+            .unwrap();
+        assert_eq!(args(&call["arguments"]), want());
+    }
 }

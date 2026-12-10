@@ -376,16 +376,16 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
             if !strict.exists() {
                 strict = tool.get("strict");
             }
-            let ToolSchema { mut schema, widened } = function_schema(&function);
+            let folded = function_schema(&function);
             // Claude would enforce the folded schema, which accepts arguments the
             // client's does not (#260).
-            if let (Kind::True, Some(keyword)) = (strict.kind, widened) {
-                refused = Some(Error(format!(
-                    "tool `{}` is strict, but Claude cannot take its root `{keyword}`: an input schema there must be one object, and folding the branches into one would accept arguments the schema rejects; send it without `strict: true` or as one object schema",
-                    String::from_utf8_lossy(&name)
-                )));
+            if strict.kind == Kind::True
+                && let Some(error) = folded.strict_refusal(&name)
+            {
+                refused = Some(error);
                 return false;
             }
+            let mut schema = folded.schema;
             let mut t = br#"{"name":"","description":""}"#.to_vec();
             gj::set_str(&mut t, "name", &sanitized);
             gj::set_str(&mut t, "description", function.get("description").bytes());

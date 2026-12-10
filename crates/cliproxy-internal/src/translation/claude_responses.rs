@@ -7,8 +7,10 @@ use crate::protocol::json::{self as gj, Kind, Res};
 use crate::protocol::thinking;
 use crate::text::GoStr;
 use crate::translation::{
+    Error,
     claude_chat_request::{apply_effort, text_part},
     claude_property_keys::PropertyKeys,
+    claude_schema::{self, ToolSchema},
     common::{self, trim_space},
     media::{ClaudeDocument, claude_document},
 };
@@ -276,6 +278,9 @@ pub(crate) fn convert(
     for d in &descriptors {
         if winners.get(&d.name) != Some(&d.order) {
             continue;
+        }
+        if let Some(error) = strict_refusal(d) {
+            return Err(error);
         }
         let Some(mut tool) = descriptor_to_claude(d, &names.claude_name(&d.name)) else {
             continue;
@@ -1497,9 +1502,9 @@ fn tool_parameters<'a>(tool: &Res<'a>) -> Option<Res<'a>> {
 }
 
 /// The Claude input schema of a function declaration, before property-key renames.
-fn function_schema(tool: &Res<'_>) -> Vec<u8> {
+fn function_schema(tool: &Res<'_>) -> ToolSchema {
     let params = tool_parameters(tool);
-    crate::translation::claude_schema::normalize_tool_input_schema(Some(params.as_ref().map_or(&b""[..], |p| &p.raw)))
+    claude_schema::tool_input_schema(Some(params.as_ref().map_or(&b""[..], |p| &p.raw)))
 }
 
 /// The property-key renames a function declaration needs on Claude (#77).
@@ -1507,7 +1512,25 @@ pub(crate) fn function_property_keys(d: &Descriptor<'_>) -> Option<PropertyKeys>
     if d.kind != b"function" || d.client_search {
         return None;
     }
-    PropertyKeys::of(&function_schema(&d.tool))
+    PropertyKeys::of(&function_schema(&d.tool).schema)
+}
+
+/// The refusal of a function the client declared with `strict: true` whose schema the
+/// fold widens (#260). Responses documents a strict call's arguments as always matching
+/// the schema and refuses such a schema itself; an omitted `strict` falls back to best
+/// effort there, as `false` is, and gets the fold.
+fn strict_refusal(d: &Descriptor<'_>) -> Option<Error> {
+    if d.kind != b"function" || d.client_search {
+        return None;
+    }
+    let mut strict = d.tool.get("strict");
+    if !strict.exists() {
+        strict = d.tool.get("function.strict");
+    }
+    if strict.kind != Kind::True {
+        return None;
+    }
+    function_schema(&d.tool).strict_refusal(&d.name)
 }
 
 fn descriptor_to_claude(d: &Descriptor<'_>, claude_name: &[u8]) -> Option<Vec<u8>> {
@@ -1532,7 +1555,7 @@ fn descriptor_to_claude(d: &Descriptor<'_>, claude_name: &[u8]) -> Option<Vec<u8
             if !description.is_empty() {
                 gj::set_str(&mut t, "description", description);
             }
-            let mut schema = function_schema(&d.tool);
+            let mut schema = function_schema(&d.tool).schema;
             if let Some(keys) = PropertyKeys::of(&schema) {
                 schema = keys.schema(&schema);
             }
@@ -1998,7 +2021,7 @@ fn is_client_tool_search(tool: &Res<'_>) -> bool {
 fn tool_search_tool_to_claude(tool: &Res<'_>, claude_name: &[u8]) -> Vec<u8> {
     let parameters = tool.get("parameters");
     let mut schema = if parameters.is_object() {
-        crate::translation::claude_schema::normalize_tool_input_schema(Some(&parameters.raw))
+        claude_schema::normalize_tool_input_schema(Some(&parameters.raw))
     } else {
         TOOL_SEARCH_SCHEMA.to_vec()
     };
