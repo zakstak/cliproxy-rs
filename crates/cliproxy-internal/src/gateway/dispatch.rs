@@ -971,6 +971,11 @@ impl Trace {
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{stamp}-{index}-{request}"));
     }
 
+    /// The request's place in the standalone in-flight counts, when it is counted.
+    pub(crate) fn in_flight(&self) -> Option<crate::runtime::in_flight::Handle> {
+        self.5.get().cloned()
+    }
+
     /// The trace ID once a credential was selected.
     pub(crate) fn id(&self) -> Option<String> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()

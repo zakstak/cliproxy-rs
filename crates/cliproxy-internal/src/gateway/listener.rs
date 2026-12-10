@@ -373,10 +373,16 @@ async fn serve_connection<I>(
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-        let mut app = app.clone();
-        tower_service::Service::call(&mut app, req.map(axum::body::Body::new))
+    // Whether a request arrived; see the HTTP/2 drain below.
+    let requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let service = hyper::service::service_fn({
+        let requested = requested.clone();
+        move |mut req: hyper::Request<hyper::body::Incoming>| {
+            requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            let mut app = app.clone();
+            tower_service::Service::call(&mut app, req.map(axum::body::Body::new))
+        }
     });
     let io = hyper_util::rt::TokioIo::new(io);
     let result = if h2 {
@@ -387,8 +393,15 @@ async fn serve_connection<I>(
         tokio::select! {
             result = conn.as_mut() => result,
             () = graceful.cancelled() => {
-                conn.as_mut().graceful_shutdown();
-                conn.await
+                // hyper finishes an HTTP/2 handshake before it closes gracefully, and
+                // the handshake has no deadline: a connection that never sent a request
+                // closes now, as Go's Shutdown closes a new connection.
+                if requested.load(std::sync::atomic::Ordering::Relaxed) {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                } else {
+                    Ok(())
+                }
             }
         }
     } else {
@@ -615,6 +628,44 @@ mod tests {
         let mut buf = Vec::new();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), plain.read_to_end(&mut buf)).await;
         assert!(!String::from_utf8_lossy(&buf).contains("200 OK"));
+    }
+
+    /// A drain does not wait for an HTTP/2 connection that negotiated `h2` but never
+    /// sent its preface or a request: hyper would hold it until the handshake ends.
+    #[tokio::test]
+    async fn a_drain_closes_an_http2_connection_without_a_request() {
+        let dir = std::env::temp_dir().join(format!("cpa-tls-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = self_signed(&dir);
+        let acceptor = tls_acceptor(&cfg(&format!(
+            "server: {{tls: {{enable: true, cert: {cert}, key: {key}}}}}\n"
+        )))
+        .unwrap()
+        .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let connections = Connections::default();
+        let server = tokio::spawn(serve_with_resp(tcp, app(), Some(acceptor), None, connections.clone()));
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector.set_alpn_protos(b"\x02h2").unwrap();
+        let ssl = connector.build().configure().unwrap().into_ssl("127.0.0.1").unwrap();
+        let mut silent = tokio_btls::SslStream::new(ssl, TcpStream::connect(addr).await.unwrap()).unwrap();
+        std::pin::Pin::new(&mut silent).connect().await.unwrap();
+        assert_eq!(silent.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        // The server's SETTINGS shows the connection is being served.
+        let mut settings = [0u8; 9];
+        tokio::time::timeout(std::time::Duration::from_secs(10), silent.read_exact(&mut settings))
+            .await
+            .expect("the server sends its SETTINGS first")
+            .unwrap();
+        assert!(is_h2_settings(&settings));
+
+        server.abort();
+        let _ = server.await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), connections.drain())
+            .await
+            .expect("the drain does not wait for a connection that sent no request");
     }
 
     /// Plain HTTP is HTTP/1.1 only, as Go's server without `UnencryptedHTTP2`: no h2c by

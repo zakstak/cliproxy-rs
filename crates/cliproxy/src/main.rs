@@ -1255,9 +1255,10 @@ async fn serve(
         }
     };
     // Go 73b86c7f `server.shutdown-timeout`: running requests may finish within this
-    // budget once the listener closes. Not after a listener failure, or when Home
-    // stopped on its own: executions it could not drain must not run on unaccounted.
-    let drain = (!server_done && !home_failed)
+    // budget once the listener closes. Standalone only: in Home mode Home's own drain
+    // settles executions and the server closes at once as before, so nothing Home
+    // could not settle runs on unaccounted. Not after a listener failure.
+    let drain = (!server_done && home.is_none())
         .then(|| cliproxy_internal::gateway::listener::shutdown_timeout(&rt.config()))
         .flatten();
     // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
@@ -1291,8 +1292,10 @@ async fn serve(
     drop(server);
     if let Some(limit) = drain {
         tracing::info!("draining running requests for up to {}s", limit.as_secs());
+        // Connections first: a WebSocket turn may start while they drain.
         let drained = tokio::time::timeout(limit, async {
-            tokio::join!(connections.drain(), rt.in_flight().idle());
+            connections.drain().await;
+            rt.in_flight().idle().await;
         })
         .await
         .is_ok();

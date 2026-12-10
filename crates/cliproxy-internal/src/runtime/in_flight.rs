@@ -6,13 +6,19 @@
 //! Only counts, start times and provider names are kept: no request data, client
 //! addresses or credential identifiers. Home mode does not count here; Home's execution
 //! registry tracks its executions.
+//!
+//! A Codex response-steering WebSocket turn (`codex.response-steering`) keeps one
+//! stream for the rest of its connection, so between its responses the request is
+//! open but not counted ([`Handle::responding`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 struct Open {
-    started: SystemTime,
+    /// When the request, or its current response, started; `None` while it waits
+    /// between responses.
+    started: Option<SystemTime>,
     /// The provider of the credential selected last; `None` before selection.
     provider: Option<String>,
 }
@@ -53,7 +59,7 @@ impl InFlight {
             state.open.insert(
                 id,
                 Open {
-                    started: SystemTime::now(),
+                    started: Some(SystemTime::now()),
                     provider: None,
                 },
             );
@@ -66,12 +72,11 @@ impl InFlight {
 
     pub fn snapshot(&self) -> Snapshot {
         let state = self.0.borrow();
-        let mut snapshot = Snapshot {
-            in_flight: state.open.len(),
-            ..Snapshot::default()
-        };
+        let mut snapshot = Snapshot::default();
         for open in state.open.values() {
-            snapshot.oldest_started_at = Some(snapshot.oldest_started_at.map_or(open.started, |t| t.min(open.started)));
+            let Some(started) = open.started else { continue };
+            snapshot.in_flight += 1;
+            snapshot.oldest_started_at = Some(snapshot.oldest_started_at.map_or(started, |t| t.min(started)));
             if let Some(provider) = &open.provider {
                 *snapshot.by_provider.entry(provider.clone()).or_default() += 1;
             }
@@ -79,10 +84,12 @@ impl InFlight {
         snapshot
     }
 
-    /// Resolves once no request is open.
+    /// Resolves once no request is counted.
     pub async fn idle(&self) {
         let mut rx = self.0.subscribe();
-        let _ = rx.wait_for(|state| state.open.is_empty()).await;
+        let _ = rx
+            .wait_for(|state| state.open.values().all(|open| open.started.is_none()))
+            .await;
     }
 }
 
@@ -102,6 +109,20 @@ impl Handle {
             .send_if_modified(|state| match state.open.get_mut(&self.id) {
                 Some(open) if open.provider.as_deref() != Some(provider) => {
                     open.provider = Some(provider.to_owned());
+                    true
+                }
+                _ => false,
+            });
+    }
+
+    /// Counts the request again, from now, when a response starts (`true`), and stops
+    /// counting it while it waits between responses (`false`).
+    pub fn responding(&self, responding: bool) {
+        self.tracker
+            .0
+            .send_if_modified(|state| match state.open.get_mut(&self.id) {
+                Some(open) if open.started.is_some() != responding => {
+                    open.started = responding.then(SystemTime::now);
                     true
                 }
                 _ => false,
@@ -166,12 +187,30 @@ mod tests {
             [("claude".to_owned(), 1)]
         );
 
+        // Between the responses of a steering turn the request is not counted; its next
+        // response counts from its own start.
+        let steering = tracker.begin();
+        steering.handle().selected("codex");
+        steering.handle().responding(false);
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.in_flight, 1);
+        assert_eq!(snapshot.by_provider.get("codex"), None);
+        let resumed = SystemTime::now();
+        steering.handle().responding(true);
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.in_flight, 2);
+        assert_eq!(snapshot.by_provider.get("codex"), Some(&1));
+        assert!(snapshot.oldest_started_at.unwrap() <= resumed, "the older request");
+        steering.handle().responding(false);
+        assert_eq!(tracker.snapshot().in_flight, 1);
+
         let idle = tokio::spawn({
             let tracker = tracker.clone();
             async move { tracker.idle().await }
         });
         tokio::task::yield_now().await;
         assert!(!idle.is_finished(), "a request is still open");
+        // The steering turn waiting between responses does not hold `idle`.
         drop(second);
         tokio::time::timeout(std::time::Duration::from_secs(5), idle)
             .await

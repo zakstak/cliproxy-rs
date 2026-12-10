@@ -873,6 +873,8 @@ struct Started {
     /// The serving attempt's upstream response headers: a Codex socket's handshake when
     /// the attempt opened one, empty when it reused one.
     headers: HeaderMap,
+    /// The turn's place in the standalone in-flight counts.
+    in_flight: Option<crate::runtime::in_flight::Handle>,
 }
 
 /// Per-turn facts the attempt and forward steps share.
@@ -1611,18 +1613,25 @@ impl Connection {
                 first,
                 stream: rest,
                 headers,
+                in_flight: trace.in_flight(),
             }),
             dispatch::Done::Buffered { headers, body } => Ok(Started {
                 first: Some(body),
                 stream: futures_util::stream::empty().boxed(),
                 headers,
+                in_flight: None,
             }),
         }
     }
 
     /// `forwardResponsesWebsocket`.
     async fn forward(&self, socket: &mut Sink, started: Started, cfg: &Config, ctx: &mut TurnCtx) -> Forwarded {
-        let Started { first, stream, headers } = started;
+        let Started {
+            first,
+            stream,
+            headers,
+            in_flight,
+        } = started;
         // Metadata from the handshake of the socket serving this turn, ahead of its first
         // event. The executor returns turn state only to the turn that opened the socket;
         // a later turn gets that socket's `openai-model` alone, or nothing.
@@ -1749,6 +1758,10 @@ impl Connection {
                     duplex_established = duplex;
                     completed = false;
                     turn.reset();
+                    // A duplex turn counts as in flight while one of its responses runs.
+                    if let Some(in_flight) = in_flight.as_ref().filter(|_| duplex) {
+                        in_flight.responding(true);
+                    }
                 }
                 turn.collect(&payload);
                 let completion = kind == "response.completed" || kind == "response.done";
@@ -1787,6 +1800,12 @@ impl Connection {
                     // relay's recoverable-error state in step with it.
                     duplex_established = duplex;
                     completed = true;
+                    // ponytail: a create the client sends next counts only from its
+                    // `response.created`; counting from the client's frame needs the
+                    // duplex queue to report it.
+                    if let Some(in_flight) = in_flight.as_ref().filter(|_| duplex) {
+                        in_flight.responding(false);
+                    }
                     completed_output = turn.completed_output(&payload);
                     completed_id = native_id.take().unwrap_or_else(|| field(&payload, "response.id"));
                 }

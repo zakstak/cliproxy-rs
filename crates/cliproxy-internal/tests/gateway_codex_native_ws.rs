@@ -415,6 +415,49 @@ async fn interrupt_then_a_new_create_follows_the_first_party_sequence() {
     }
 }
 
+/// Standalone in-flight counts (#252) on a `response-steering` connection, whose one
+/// duplex stream lasts as long as the connection: a running response counts, and the
+/// connection waiting between responses does not, so it cannot hold a shutdown drain.
+#[tokio::test]
+async fn a_steering_connection_counts_only_its_running_responses() {
+    let interrupt_events = events("ws-events-interrupt");
+    let proxy = proxy(
+        Profile::Chatgpt,
+        Script {
+            ws: vec![
+                vec![Bytes::from(interrupt_events[0].clone())],
+                interrupt_events[1..].iter().cloned().map(Bytes::from).collect(),
+                fixture("sse-completed").frames(),
+            ],
+            ..Script::default()
+        },
+        STEERING,
+    )
+    .await;
+    let running = || proxy.rt.in_flight().snapshot().in_flight;
+    let mut socket = connect(&proxy).await;
+    socket
+        .send(Message::text(client_frame("ws-create-first", "gpt-5.5")))
+        .await
+        .unwrap();
+    read(&mut socket, &["response.created"]).await;
+    assert_eq!(running(), 1, "the first response runs");
+    socket
+        .send(Message::text(text(fixture("ws-interrupt").bytes())))
+        .await
+        .unwrap();
+    read(&mut socket, &["response.incomplete"]).await;
+    assert_eq!(running(), 0, "the connection waits between responses");
+    socket
+        .send(Message::text(as_create("http-request-full", "gpt-5.5")))
+        .await
+        .unwrap();
+    let turn = read(&mut socket, &TERMINAL).await;
+    assert_eq!(turn.frames, events("sse-completed"));
+    assert_eq!(running(), 0, "the second response ended");
+    assert_eq!(proxy.upstream.sockets().len(), 1, "one duplex connection");
+}
+
 /// Operator settings that rewrite legacy turns (payload rules, the multi-agent and orphan
 /// delegation rewrites) cannot reach native frames: not the first create, not a create
 /// or a steer the duplex sends while a response runs. The pinned client never sends

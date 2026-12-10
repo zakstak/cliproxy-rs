@@ -189,7 +189,8 @@ impl Proxy {
     fn drain(&self) -> tokio::task::JoinHandle<()> {
         let (connections, rt) = (self.connections.clone(), self.rt.clone());
         tokio::spawn(async move {
-            tokio::join!(connections.drain(), rt.in_flight().idle());
+            connections.drain().await;
+            rt.in_flight().idle().await;
         })
     }
 }
