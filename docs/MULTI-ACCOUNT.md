@@ -151,7 +151,7 @@ The simplest safe way is [Tailscale](https://tailscale.com/), which puts your ma
 2. In `config.yaml`, set `server.host` to the proxy machine's Tailscale address (the `100.x.y.z` address from `tailscale ip -4`), so only your tailnet can connect, and restart. Keep `access.api-keys` set.
 3. On the other machines, use `http://<machine-name>:8317` (or the `100.x.y.z` address) as the base URL.
 
-If you use `tailscale serve` to add HTTPS, it forwards from `127.0.0.1`, so also set `server.trusted-proxies: [127.0.0.1, "::1"]`. To open the dashboard from another machine, set `management.allow-remote: true`. Never expose the proxy to the internet, with Tailscale Funnel or any other tunnel, unless `access.api-keys` is set: without client keys anyone who finds the address can use your accounts.
+If you use `tailscale serve` to add HTTPS, it forwards from `127.0.0.1`, so also set `server.trusted-proxies: [127.0.0.1, "::1"]`. To open the dashboard from another machine, set `management.allow-remote: true`. Never expose the proxy to the internet, with Tailscale Funnel or any other tunnel, unless `access.api-keys` is set. Without client keys the proxy refuses requests from other machines and from tunnels that add forwarding headers, unless `access.allow-open-access: true` is set, in which case anyone who finds the address can use your accounts.
 
 ## A worked example: three Claude and two Codex accounts
 
