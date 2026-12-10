@@ -265,3 +265,48 @@ fn prepare_if_changed_matches_the_full_preparation() {
         assert_eq!(changed.is_some(), full != body);
     }
 }
+
+/// #246: a first-party Codex client under an originator of its integration's choosing
+/// (the app-server's `clientInfo.name`, pinned `app-server/src/startup_config.rs:94`)
+/// still sends its per-request metadata (`core/src/responses_metadata.rs:390-416`):
+/// `x-codex-window-id` is `{thread_id}:{window_number}` (`core/src/session/mod.rs:5358`).
+/// Blank metadata names no client, and the metadata never narrows the identity rule.
+#[test]
+fn codex_clients_are_recognised_by_identity_or_per_request_metadata() {
+    const WINDOW: &str = "019a0000-0000-7000-8000-000000000001:0";
+    const TURN: &str = r#"{"turn_id":"turn-1"}"#;
+    for (headers, expected) in [
+        (&[("originator", "codex_cli_rs")][..], true),
+        (&[("originator", "Codex Desktop/2")][..], true),
+        (&[("user-agent", "codex_exec/1")][..], true),
+        (
+            &[
+                ("originator", "acme_ide"),
+                ("user-agent", "acme_ide/1.0 (Linux; x86_64)"),
+            ][..],
+            false,
+        ),
+        (&[("originator", "acme_ide"), ("x-codex-window-id", WINDOW)][..], true),
+        (&[("originator", "acme_ide"), ("x-codex-turn-metadata", TURN)][..], true),
+        (&[("x-codex-window-id", WINDOW)][..], true),
+        (&[("x-codex-window-id", ""), ("x-codex-window-id", WINDOW)][..], true),
+        (
+            &[("x-codex-window-id", " \t"), ("x-codex-turn-metadata", "")][..],
+            false,
+        ),
+        (
+            &[
+                ("user-agent", "openai-python/2.0"),
+                ("session-id", "s"),
+                ("thread-id", "t"),
+            ][..],
+            false,
+        ),
+    ] {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        assert_eq!(is_codex_responses_client(&map), expected, "{headers:?}");
+    }
+}

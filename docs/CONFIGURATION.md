@@ -43,14 +43,15 @@ observability:
 
 | Setting | What it does |
 |---|---|
-| `api-keys` | The client keys your tools send, as `Authorization: Bearer <key>`, `x-api-key`, `x-goog-api-key` or `?key=`. Keep at least one; with an empty list anyone who can reach the server can use it. |
+| `api-keys` | The client keys your tools send, as `Authorization: Bearer <key>`, `x-api-key`, `x-goog-api-key` or `?key=`. Keep at least one. With an empty list, only programs on this computer can use the proxy, and browser requests from websites are refused; see `allow-open-access`. To serve other machines, set a key. |
+| `allow-open-access` | A cliproxy-rs addition, `false` by default. It applies only while `api-keys` is empty. With `false`, a request must come from a loopback address (127.0.0.0/8 or `::1`) and carry none of the headers a tunnel or reverse proxy adds (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`). A relay on this computer that adds none of them, such as an SSH port forward, looks local, so anyone who can use it can use the proxy. It must be addressed to `localhost`, a `.localhost` name or a loopback address (its `Host`), so a web page on a domain that resolves to 127.0.0.1 is refused. A browser request from another website is refused too: one whose `Origin` is not http(s) on `localhost` or a loopback address, or whose `Sec-Fetch-Site` is `cross-site` or `same-site`. A local web app on another port, and a desktop app that sends an `app://` or `null` origin, count as other websites; give them a client key instead. Refused requests get `403`, and only loopback origins get CORS headers. With `true`, anyone who can reach the port can use the proxy and any website can read its answers, as with CLIProxyAPI. Changes apply without a restart. Home mode is always open, since Home checks every request's key. See [Differences from Go](DIFFERENCES-FROM-GO.md#keyless-proxy-and-browser-requests). |
 
 ## management
 
 | Setting | What it does |
 |---|---|
 | `secret-key` | The dashboard and Management API password. A plaintext value is replaced by its bcrypt hash on first start. The `MANAGEMENT_PASSWORD` environment variable works too. When neither is set, the management API is off. |
-| `allow-remote` | `false` (the default) accepts management requests from this computer only. |
+| `allow-remote` | `false` (the default) accepts management requests from this computer only. Whatever its value, a browser request from another website is refused with `403` before the key is checked, and management answers carry no CORS headers. The dashboard served from the proxy's own address, scripts and the TUI keep working. Five wrong keys from one address block it for 30 minutes; a request with no key does not count. |
 | `disable-control-panel` | `true` stops serving the dashboard at `/management.html`; the Management API keeps working. |
 
 ## oauth

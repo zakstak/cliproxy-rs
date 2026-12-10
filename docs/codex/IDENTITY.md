@@ -18,7 +18,9 @@ A native exchange has Responses as both its source and response format (`codex` 
 | `chatgpt-account-id` | Comes from the selected OAuth credential. A caller cannot select an account with this header. SIWC sends no account header. |
 | `User-Agent` | The caller's value on a native exchange, otherwise `cliproxy-rs/<version>`. A missing native value uses the proxy's value. |
 | `originator` | The caller's value on a native exchange. Otherwise `cliproxy-rs` for OAuth credentials, omitted for API keys. SIWC omits it. |
-| Codex protocol metadata | Each call site's allowlist forwards client protocol headers. The [contract](CONTRACT.md#identity-and-headers) lists the source headers. |
+| Codex protocol metadata | Each call site's allowlist forwards client protocol headers. [Header ownership](CONTRACT.md#header-ownership) gives the owner and transports of each header. |
+| `x-codex-exclude`, `x-codex-exclude-stream-fields` | Every caller line in order, an empty value included, only when the client reads the upstream's bytes (a native exchange). Never on a request the proxy formulates. |
+| `x-codex-installation-id`, `x-oai-attestation` | Never forwarded. They identify the client's installation, which does not hold the selected credential. |
 | WebSocket `OpenAI-Beta` | The caller's value when it names `responses_websockets=`, otherwise `responses_websockets=2026-02-06`. |
 | `x-codex-routing-hint` | Built from the final body's model and tier on OAuth credentials, subject to permitted operator headers. |
 

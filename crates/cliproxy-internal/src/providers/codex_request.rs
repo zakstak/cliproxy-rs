@@ -78,6 +78,15 @@ pub(crate) const WS_BETA: &str = "responses_websockets=2026-02-06";
 const ROUTING_HINT: &str = "x-codex-routing-hint";
 const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
 
+/// Response fields the client tells the upstream it can do without (#246). First-party
+/// Codex sends both on HTTP and the WebSocket handshake: `x-codex-exclude` (`tools`, plus
+/// `usage.attribution` by default) and `x-codex-exclude-stream-fields`
+/// (`delta.sequence_number,reasoning.added.encrypted_content` by default, an empty value
+/// to opt out) (`core/src/client.rs:3080-3125` at research main `bd88bcfa05ee`). They
+/// shape only what the client itself reads, so they go upstream only from a caller whose
+/// exchange returns the upstream's bytes ([`Origin::Caller`]), every line in order.
+const RESPONSE_EXCLUSION_HEADERS: [&str; 2] = ["x-codex-exclude", "x-codex-exclude-stream-fields"];
+
 /// Codex settings read from the config snapshot (v8 paths; legacy keys are already moved).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Settings {
@@ -580,6 +589,30 @@ fn ensure_from_client(headers: &mut HeaderMap, client: &HeaderMap, name: &str) {
     }
 }
 
+/// Every client line of `name` in order, an empty value included, in place of anything
+/// already set. A WebSocket handshake sends these values as they are. The HTTP transport
+/// (`codex::go_headers`) reads every header value as UTF-8, replacing invalid bytes, as it
+/// already did for every other header.
+fn forward_lines(headers: &mut HeaderMap, client: &HeaderMap, name: &'static str) {
+    let mut lines = client.get_all(name).iter().peekable();
+    if lines.peek().is_none() {
+        return;
+    }
+    headers.remove(name);
+    for value in lines {
+        headers.append(HeaderName::from_static(name), value.clone());
+    }
+}
+
+/// [`RESPONSE_EXCLUSION_HEADERS`] for a caller that reads the upstream's own bytes.
+fn forward_exclusions(headers: &mut HeaderMap, client: &HeaderMap, origin: Origin) {
+    if origin == Origin::Caller {
+        for name in RESPONSE_EXCLUSION_HEADERS {
+            forward_lines(headers, client, name);
+        }
+    }
+}
+
 /// `util.ApplyCustomHeadersFromAttrs` (`crate::protocol::headers`) with the view's explicit
 /// `$CPA-SESSION-ID`, minus the operator headers the identity policy refuses
 /// ([`identity::permitted_attributes`]): no client identity, no caller-chosen credential
@@ -677,6 +710,7 @@ fn source_headers(
     ] {
         ensure_from_client(&mut h, client, name);
     }
+    forward_exclusions(&mut h, client, origin);
     set(&mut h, "user-agent", identity::user_agent(origin, client));
     set(
         &mut h,
@@ -831,15 +865,21 @@ pub(crate) fn ws_headers(
             break;
         }
     }
+    // The pinned client's handshake carries `thread-id` and `x-codex-window-id` as its
+    // HTTP requests do (`core/src/client.rs:1571-1575`, `responses_metadata.rs:390-392`),
+    // whatever `disable-codex-cloaking` says (#246).
     for name in [
         "x-codex-turn-state",
         "x-codex-turn-metadata",
         "x-client-request-id",
+        "x-codex-window-id",
+        "thread-id",
         "x-responsesapi-include-timing-metrics",
         "version",
     ] {
         ensure_from_client(&mut h, client, name);
     }
+    forward_exclusions(&mut h, client, origin);
     if native {
         ensure_from_client(&mut h, client, LITE_HEADER);
     }
@@ -867,8 +907,7 @@ pub(crate) fn ws_headers(
     }
     h.remove("session-id");
     if native && view.native_session_headers(settings) {
-        h.remove("session_id");
-        h.remove("conversation_id");
+        // The caller's own lines replace the proxy's session and the single values above.
         for name in [
             "session-id",
             "session_id",
@@ -877,6 +916,7 @@ pub(crate) fn ws_headers(
             ROUTING_HINT,
             "x-codex-window-id",
         ] {
+            h.remove(name);
             for value in client.get_all(name) {
                 h.append(HeaderName::from_static(name), value.clone());
             }

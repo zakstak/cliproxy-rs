@@ -245,6 +245,177 @@ async fn custom_origin_counts_locally_without_sending_credentials() {
     );
 }
 
+/// A local count through the executor: the HTTP status and body, or the refusal.
+async fn local_count(
+    executor: &ClaudeExecutor,
+    credential: &Credential,
+    body: &str,
+) -> Result<(u16, String), ExecError> {
+    let model = rawjson::string(body, "model");
+    let body = Bytes::from(body.to_owned());
+    let req = ExecRequest {
+        operation: Operation::CountTokens,
+        source_format: Format::Claude,
+        response_format: Format::Claude,
+        requested_model: model.clone(),
+        model,
+        original_body: body.clone(),
+        body,
+        stream: false,
+        alt: None,
+        session: None,
+        execution_session: None,
+        derived_session: None,
+        registry: None,
+        resolved_model: None,
+        usage: Default::default(),
+        request_path: "/v1/messages/count_tokens".into(),
+        headers: Default::default(),
+        caller: Caller {
+            principal: "fake-client".into(),
+            source: "x-api-key",
+            provider: String::new(),
+        },
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        executor.execute(credential, req, &Config::parse("").unwrap()),
+    )
+    .await
+    .expect("a local count does not wait on the network")?;
+    let ResponseBody::Buffered(body) = response.body else {
+        panic!("count is buffered")
+    };
+    Ok((response.status, String::from_utf8(body.to_vec()).unwrap()))
+}
+
+/// `{"input_tokens":N}` for O200kBase over hand-written segments in the documented
+/// count order, independent of the executor's segment walk.
+fn expected_count(segments: &[&str]) -> String {
+    let encoder = crate::providers::tokenizer::encoder(crate::providers::tokenizer::Encoding::O200kBase).unwrap();
+    format!(
+        r#"{{"input_tokens":{}}}"#,
+        encoder.encode_ordinary(&segments.join("\n")).len()
+    )
+}
+
+/// #259: local count_tokens qualifies message shapes for the origin it stands in for,
+/// independently of generation. A custom base URL, which Messages forwards in-place
+/// `role: system` turns to, counts them (Go 91dedfc5); a count on Anthropic's own
+/// origin without a key keeps Anthropic's user and assistant roles. Partial tool
+/// histories count as written on both, and nothing reaches the custom origin.
+#[tokio::test]
+async fn local_counts_qualify_system_turns_and_partial_tool_histories_by_origin() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Anthropic's hostname resolves to the same listener, so a count that wrongly
+    // left the process reaches loopback and fails the last assertion.
+    let client = wreq::Client::builder()
+        .no_proxy()
+        .resolve("api.anthropic.com", listener.local_addr().unwrap())
+        .build()
+        .unwrap();
+    let executor = ClaudeExecutor::with_client(client, DEFAULT_BASE_URL);
+    let fake = |metadata: serde_json::Value| {
+        Credential::from_file(
+            Path::new("/fake"),
+            Path::new("/fake/claude.json"),
+            metadata.as_object().unwrap().clone(),
+        )
+        .unwrap()
+    };
+    let mut custom = fake(serde_json::json!({"type":"claude"}));
+    custom.attributes.insert("api_key".into(), "fake-gateway-key".into());
+    custom
+        .attributes
+        .insert("base_url".into(), format!("http://{}", listener.local_addr().unwrap()));
+    // No key on the default origin: Go and cliproxy-rs count locally there too.
+    let anthropic = fake(serde_json::json!({"type":"claude"}));
+
+    let system_turns = [
+        (
+            r#"{"model":"claude-sonnet-4-5","system":"top","messages":[{"role":"user","content":"one"},{"role":"system","content":"count me"},{"role":"assistant","content":"two"}]}"#,
+            expected_count(&["top", "user", "one", "system", "count me", "assistant", "two"]),
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-5","system":"top","messages":[{"role":"user","content":"one"},{"role":"system","content":[{"type":"text","text":"count me too"}]},{"role":"assistant","content":"two"}]}"#,
+            expected_count(&["top", "user", "one", "system", "count me too", "assistant", "two"]),
+        ),
+    ];
+    for (body, want) in &system_turns {
+        assert_eq!(
+            local_count(&executor, &custom, body).await.unwrap(),
+            (200, want.clone())
+        );
+        let refused = local_count(&executor, &anthropic, body).await.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.scope, &*refused.body),
+            (
+                400,
+                FailureScope::Request,
+                "Claude token count request message role must be user or assistant".as_bytes()
+            )
+        );
+    }
+    for (body, message) in [
+        (
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"tool","content":"hello"}]}"#,
+            "Claude token count request message role must be user, assistant, or system",
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"one"},{"role":"system","content":42}]}"#,
+            "Claude token count request message content must be a string or array",
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"one"},{"role":"system","content":[{"text":"missing type"}]}]}"#,
+            "Claude token count request content blocks must be typed objects",
+        ),
+    ] {
+        let refused = local_count(&executor, &custom, body).await.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.scope, &*refused.body),
+            (400, FailureScope::Request, message.as_bytes()),
+            "{body}"
+        );
+    }
+
+    let partial = [
+        (
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":"Partial output."}]}]}"#,
+            expected_count(&["user", "toolu_9", "Partial output."]),
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Read it."},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_7","name":"read_file","input":{"path":"a.txt"}}]}]}"#,
+            expected_count(&[
+                "user",
+                "Read it.",
+                "assistant",
+                "toolu_7",
+                "read_file",
+                r#"{"path":"a.txt"}"#,
+            ]),
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-5","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}]},{"role":"user","content":"Never mind."}]}"#,
+            expected_count(&["assistant", "toolu_1", "lookup", "{}", "user", "Never mind."]),
+        ),
+    ];
+    for (body, want) in &partial {
+        for credential in [&custom, &anthropic] {
+            assert_eq!(
+                local_count(&executor, credential, body).await.unwrap(),
+                (200, want.clone()),
+                "{body}"
+            );
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "a local count sends nothing to either origin"
+    );
+}
+
 /// count_tokens checks `default` rules against the client's original request, not the
 /// working body (868e137): a default for a field only the original sets is not added.
 #[tokio::test]

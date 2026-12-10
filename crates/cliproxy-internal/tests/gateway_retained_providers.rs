@@ -528,6 +528,131 @@ async fn a_failed_response_keeps_the_usage_it_reported() {
     }
 }
 
+/// #248: a Muse refusal (a `refusal` content part, as Meta's Responses schema documents
+/// it at dev.meta.ai/docs/api-reference/responses/schemas, read 2026-12-10) that only the
+/// terminal event carries reaches every client format, streamed and buffered: a Chat
+/// client as the message's `refusal` (OpenAI Chat Completions), a Claude client as text,
+/// a Responses client as sent. The record is the answer's usage, not a failure.
+#[tokio::test]
+async fn meta_refusals_reach_every_client_and_settle_their_usage() {
+    const REFUSAL: &str = "I can't help with that request.";
+    let created = r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_r","object":"response","status":"in_progress","output":[]}}"#;
+    let completed = serde_json::json!({"type":"response.completed","sequence_number":1,"response":{
+        "id":"resp_r","object":"response","status":"completed","model":"muse-spark-1.3",
+        "output":[{"id":"msg_r","type":"message","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":REFUSAL}]}],
+        "usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}});
+    for client in [Client::Responses, Client::Chat, Client::Messages] {
+        for stream in [false, true] {
+            let label = format!("{client:?} stream={stream}");
+            let reply = Reply::sse(format!("data: {created}\n\ndata: {completed}\n\n"));
+            let proxy = proxy(Provider::Meta, vec![reply]).await;
+            record_usage(&proxy);
+            let answer = send(&proxy, client, client.body(Provider::Meta.model(), stream)).await;
+            assert_eq!(answer.status, 200, "{label}: {}", answer.body);
+            let (mut text, mut refusal) = (String::new(), String::new());
+            let events: Vec<Value> = if stream {
+                sse_data(&answer.body)
+                    .iter()
+                    .filter(|d| *d != "[DONE]")
+                    .map(|d| serde_json::from_str(d).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_str(&answer.body).unwrap()]
+            };
+            for event in &events {
+                match (client, stream) {
+                    (Client::Responses, true) => {
+                        if event["type"] == "response.completed" {
+                            refusal += event["response"]["output"][0]["content"][0]["refusal"]
+                                .as_str()
+                                .unwrap();
+                        }
+                    }
+                    (Client::Responses, false) => {
+                        refusal += event["output"][0]["content"][0]["refusal"].as_str().unwrap();
+                    }
+                    (Client::Chat, true) => {
+                        text += event["choices"][0]["delta"]["content"].as_str().unwrap_or_default();
+                        refusal += event["choices"][0]["delta"]["refusal"].as_str().unwrap_or_default();
+                    }
+                    (Client::Chat, false) => {
+                        text += event["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+                        refusal += event["choices"][0]["message"]["refusal"].as_str().unwrap_or_default();
+                    }
+                    (Client::Messages, true) => {
+                        if event["type"] == "content_block_delta" {
+                            text += event["delta"]["text"].as_str().unwrap_or_default();
+                        }
+                    }
+                    (Client::Messages, false) => {
+                        for block in event["content"].as_array().unwrap() {
+                            text += block["text"].as_str().unwrap_or_default();
+                        }
+                    }
+                }
+            }
+            let expected = match client {
+                Client::Messages => (REFUSAL, ""),
+                _ => ("", REFUSAL),
+            };
+            assert_eq!((text.as_str(), refusal.as_str()), expected, "{label}: {}", answer.body);
+            let records = usage_records(&proxy, 1).await;
+            let [record] = records.as_slice() else {
+                panic!("{label}: one record, got {records:?}");
+            };
+            assert_eq!(record["failed"], false, "{label}: {record}");
+            let tokens = &record["tokens"];
+            assert_eq!(
+                [
+                    &tokens["input_tokens"],
+                    &tokens["output_tokens"],
+                    &tokens["total_tokens"]
+                ],
+                [10, 5, 15],
+                "{label}: {record}"
+            );
+        }
+    }
+}
+
+/// #248: Meta ends every stream with `response.completed`, `response.incomplete` or
+/// `response.failed` (dev.meta.ai/docs/protocols/responses, read 2026-12-10). A Muse
+/// stream that closes before one is no finished answer for any client: a streaming
+/// client gets what arrived and no normal stop, a buffered one an error, and the record
+/// is a failure.
+#[tokio::test]
+async fn a_muse_stream_closed_before_its_terminal_event_fails() {
+    let created = r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_x","object":"response","status":"in_progress","output":[]}}"#;
+    let delta = r#"{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_x","output_index":0,"content_index":0,"delta":"Half"}"#;
+    for client in [Client::Responses, Client::Chat, Client::Messages] {
+        for stream in [false, true] {
+            let label = format!("{client:?} stream={stream}");
+            let reply = Reply::sse(format!("data: {created}\n\ndata: {delta}\n\n"));
+            let proxy = proxy(Provider::Meta, vec![reply]).await;
+            record_usage(&proxy);
+            let answer = send(&proxy, client, client.body(Provider::Meta.model(), stream)).await;
+            if stream {
+                assert!(answer.body.contains("Half"), "{label}: {}", answer.body);
+                for stop in [
+                    r#""type":"response.completed""#,
+                    r#""type":"message_stop""#,
+                    r#""finish_reason":"stop""#,
+                ] {
+                    assert!(!answer.body.contains(stop), "{label}: {}", answer.body);
+                }
+            } else {
+                assert!(answer.status >= 400, "{label}: {} {}", answer.status, answer.body);
+                assert!(!answer.body.contains("Half"), "{label}: {}", answer.body);
+            }
+            let records = usage_records(&proxy, 1).await;
+            let [record] = records.as_slice() else {
+                panic!("{label}: one record, got {records:?}");
+            };
+            assert_eq!(record["failed"], true, "{label}: {record}");
+        }
+    }
+}
+
 /// #178: a Grok record carries the cost and server-side tool counts xAI reported in the
 /// terminal event's `usage` (docs.x.ai API reference, read 2026-11-14), buffered and
 /// streamed: the executor passes them to usage unchanged.
@@ -697,6 +822,42 @@ async fn the_semantic_checks_reject_a_mutated_capture() {
         )
         .is_err(),
         "upstream key leaked"
+    );
+}
+
+/// #263: Go v8.1.19 (`7fd90c7a`) serves `/muse-code/*` beside `/v1` for the Muse Code
+/// CLI and relays three of them to Meta with a pooled Meta credential. This fork does not
+/// adopt them (docs/NOT-ADOPTED.md, "Muse Code client routes"): each answers the plain
+/// 404 of an unknown path, even with a valid client key and a Meta credential configured,
+/// and nothing reaches the Meta upstream.
+#[tokio::test]
+async fn muse_code_client_routes_are_not_relayed() {
+    let proxy = proxy(Provider::Meta, vec![]).await;
+    let client = wreq::Client::new();
+    for (method, path) in [
+        ("GET", "/muse-code/models"),
+        ("GET", "/muse-code/config?channel=public"),
+        ("POST", "/muse-code/search"),
+        ("POST", "/muse-code/browser_open"),
+        ("POST", "/muse-code/key"),
+        ("GET", "/v1/muse-code/models"),
+    ] {
+        let response = client
+            .request(method.parse().unwrap(), format!("{}{path}", proxy.url))
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .header("content-type", "application/json")
+            .body(r#"{"query":"local question"}"#)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert!(!body.contains(META_KEY), "{method} {path} leaked the Meta key");
+    }
+    assert!(
+        proxy.upstream.http().is_empty(),
+        "a /muse-code request reached the Meta upstream"
     );
 }
 

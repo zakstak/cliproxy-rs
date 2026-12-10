@@ -4,7 +4,8 @@
 //! must list it, and `Access-Control-Allow-Headers: *` does not
 //! (<https://fetch.spec.whatwg.org/#cors-preflight-fetch>, CORS-preflight fetch;
 //! MDN "Access-Control-Allow-Headers"). Go v8.0.67 058b803b made the same change.
-//! The origin policy (`*`) and the absence of credentials stay as they were.
+//! The origin policy (`*`) and the absence of credentials stay as they were for the
+//! client routes of a proxy with client keys; management routes grant no origin.
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -58,7 +59,7 @@ async fn serve() -> Server {
     let state = Management::with_options(rt.clone(), path, management::Options::default());
     let app = cliproxy_internal::gateway::app(rt.clone(), management::router(state.clone()));
     let app = cliproxy_internal::gateway::safe_mode::router(&rt, app);
-    let app = app.layer(axum::middleware::from_fn(management::cors));
+    let app = app.layer(axum::middleware::from_fn_with_state(rt.clone(), management::cors));
     let app = cliproxy_internal::gateway::request_logging::router(&state, app);
     let app = cliproxy_internal::gateway::body_limit::layer(&rt, app);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -151,21 +152,38 @@ async fn preflight_lists_authorization_and_requested_headers() {
         .await,
         format!("{FIXED}, X-Stainless-Os, Openai-Beta")
     );
-    // Management and unknown paths share the global middleware, unauthenticated.
-    assert_eq!(
-        preflight(
-            &server,
-            "/v0/management/config",
-            "GET",
-            "authorization,x-management-key"
-        )
-        .await,
-        format!("{FIXED}, X-Management-Key")
-    );
+    // Unknown paths share the global middleware, unauthenticated.
     assert_eq!(
         preflight(&server, "/no/such/route", "DELETE", "authorization").await,
         FIXED
     );
+}
+
+/// Management routes still end every preflight with 204 before authentication, but
+/// grant no origin: the dashboard calls them from its own origin
+/// (docs/DIFFERENCES-FROM-GO.md "CORS").
+#[tokio::test]
+async fn management_preflights_grant_nothing() {
+    let server = serve().await;
+    for path in ["/v0/management/config", "/v8/management/config", "/v8/management"] {
+        let response = wreq::Client::new()
+            .request(wreq::Method::OPTIONS, format!("{}{path}", server.base))
+            .header("Origin", ORIGIN)
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Headers", "authorization,x-management-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204, "{path}");
+        for name in [
+            "access-control-allow-origin",
+            "access-control-allow-headers",
+            "access-control-allow-methods",
+            "access-control-expose-headers",
+        ] {
+            assert_eq!(header(&response, name), None, "{path} {name}");
+        }
+    }
 }
 
 #[tokio::test]

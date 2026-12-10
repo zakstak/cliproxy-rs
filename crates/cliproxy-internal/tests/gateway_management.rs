@@ -140,6 +140,19 @@ impl Fixture {
         yaml: impl Fn(&std::path::Path, &str) -> String,
         codex: cliproxy_internal::providers::codex::CodexExecutor,
     ) -> Self {
+        Self::from_yaml_executors(
+            name,
+            yaml,
+            Executors {
+                claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+                codex,
+                meta: Default::default(),
+                xai: Default::default(),
+            },
+        )
+    }
+    /// [`Self::from_yaml`] with its executors.
+    fn from_yaml_executors(name: &str, yaml: impl Fn(&std::path::Path, &str) -> String, executors: Executors) -> Self {
         let dir = std::env::temp_dir().join(format!("manage-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("auth")).unwrap();
         let path = dir.join("config.yaml");
@@ -152,12 +165,7 @@ impl Fixture {
         let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
             cfg.clone(),
             loaded,
-            Executors {
-                claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
-                codex,
-                meta: Default::default(),
-                xai: Default::default(),
-            },
+            executors,
         ));
         // As the binary records what it loaded.
         rt.store().note_loaded(&scan.read);
@@ -980,10 +988,12 @@ async fn config_writes_honour_if_match_against_the_file_etag() {
         }
         req.send()
     };
-    // `TestConfigV8ETagExposedForCORS`: every answer lets a cross-origin page read it.
+    // Go `TestConfigV8ETagExposedForCORS` lets a cross-origin page read every answer;
+    // cliproxy-rs grants management responses no CORS (DIFFERENCES-FROM-GO.md), and the
+    // dashboard reads the ETag from its own origin.
     let tag = |r: &wreq::Response| {
-        let exposed = r.headers()["access-control-expose-headers"].to_str().unwrap();
-        assert!(exposed.split(',').any(|h| h.trim() == "ETag"), "{exposed}");
+        assert!(!r.headers().contains_key("access-control-expose-headers"));
+        assert!(!r.headers().contains_key("access-control-allow-origin"));
         r.headers()["etag"].to_str().unwrap().to_owned()
     };
     let (put, patch, delete, get) = (
@@ -1958,6 +1968,347 @@ async fn file_credential_prefix_patch_refreshes_the_registry() {
     assert_eq!(r.status(), 200);
     assert!(f.rt.registry().ids().any(|m| m.starts_with("new/")));
     server.abort();
+}
+
+/// Issue #256 (Go 4fba8f1a): a credential's `model_aliases`, added, replaced or
+/// cleared through the fields patch, reach the model list and the upstream model of
+/// the next request at once, are what a fresh load of the saved file reads, override
+/// the global `oauth.model-alias` only on that credential, and leave other credentials
+/// alone.
+#[tokio::test]
+async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
+    use cliproxy_internal::catalog::dynamic::{execution_models, global_aliases};
+    use std::sync::Mutex;
+    // A local Claude upstream recording each call's access token and model.
+    let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen = calls.clone();
+    let mock = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let seen = seen.clone();
+        async move {
+            let token = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .trim_start_matches("Bearer ")
+                .to_owned();
+            let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap();
+            let model = serde_json::from_slice::<Value>(&body).unwrap()["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().unwrap().push((token, model));
+            (
+                [("content-type", "application/json")],
+                r#"{"id":"msg_1","type":"message","role":"assistant","content":[]}"#,
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let mock_server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    // A loopback `base_url` with a direct proxy lets the test runtime dial the mock
+    // after a patch re-synthesizes the credential from its file.
+    let account = |token: &str| {
+        format!(r#"{{"type":"claude","access_token":"{token}","base_url":"{upstream}","proxy_url":"direct"}}"#)
+    };
+    let f = Fixture::from_yaml_executors(
+        "acct-aliases",
+        |auth, hash| {
+            std::fs::write(auth.join("a.json"), account("fake-token-a")).unwrap();
+            std::fs::write(auth.join("b.json"), account("fake-token-b")).unwrap();
+            format!(
+                "config-version: 8\nmanagement:\n  secret-key: '{hash}'\naccess:\n  api-keys: [fake-client]\n\
+                 oauth:\n  auth-dir: {}\n  model-alias:\n    claude:\n      - name: claude-opus-4-6\n        alias: team-opus\n",
+                auth.display()
+            )
+        },
+        Executors {
+            claude: ClaudeExecutor::new(&upstream).unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    );
+    let auth = f.dir.join("auth");
+    let id_of = |file: &str| {
+        let snapshot = f.rt.store().snapshot();
+        snapshot
+            .iter()
+            .find(|c| c.id.ends_with(file))
+            .unwrap_or_else(|| panic!("{file} loaded"))
+            .id
+            .clone()
+    };
+    let (a, b) = (id_of("a.json"), id_of("b.json"));
+    let (base, server) = f.server().await;
+    let api = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = cliproxy_internal::gateway::app(f.rt.clone(), axum::Router::new());
+        (
+            url,
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+        )
+    };
+    let client = wreq::Client::new();
+    let patch = |body: Value| {
+        client
+            .patch(format!("{base}/v8/management/credentials/fields"))
+            .bearer_auth("fake-management-only")
+            .json(&body)
+            .send()
+    };
+    let listed = || async {
+        let r = client
+            .get(format!("{}/v1/models", api.0))
+            .bearer_auth("fake-client")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v = r.json::<Value>().await.unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    // The upstream call one request makes: its token and model.
+    let call = |model: &'static str| {
+        let calls = calls.clone();
+        let client = client.clone();
+        let url = format!("{}/v1/messages", api.0);
+        async move {
+            calls.lock().unwrap().clear();
+            let r = client
+                .post(url)
+                .header("x-api-key", "fake-client")
+                .header("content-type", "application/json")
+                .body(
+                    json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
+                )
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let got = calls.lock().unwrap().clone();
+            (status, got)
+        }
+    };
+    let target = |id: &str, model: &str| {
+        let c = f.rt.store().get(id).unwrap();
+        execution_models(&global_aliases(&f.rt.config()), &c, model).0.remove(0)
+    };
+    let supports = |id: &str, model: &str| f.rt.registry().client_supports(id, model);
+    // The `model_aliases` attribute a fresh scan of the saved files gives `id`, and the
+    // one the running store holds: equal after every edit.
+    let persisted = |id: &str| {
+        let scanned = cliproxy_internal::config::credentials::scan_auth_dir(&f.rt.config());
+        let fresh = scanned.credentials.iter().find(|c| c.id == id).unwrap();
+        let live = f.rt.store().get(id).unwrap();
+        assert_eq!(
+            fresh.attributes.get("model_aliases"),
+            live.attributes.get("model_aliases"),
+            "{id}: the running credential matches its saved file"
+        );
+        live.attributes
+            .get("model_aliases")
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+    };
+    let b_bytes = std::fs::read(auth.join("b.json")).unwrap();
+    let b_revision = f.rt.store().get(&b).unwrap().revision;
+    let b_unaffected = |stage: &str| {
+        assert_eq!(std::fs::read(auth.join("b.json")).unwrap(), b_bytes, "{stage}: b.json");
+        assert_eq!(
+            f.rt.store().get(&b).unwrap().revision,
+            b_revision,
+            "{stage}: b revision"
+        );
+        assert_eq!(persisted(&b), None, "{stage}: b has no aliases of its own");
+        assert!(supports(&b, "team-opus"), "{stage}: b registers the global alias");
+        assert_eq!(
+            target(&b, "team-opus"),
+            "claude-opus-4-6",
+            "{stage}: b keeps the global alias"
+        );
+        assert!(!supports(&b, "acct-opus") && !supports(&b, "acct-sonnet"), "{stage}");
+    };
+
+    // Before: only the global alias.
+    assert!(listed().await.contains("team-opus"));
+    assert!(!listed().await.contains("acct-opus"));
+    assert!(supports(&a, "team-opus") && supports(&b, "team-opus"));
+    assert_eq!(target(&a, "team-opus"), "claude-opus-4-6");
+
+    // The management key stays required: an unauthenticated edit changes nothing.
+    let r = client
+        .patch(format!("{base}/v8/management/credentials/fields"))
+        .json(&json!({"name": "a.json", "model_aliases": [{"name": "claude-opus-4-7", "alias": "acct-opus"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(!listed().await.contains("acct-opus"));
+
+    // Add: an account alias, and one that overrides the global alias on this account.
+    let added = json!([
+        {"name": "claude-opus-4-7", "alias": "acct-opus"},
+        {"name": "claude-opus-4-8", "alias": "team-opus"},
+    ]);
+    let r = patch(json!({"name": "a.json", "model_aliases": added})).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(on_disk_json(&auth.join("a.json"))["model_aliases"], added);
+    assert_eq!(persisted(&a), Some(added.clone()));
+    let models = listed().await;
+    assert!(
+        models.contains("acct-opus") && models.contains("team-opus"),
+        "{models:?}"
+    );
+    assert!(supports(&a, "acct-opus") && supports(&a, "team-opus"));
+    assert_eq!(target(&a, "team-opus"), "claude-opus-4-8", "the account alias wins");
+    assert_eq!(
+        call("acct-opus").await,
+        (200, vec![("fake-token-a".to_owned(), "claude-opus-4-7".to_owned())])
+    );
+    b_unaffected("added");
+
+    // Replace, through the legacy key name.
+    let replaced = json!([{"name": "claude-sonnet-4-6", "alias": "acct-sonnet"}]);
+    let r = patch(json!({"name": "a.json", "model-aliases": replaced}))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let saved = on_disk_json(&auth.join("a.json"));
+    assert_eq!(saved["model_aliases"], replaced);
+    assert!(saved.get("model-aliases").is_none());
+    assert_eq!(persisted(&a), Some(replaced.clone()));
+    let models = listed().await;
+    assert!(
+        models.contains("acct-sonnet") && !models.contains("acct-opus"),
+        "{models:?}"
+    );
+    assert!(!supports(&a, "acct-opus") && supports(&a, "acct-sonnet") && supports(&a, "team-opus"));
+    assert_eq!(target(&a, "team-opus"), "claude-opus-4-6", "the global alias is back");
+    assert_eq!(
+        call("acct-sonnet").await,
+        (200, vec![("fake-token-a".to_owned(), "claude-sonnet-4-6".to_owned())])
+    );
+    let (status, sent) = call("acct-opus").await;
+    assert!(status != 200 && sent.is_empty(), "{status} {sent:?}");
+    b_unaffected("replaced");
+
+    // Clear, with null and with an empty list.
+    for cleared in [Value::Null, json!([])] {
+        let r = patch(json!({"name": "a.json", "model_aliases": replaced}))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(listed().await.contains("acct-sonnet"));
+        let r = patch(json!({"name": "a.json", "model_aliases": cleared}))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{cleared}");
+        assert_eq!(on_disk_json(&auth.join("a.json"))["model_aliases"], cleared);
+        assert_eq!(persisted(&a), None, "{cleared}");
+        assert!(!listed().await.contains("acct-sonnet"), "{cleared}");
+        assert!(!supports(&a, "acct-sonnet") && supports(&a, "team-opus"), "{cleared}");
+        assert!(
+            listed().await.contains("team-opus"),
+            "{cleared}: the global alias stays"
+        );
+        assert_eq!(target(&a, "team-opus"), "claude-opus-4-6", "{cleared}");
+        let (status, sent) = call("acct-sonnet").await;
+        assert!(status != 200 && sent.is_empty(), "{cleared}: {status} {sent:?}");
+        b_unaffected("cleared");
+    }
+    server.abort();
+    api.1.abort();
+    mock_server.abort();
+}
+
+/// Issue #256 (Go 4fba8f1a): the fields patch takes `model_aliases` (or its legacy
+/// name) only whole, as an object array or null. Any other shape is a 400 that changes
+/// nothing, instead of a saved list the auth loader would drop with every alias in it.
+#[tokio::test]
+async fn model_alias_writes_are_validated() {
+    let aliases = r#"[{"name":"claude-opus-4-6","alias":"kept"}]"#;
+    let f = Fixture::from_yaml("alias-writes", |auth, hash| {
+        std::fs::write(
+            auth.join("credential.json"),
+            format!(r#"{{"type":"claude","model_aliases":{aliases}}}"#),
+        )
+        .unwrap();
+        format!(
+            "config-version: 8\nmanagement:\n  secret-key: '{hash}'\noauth:\n  auth-dir: {}\n",
+            auth.display()
+        )
+    });
+    let auth = f.dir.join("auth");
+    let (base, server) = f.server().await;
+    let client = wreq::Client::new();
+    let current = || f.rt.store().get("credential.json").unwrap();
+    let before = (
+        current().attributes.get("model_aliases").cloned(),
+        std::fs::read(auth.join("credential.json")).unwrap(),
+    );
+    assert!(before.0.is_some());
+    assert!(f.rt.registry().client_supports("credential.json", "kept"));
+    for (fields, message) in [
+        (
+            r#""model_aliases":"kept""#,
+            "model_aliases must be an object array or null",
+        ),
+        (
+            r#""model-aliases":true"#,
+            "model_aliases must be an object array or null",
+        ),
+        (r#""model_aliases":{}"#, "model_aliases must be an object array or null"),
+        (
+            r#""model_aliases":["kept"]"#,
+            "model_aliases must be an object array or null",
+        ),
+        (
+            r#""model_aliases":[{"name":"claude-opus-4-6","alias":"kept"},null]"#,
+            "model_aliases must be an object array or null",
+        ),
+        (
+            r#""model_aliases":[[]]"#,
+            "model_aliases must be an object array or null",
+        ),
+        (
+            r#""model_aliases.0":{"alias":"x"}"#,
+            "model_aliases does not support nested fields",
+        ),
+        (
+            r#""model-aliases.0.alias":"x""#,
+            "model_aliases does not support nested fields",
+        ),
+    ] {
+        let r = client
+            .patch(format!("{base}/v8/management/credentials/fields"))
+            .bearer_auth("fake-management-only")
+            .header("content-type", "application/json")
+            .body(format!(r#"{{"name":"credential.json","note":"changed",{fields}}}"#))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{fields}");
+        assert_eq!(r.json::<Value>().await.unwrap(), json!({"error": message}), "{fields}");
+        let after = (
+            current().attributes.get("model_aliases").cloned(),
+            std::fs::read(auth.join("credential.json")).unwrap(),
+        );
+        assert_eq!(after, before, "{fields}: a rejected patch changes nothing");
+        assert!(f.rt.registry().client_supports("credential.json", "kept"), "{fields}");
+    }
+    server.abort();
+}
+
+fn on_disk_json(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 /// Update checks use exactly one credential-free HEAD, never follow redirects,

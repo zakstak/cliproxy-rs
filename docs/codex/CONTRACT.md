@@ -33,8 +33,10 @@ The contract uses these sources:
 
 Selected source-refresh rules and fixtures cite researched first-party main at
 [`5c3ff1dabf64`](https://github.com/openai/codex/tree/5c3ff1dabf644169f4bd74b215719f381e4fdb3f).
-These include terminal request rejections and file-backed tool-output audio. Those
-references do not move the contract pin. Each fixture records its revision in
+These include terminal request rejections and file-backed tool-output audio. The header
+refresh of #246 cites researched main
+[`bd88bcfa05ee`](https://github.com/openai/codex/tree/bd88bcfa05eedaa3adcfa3cf2ca6805218f5e7cb)
+([Header ownership](#header-ownership)). Those references do not move the contract pin. Each fixture records its revision in
 `manifest.json`, and each adopted rule identifies its source below.
 
 The following rules decide how to use the sources:
@@ -684,8 +686,9 @@ the current config. A key removed from `api-keys` stops the next send, and the
 connection never acts as another accepted key it also presents. A refused frame reaches
 no upstream, and the client gets a 401 `error` event that names no key; at admission the
 connection stays open, and a refusal at the write itself ends the turn or the steering
-stream with that event. With no client keys configured, access is open, as for a new
-connection. Client keys are proxy access control, not a Codex payload rule: the frame
+stream with that event. With no client keys configured, the connection is checked as a
+new one would be: open, or, in the keyless local-only mode, refused unless the upgrade
+came from this machine ([DIFFERENCES-FROM-GO.md](../DIFFERENCES-FROM-GO.md#keyless-proxy-and-browser-requests)). Client keys are proxy access control, not a Codex payload rule: the frame
 itself is never changed.
 
 ### Requests
@@ -1377,6 +1380,7 @@ The strict mode is the Codex route's alone.
 | A system prompt becomes a leading `developer` message (Claude `system` text blocks, a Chat `system` message, Gemini `systemInstruction` text parts); an Interactions system instruction becomes `instructions` | All | First-party base instructions as a developer message (`core/src/client.rs:1214-1224`); Responses `instructions` |
 | A tool declaration becomes `{"type":"function","name","description","parameters","strict"}` from Claude `input_schema`, Chat `function.parameters`, Gemini `parameters` or `parametersJsonSchema`, or an Interactions declaration. The schema is the caller's, as sent: `$schema`, `pattern`, `patternProperties`, literal data and unknown keywords stay. In a Gemini `parameters` schema only, an upper-case `type` name becomes the JSON Schema name, and only at schema positions (the schema itself, `properties` values, `items`, `anyOf` entries). `parametersJsonSchema` is JSON Schema already and is not changed | All | Responses function tools; first-party `tools/src/responses_api.rs:33-45` (`strict: false` when the caller sets none); Gemini `Type` enum against JSON Schema `type` |
 | A tool call and its result keep the caller's call ID, however long, and the tool name | All | Responses `call_id` pairing |
+| A Chat tool message answers the call its `tool_call_id` names, also after later user, system or assistant messages, and its output stays where the client put it. A tool message without an ID answers only the calls of the latest assistant message (#244) | Chat | Responses pairs an output with its call by `call_id` anywhere after the call: first-party Codex collects outputs across the whole history and adds one only for a call that has none (`core/src/context_manager/normalize.rs:21-60` `ensure_call_outputs_present`, `:171-230` `remove_orphan_outputs`) |
 | A tool name over 64 bytes is shortened, and the response maps the short name back | Claude, Chat, Gemini, Interactions | OpenAI function names allow at most 64 characters |
 | A Chat custom tool in its documented nested form, `{"type":"custom","custom":{"name","description","format"}}`, becomes the Responses custom tool `{"type":"custom","name","description","format"}`; a grammar format `{"type":"grammar","grammar":{"syntax","definition"}}` becomes `{"type":"grammar","syntax","definition"}`. A nested custom `tool_choice` becomes `{"type":"custom","name"}`. The nested name takes part in shortening like any declared name, so the declaration, the `tool_choice`, a history `custom` call and the response's name map agree. The flat Responses form is accepted as before (#170) | Chat | OpenAI Chat Completions custom tools and custom tool calls are nested under `custom`; Responses custom tools and `tool_choice` are flat |
 | Claude `tool_result` content becomes `function_call_output` text or input parts (text, images in any representable source, and documents as Claude documents convert below) | Claude | Responses `function_call_output.output` |
@@ -1444,8 +1448,10 @@ Content, including content nested in tool results and system prompts:
   documents them and Claude Code sends them (#170);
 - audio or video in a Chat tool message, and a tool message `file` with no file ID,
   data or URL;
-- a Chat `refusal` part, an audio part without data, a tool result without its call, a
-  duplicated call ID, or a call of an unknown type;
+- a Chat `refusal` part, an audio part without data, a tool result without its call (an
+  ID-less result after a later message included), a duplicated call ID, a result whose
+  ID two unanswered calls of different assistant messages share, once the batch that
+  declared the second has ended (#244), or a call of an unknown type;
 - a Chat custom tool without a name, nested or flat, and a nested custom tool with members
   beside `type` and `custom`;
 - Gemini `executableCode` and other parts it cannot convert, a thought with text, a
@@ -1476,6 +1482,32 @@ gets a signature-only block, which the client sends back as the opaque `reasonin
 item; an unsigned blank block would be refused on that replay, because Codex cannot
 carry reasoning text without its encrypted content (#168). Test: `codex_translated.rs`
 `reasoning_summaries_read_the_same_streamed_and_buffered`.
+
+Each assistant `message` item reaches the client once, in the order the upstream sends
+it (#244). Its text streams as its `output_text.delta` events. A message whose text
+arrives only on its `output_item.done`, a stream first-party Codex reads
+(`codex-api/src/sse/responses.rs:821-888`), is shown from that item. A delta counts for
+the item it names by `item_id` or `output_index` (OpenAI's
+[streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events)),
+and a delta that names neither counts for the only open message, as the first-party
+reader takes it (`:394-398`, `:780-820`). So one message's deltas neither hide another
+message's done-only text nor let their own text repeat. A Claude client gets each
+message as its own text blocks. A Chat client gets the texts in order with nothing
+between them, as a buffered answer joins them and as OpenAI's `Response.output_text`
+does. A stream keeps arrival order: when two messages overlap, a done-only text follows
+the text that already streamed. Fixtures `sse-messages-done-only`,
+`sse-message-deltas-then-done-only` and `sse-overlapping-messages`. Test:
+`gateway_codex_translated.rs` `each_answer_message_reaches_the_client_once_in_order`.
+
+A message's `refusal` content part (OpenAI's Responses `RefusalContent`, streamed as
+`response.refusal.delta`) follows the rule above on its own: it is shown once whether
+it streams or arrives only on the done item, and whether the message's `output_text`
+streamed decides nothing about it, nor the other way round (#248). A Chat client
+gets it as the message's `refusal`, `delta.refusal` in a stream, the field OpenAI's Chat
+Completions API defines for a refusal, never as `content`. A Claude client gets it as
+text, because Claude Messages has no refusal block. The finish is not changed by it.
+Tests: `codex_chat_response.rs` `refusals_are_the_chat_refusal_field` and
+`codex_claude_response.rs` `refusals_are_claude_text_once`.
 
 An assistant message's `phase` (#112) is not translated. `commentary` is visible mid-turn
 text that tool calls may follow, and `final_answer` the turn's answer
@@ -1579,13 +1611,13 @@ request silently, and none of them turns a rewrite back on.
 | Sign in with ChatGPT credentials (`use_siwc`) | Auth file | The native and translated routes, with no profile rule. Go's SIWC body rules (`store`, `stream`, dropped `temperature`, `max_output_tokens`, `max_completion_tokens`, `prompt_cache_retention`, `prompt_cache_options` and blank `instructions`, collapsed `configuration_update` items, stripped steer items) are deleted. Token handling and the identity policy stay. | OpenAI's SIWC documentation lists what the profile accepts ([SIWC Responses profile](#siwc-responses-profile)). Those are rules for the caller, not permitted edits, so the proxy adds nothing and the upstream judges the client's request |
 | `upstream.codex.stream-bootstrap-buffering`, `stream-bootstrap-timeout` | Config | Kept: leading events are held, never changed | Failover before delivery |
 | `upstream.codex.model-level-cooling` | Config | Kept: failure classification only | Scheduler state |
-| `upstream.codex.disable-codex-cloaking`, `codex_disable_cloaking` attribute | Config, credential | Kept with its one remaining effect: a native WebSocket handshake carries the caller's session headers. No value changes identity. | [IDENTITY.md](IDENTITY.md) (#26) |
+| `upstream.codex.disable-codex-cloaking`, `codex_disable_cloaking` attribute | Config, credential | Kept with its one remaining effect: a native WebSocket handshake carries the caller's session headers (`session-id`, `session_id`, `conversation_id`, and their repeated lines) instead of the proxy's prompt-cache session. `thread-id` and `x-codex-window-id` reach the handshake with any value (#246). No value changes identity. | [IDENTITY.md](IDENTITY.md) (#26) |
 | `oauth.providers.codex.header-defaults.user-agent` | Config | Refused (#26) | [IDENTITY.md](IDENTITY.md) |
 | `oauth.providers.codex.header-defaults.beta-features` | Config | Kept: the `x-codex-beta-features` default for OAuth requests when the caller sends none | Protocol negotiation; [IDENTITY.md](IDENTITY.md) (#26) |
 | Operator `headers` on Codex credentials, catalog `override_header` | Config, auth file, Home, catalog | Identity and credential headers refused, others applied (#26) | [IDENTITY.md](IDENTITY.md) |
 | `plugins` section (interceptors, normalizers, translators, executors, model callbacks and every other native plugin hook) | Config, Home config | Refused: the config does not load, a reload keeps the running one, a Management API write is refused with `422`, and the plugin routes answer `410`. No plugin code runs on any route (#47). | Native plugins are removed ([DIFFERENCES-FROM-GO.md](../DIFFERENCES-FROM-GO.md)) |
 | Top-level `quota_probe` credential metadata | Auth files, credential uploads and edits, Home dispatch | Refused for any value. Local scans skip the credential with a migration warning; uploads and edits return `400` before persistence, and Home dispatch returns `502 invalid_auth`. Unknown nested metadata stays unchanged. | The declarative quota probe was removed with native plugins (#47). Use `requests/api-call` with `$TOKEN$` ([migration guide](../MIGRATING-FROM-GO.md#native-plugins)). |
-| Client headers (`User-Agent`, `originator`, `x-openai-subagent`, Responses Lite) | Client | Change no Codex body. They select only #5 and #6 failure delivery for official Codex clients, the identity policy, and, with session affinity, the account of a Guardian reviewer (`x-openai-subagent: guardian` with `x-codex-parent-thread-id`, as `core/src/client.rs` and `core/src/responses_metadata.rs` send them): it inherits its parent's account (#113) | Go used them to choose the multi-agent, `parallel_tool_calls`, `include` and tier rewrites, which are deleted |
+| Client headers (`User-Agent`, `originator`, `x-codex-window-id`, `x-codex-turn-metadata`, `x-openai-subagent`, Responses Lite) | Client | Change no Codex body. They select only #5 and #6 failure delivery for Codex clients ([Header ownership](#header-ownership)), the identity policy, and, with session affinity, the account of a Guardian reviewer (`x-openai-subagent: guardian` with `x-codex-parent-thread-id`, as `core/src/client.rs` and `core/src/responses_metadata.rs` send them): it inherits its parent's account (#113) | Go used them to choose the multi-agent, `parallel_tool_calls`, `include` and tier rewrites, which are deleted |
 | Codex-client response handling of the legacy path: namespace restoration, completed-output repair, usage-detail filling, `response.done` rename, Grok Build keepalive comments | Client headers | Deleted with the legacy path; every Codex answer passes unchanged | Response mutation |
 
 The tests in `crates/cliproxy-internal/tests/gateway_codex_settings.rs` send one request with every
@@ -1607,6 +1639,61 @@ The pinned client sends these request headers. The list is the evidence that
   `x-codex-routing-hint` (`core/src/client.rs:1424-1440`, 1559-1593 and 1627-1656).
 - `OpenAI-Beta: responses_websockets=2026-02-06` on the WebSocket handshake
   (`core/src/client.rs:176` and 1582-1585).
+
+### Header ownership
+
+[#246](https://github.com/zakstak/cliproxy-rs/issues/246) refreshed this table against
+the pin and researched first-party main
+[`bd88bcfa05ee`](https://github.com/openai/codex/tree/bd88bcfa05eedaa3adcfa3cf2ca6805218f5e7cb)
+(read 2026-12-10). That revision is source-refresh evidence. It does not move the contract
+pin. The pinned client builds the HTTP headers in `core/src/client.rs:1627-1656` and
+`codex-api/src/endpoint/responses.rs:76-90`, and the WebSocket handshake in
+`core/src/client.rs:1559-1593`. Both include `compatibility_headers`
+(`core/src/responses_metadata.rs:390-416`). The proxy's allowlists are in
+`crates/cliproxy-internal/src/providers/codex_request.rs` (`source_headers`, `ws_headers`).
+
+"Caller" means the client's value goes upstream when it is not blank after trimming, unless
+the row says otherwise. An operator `headers` entry still replaces a permitted header
+([IDENTITY.md](IDENTITY.md)). The `siwc` profile forwards none of the caller's Codex
+metadata (#26, #92). Its requests carry the session only as `session_id` and
+`x-client-request-id`, and its handshake also carries `OpenAI-Beta`.
+
+| Header | Pinned client | Owner on the upstream request | Transports |
+| --- | --- | --- | --- |
+| `Authorization`, `chatgpt-account-id` | Its own login | The selected credential only. A caller's value is never forwarded. | Both |
+| `User-Agent`, `originator` | Its identity | The caller on a native exchange, otherwise the proxy ([IDENTITY.md](IDENTITY.md)) | Both |
+| `thread-id`, `x-codex-window-id` | Every request, from `build_session_headers` and `compatibility_headers` | Caller. Before #246, the handshake carried them only under `disable-codex-cloaking` on a Responses Lite frame. | Both |
+| `session-id` | Every request | HTTP: the caller's, else the proxy's prompt-cache session. Handshake: the proxy's prompt-cache session as `session_id` and `conversation_id`, unless `disable-codex-cloaking` applies to a Responses Lite frame. Then the caller's own `session-id`, `session_id` and `conversation_id` lines go instead ([Settings](#settings)). | Both |
+| `x-client-request-id`, `x-codex-turn-state`, `x-codex-turn-metadata` | Every request; turn state once the turn has one | Caller | Both |
+| `version` | Not sent | Caller, kept from Go | Both |
+| `x-codex-beta-features` | When features are on | Caller. Otherwise the handshake of an OAuth credential uses `header-defaults.beta-features`. | Both |
+| `x-openai-internal-codex-responses-lite` | Responses Lite | Caller. The handshake carries it only on a Responses Lite frame. | Both |
+| `x-responsesapi-include-timing-metrics` | When timing metrics are on | Caller | Handshake |
+| `OpenAI-Beta` | `responses_websockets=2026-02-06` | The caller's value when it names `responses_websockets=`, otherwise that value | Handshake |
+| `x-codex-routing-hint` | `chatgpt` only | The proxy, from the final body's model and tier, on OAuth credentials | Both |
+| `x-codex-exclude`, `x-codex-exclude-stream-fields` | Not at the pin. Research main sends `x-codex-exclude: tools[,usage.attribution]` and `x-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content` on every Responses request and handshake. A provider header can replace the second; an empty value opts out of the defaults (`core/src/client.rs:3087-3125`, 1643-1678, 1744-1775 and 2320-2323; `core/tests/suite/client_websockets.rs:311-314, 357-384`). | Caller, only on an exchange whose client reads the upstream's bytes (`Origin::Caller`): every line in order, an empty value included. The handshake keeps each value's bytes. Like every Codex HTTP header, an HTTP value is read as UTF-8 and invalid bytes are replaced. A request the proxy formulates (translation, Images) carries none. | Both |
+| `x-openai-subagent`, `x-codex-parent-thread-id` | Subagent and Guardian requests | Not forwarded. The proxy reads them for Guardian account affinity (#113). Their effect upstream is unknown. | Neither |
+| `x-codex-installation-id`, `x-oai-attestation` | The client installation and its attestation | Not forwarded. They describe the client's installation, not the selected credential's. The proxy never presents one installation's identity with another account's credential. | Neither |
+| `x-openai-internal-codex-residency` | When the client's managed configuration requires a residency (`login/src/auth/default_client.rs:493-506`) | Not forwarded. The requirement belongs to the client's own login. What it means for another account's credential is unknown. | Neither |
+
+Response exclusions change only what the upstream may leave out of its answer, and a
+client that sends them reads answers without those fields. The proxy reads none of
+these fields to classify, settle or account for a response. A reasoning
+`response.output_item.added` without `encrypted_content` counts as empty for bootstrap
+buffering, which holds a frame and never changes it
+([Native HTTP route](#native-http-route)). Neither OpenAI's documentation nor a live check
+shows whether the `chatgpt` or `api-key` backend honours either header, or what it does
+with an empty value. Both stay unknown. Go v8.1.19 (`b2e9927f`) forwards both headers but
+drops blank values, which would turn the client's empty opt-out into a missing header.
+
+**Codex client recognition.** #5 and #6 failure delivery go to a Codex client: a
+Codex `User-Agent` or `originator`, or a non-blank `x-codex-window-id` or
+`x-codex-turn-metadata` (`protocol::codex_client::is_codex_responses_client`). The
+app-server takes its originator from the integration's `clientInfo.name`
+(`app-server/src/startup_config.rs:94`), so an IDE integration reads Responses events
+with Codex's own reader under an originator that no list names. Every pinned Responses
+request still carries `x-codex-window-id` (`{thread_id}:{window_number}`,
+`core/src/session/mod.rs:5358`). Go v8.1.19 (`e427d6be`) uses the same two headers.
 
 The policy rules that already follow from the sources:
 

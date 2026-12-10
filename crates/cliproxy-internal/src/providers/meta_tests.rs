@@ -294,7 +294,9 @@ fn assert_downstream(r: &Run, name: &str) {
         "error-404-model" | "error-404-resets" => Some(404),
         "stream-error-event" | "stream-error-after-data-only" | "stream-completed-then-error" => Some(503),
         "nonstream-response-failed" => Some(502),
-        "nonstream-disconnect-before-completed" => Some(408),
+        // Meta ends every stream with a terminal event; `[DONE]` and the undocumented
+        // `response.done` are none (#248).
+        "nonstream-disconnect-before-completed" | "stream-plain-json-lines" | "stream-done-only" => Some(408),
         "remint-failure" => Some(500),
         "apply-patch-invalid-stream" | "apply-patch-invalid-nonstream" | "apply-patch-eof-stream" => Some(502),
         _ => None,
@@ -1278,9 +1280,14 @@ async fn apply_patch_stream_errors_stop_translation_and_emit_one_terminal_failur
         ]
     );
     assert_eq!(log.len(), 2);
-    let (out, log) = run(vec!["data: {\"a\":1}"], true).await;
-    assert_eq!(out, ["frame data: {\"a\":1}", "finished"]);
-    assert_eq!(log, ["event data: {\"a\":1}", "finish"]);
+    // A stream that reached its terminal event ends with the translator's finish.
+    let completed = "data: {\"type\":\"response.completed\",\"response\":{}}";
+    let (out, log) = run(vec!["data: {\"a\":1}", completed], true).await;
+    assert_eq!(
+        out,
+        ["frame data: {\"a\":1}", &format!("frame {completed}"), "finished"]
+    );
+    assert_eq!(log, ["event data: {\"a\":1}", &format!("event {completed}"), "finish"]);
 }
 
 #[tokio::test]
@@ -2230,5 +2237,470 @@ async fn claude_clients_read_the_same_reasoning_streamed_and_buffered() {
             crate::providers::reasoning_testkit::want(),
             "stream={stream}: {answer}"
         );
+    }
+}
+
+/// #248: Muse terminal answers, as a Responses stream Meta documents them
+/// (dev.meta.ai/docs/api-reference/responses/schemas and /docs/protocols/responses, read
+/// 2026-12-10): a message's content parts are `output_text` or `refusal`, a refusal
+/// streams as `response.refusal.delta`, and every stream ends with `response.completed`,
+/// `response.incomplete` or `response.failed`.
+mod terminal {
+    use super::*;
+
+    const REFUSAL: &str = "I can't help with that request.";
+
+    fn event(data: Value) -> String {
+        format!("event: {}\ndata: {data}\n\n", data["type"].as_str().unwrap())
+    }
+
+    fn created() -> String {
+        event(
+            json!({"type":"response.created","response":{"id":"resp_t","object":"response","status":"in_progress","model":"muse-spark-1.3","output":[]}}),
+        )
+    }
+
+    fn text_message(id: &str, text: &str) -> Value {
+        json!({"id":id,"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]})
+    }
+
+    fn refusal_message(id: &str) -> Value {
+        json!({"id":id,"type":"message","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":REFUSAL}]})
+    }
+
+    fn terminal(kind: &str, status: &str, output: Value, extra: Value) -> String {
+        let mut response = json!({"id":"resp_t","object":"response","status":status,"model":"muse-spark-1.3","output":output,
+            "usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}});
+        if let (Some(response), Some(extra)) = (response.as_object_mut(), extra.as_object()) {
+            response.extend(extra.clone());
+        }
+        event(json!({"type":kind,"response":response}))
+    }
+
+    fn completed(output: Value) -> String {
+        terminal("response.completed", "completed", output, json!({}))
+    }
+
+    /// A refusal streamed part by part, as Meta's schema lists the events.
+    fn streamed_refusal() -> String {
+        let delta = |d: &str| {
+            event(
+                json!({"type":"response.refusal.delta","item_id":"msg_r","output_index":0,"content_index":0,"delta":d}),
+            )
+        };
+        [
+            created(),
+            event(json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_r","type":"message","role":"assistant","status":"in_progress","content":[]}})),
+            event(json!({"type":"response.content_part.added","item_id":"msg_r","output_index":0,"content_index":0,"part":{"type":"refusal","refusal":""}})),
+            delta("I can't help "),
+            delta("with that request."),
+            event(json!({"type":"response.refusal.done","item_id":"msg_r","output_index":0,"content_index":0,"refusal":REFUSAL})),
+            event(json!({"type":"response.content_part.done","item_id":"msg_r","output_index":0,"content_index":0,"part":{"type":"refusal","refusal":REFUSAL}})),
+            event(json!({"type":"response.output_item.done","output_index":0,"item":refusal_message("msg_r")})),
+            completed(json!([refusal_message("msg_r")])),
+        ]
+        .concat()
+    }
+
+    /// What a client read: visible text, refusal text (Chat's own field), the stop and
+    /// the reported output tokens.
+    #[derive(Debug, Default, PartialEq)]
+    struct Read {
+        text: String,
+        refusal: String,
+        stop: String,
+        output_tokens: i64,
+    }
+
+    fn read(format: Format, stream: bool, answer: &str) -> Read {
+        let mut read = Read::default();
+        let events: Vec<Value> = if stream {
+            answer
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(str::trim)
+                .filter(|d| *d != "[DONE]")
+                .map(|d| serde_json::from_str(d).unwrap_or_else(|e| panic!("{d}: {e}")))
+                .collect()
+        } else {
+            vec![serde_json::from_str(answer).unwrap()]
+        };
+        for e in events {
+            match (format, stream) {
+                (Format::OpenAI, true) => {
+                    let choice = &e["choices"][0];
+                    read.text += choice["delta"]["content"].as_str().unwrap_or_default();
+                    read.refusal += choice["delta"]["refusal"].as_str().unwrap_or_default();
+                    if let Some(stop) = choice["finish_reason"].as_str() {
+                        read.stop = stop.into();
+                    }
+                    read.output_tokens = e["usage"]["completion_tokens"].as_i64().unwrap_or(read.output_tokens);
+                }
+                (Format::OpenAI, false) => {
+                    let message = &e["choices"][0]["message"];
+                    read.text = message["content"].as_str().unwrap_or_default().into();
+                    read.refusal = message["refusal"].as_str().unwrap_or_default().into();
+                    read.stop = e["choices"][0]["finish_reason"].as_str().unwrap_or_default().into();
+                    read.output_tokens = e["usage"]["completion_tokens"].as_i64().unwrap_or_default();
+                }
+                (Format::Claude, true) => match e["type"].as_str() {
+                    Some("content_block_delta") => read.text += e["delta"]["text"].as_str().unwrap_or_default(),
+                    Some("message_delta") => {
+                        read.stop = e["delta"]["stop_reason"].as_str().unwrap_or_default().into();
+                        read.output_tokens = e["usage"]["output_tokens"].as_i64().unwrap_or_default();
+                    }
+                    _ => {}
+                },
+                (Format::Claude, false) => {
+                    for block in e["content"].as_array().unwrap() {
+                        assert_eq!(block["type"], "text", "{e}");
+                        read.text += block["text"].as_str().unwrap();
+                    }
+                    read.stop = e["stop_reason"].as_str().unwrap_or_default().into();
+                    read.output_tokens = e["usage"]["output_tokens"].as_i64().unwrap_or_default();
+                }
+                _ => unreachable!(),
+            }
+        }
+        read
+    }
+
+    struct Answer {
+        body: String,
+        error: Option<ExecError>,
+        usage: std::sync::Arc<crate::providers::device_fixture::UsageLog>,
+    }
+
+    async fn answer(format: Format, stream: bool, sse: &str) -> Answer {
+        let fx = fixture("meta", "responses-nonstream-collected");
+        let origin = peer_origin(&fx).unwrap();
+        let mock =
+            Mock::start(&json!([{"status":200,"headers":[["Content-Type","text/event-stream"]],"body":sse}])).await;
+        let credential = meta_credential(&fx, &origin, &mock.url);
+        let mut req = request(&fx, "");
+        let usage = std::sync::Arc::new(crate::providers::device_fixture::UsageLog::default());
+        req.usage = usage.sink();
+        req.source_format = format;
+        req.response_format = format;
+        req.stream = stream;
+        req.body = Bytes::from(match format {
+            Format::Claude => json!({"model":"muse-spark-1.3","max_tokens":16,"stream":stream,"messages":[{"role":"user","content":"hi"}]}),
+            Format::OpenAI => json!({"model":"muse-spark-1.3","stream":stream,"messages":[{"role":"user","content":"hi"}]}),
+            _ => json!({"model":"muse-spark-1.3","stream":stream,"input":"hi"}),
+        }
+        .to_string());
+        req.original_body = req.body.clone();
+        let (mut body, mut error) = (String::new(), None);
+        match MetaExecutor::with_client(default_client())
+            .execute(&credential, req, &cfg())
+            .await
+        {
+            Err(e) => error = Some(e),
+            Ok(response) => match response.body {
+                ResponseBody::Buffered(bytes) => body = String::from_utf8(bytes.to_vec()).unwrap(),
+                ResponseBody::Stream(mut s) => {
+                    while let Some(item) = s.next().await {
+                        match item {
+                            Ok(chunk) => body.push_str(std::str::from_utf8(&chunk).unwrap()),
+                            Err(e) => error = Some(e),
+                        }
+                    }
+                }
+            },
+        }
+        Answer { body, error, usage }
+    }
+
+    /// A Chat client reads a refusal as the message's `refusal` (OpenAI Chat
+    /// Completions), a Claude client as text, once, streamed and buffered alike; and
+    /// whether the refusal streamed part by part or only the terminal event carried it.
+    #[tokio::test]
+    async fn refusals_reach_chat_and_claude_clients_once() {
+        let terminal_only = [created(), completed(json!([refusal_message("msg_r")]))].concat();
+        // The item and its done event, without parts or deltas.
+        let done_only = [
+            created(),
+            event(json!({"type":"response.output_item.done","output_index":0,"item":refusal_message("msg_r")})),
+            completed(json!([refusal_message("msg_r")])),
+        ]
+        .concat();
+        for (shape, sse) in [
+            ("streamed", streamed_refusal()),
+            ("terminal-only", terminal_only),
+            ("done-only", done_only),
+        ] {
+            for stream in [true, false] {
+                let label = format!("{shape} stream={stream}");
+                let chat = answer(Format::OpenAI, stream, &sse).await;
+                assert!(chat.error.is_none(), "{label}: {:?}", chat.error);
+                assert_eq!(
+                    read(Format::OpenAI, stream, &chat.body),
+                    Read {
+                        text: String::new(),
+                        refusal: REFUSAL.into(),
+                        stop: "stop".into(),
+                        output_tokens: 5
+                    },
+                    "{label}: {}",
+                    chat.body
+                );
+                let claude = answer(Format::Claude, stream, &sse).await;
+                assert!(claude.error.is_none(), "{label}: {:?}", claude.error);
+                assert_eq!(
+                    read(Format::Claude, stream, &claude.body),
+                    Read {
+                        text: REFUSAL.into(),
+                        refusal: String::new(),
+                        stop: "end_turn".into(),
+                        output_tokens: 5
+                    },
+                    "{label}: {}",
+                    claude.body
+                );
+            }
+        }
+    }
+
+    /// A stream whose messages only the terminal event carries, wholly or in part,
+    /// reaches Chat and Claude clients with every message once and in output order. A
+    /// message whose text streamed is not sent again, keyed by item ID or output index.
+    #[tokio::test]
+    async fn terminal_messages_that_did_not_stream_are_shown_once_in_order() {
+        let delta = |keys: Value, d: &str| {
+            let mut e = json!({"type":"response.output_text.delta","content_index":0,"delta":d});
+            e.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+            event(e)
+        };
+        let both = json!([text_message("msg_a", "First."), refusal_message("msg_b")]);
+        let cases = [
+            ("terminal only", [created(), completed(both.clone())].concat(), "First.", REFUSAL),
+            (
+                "first done, second terminal only",
+                [
+                    created(),
+                    event(
+                        json!({"type":"response.output_item.done","output_index":0,"item":text_message("msg_a","First.")}),
+                    ),
+                    completed(both.clone()),
+                ]
+                .concat(),
+                "First.",
+                REFUSAL,
+            ),
+            (
+                "first streamed by item ID without a done item",
+                [
+                    created(),
+                    delta(json!({"item_id":"msg_a"}), "Fir"),
+                    delta(json!({"item_id":"msg_a"}), "st."),
+                    completed(both.clone()),
+                ]
+                .concat(),
+                "First.",
+                REFUSAL,
+            ),
+            (
+                "first streamed by output index without a done item",
+                [
+                    created(),
+                    event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}})),
+                    delta(json!({"output_index":0}), "First."),
+                    completed(both.clone()),
+                ]
+                .concat(),
+                "First.",
+                REFUSAL,
+            ),
+            (
+                // The terminal output is rebuilt from done items that all streamed, at
+                // positions that differ from their output indexes.
+                "done items without IDs, empty terminal output",
+                [
+                    created(),
+                    event(json!({"type":"response.output_item.done","output_index":1,
+                        "item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First."}]}})),
+                    event(json!({"type":"response.output_item.done","output_index":3,
+                        "item":{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":REFUSAL}]}})),
+                    completed(json!([])),
+                ]
+                .concat(),
+                "First.",
+                REFUSAL,
+            ),
+            (
+                // Text that names no item could be either message's, so nothing is
+                // sent again: duplicated text would be worse than the refusal the
+                // buffered answer shows.
+                "an unattributed delta",
+                [created(), delta(json!({}), "First."), completed(both.clone())].concat(),
+                "First.",
+                "",
+            ),
+        ];
+        for (shape, sse, text, refusal) in cases {
+            let chat = answer(Format::OpenAI, true, &sse).await;
+            assert!(chat.error.is_none(), "{shape}: {:?}", chat.error);
+            let read_chat = read(Format::OpenAI, true, &chat.body);
+            assert_eq!(
+                (
+                    read_chat.text.as_str(),
+                    read_chat.refusal.as_str(),
+                    read_chat.stop.as_str()
+                ),
+                (text, refusal, "stop"),
+                "{shape}: {}",
+                chat.body
+            );
+            let claude = answer(Format::Claude, true, &sse).await;
+            assert!(claude.error.is_none(), "{shape}: {:?}", claude.error);
+            assert_eq!(
+                read(Format::Claude, true, &claude.body).text,
+                format!("{text}{refusal}"),
+                "{shape}: {}",
+                claude.body
+            );
+            // The buffered answer reads the terminal event's output.
+            let buffered = answer(Format::OpenAI, false, &sse).await;
+            let read_buffered = read(Format::OpenAI, false, &buffered.body);
+            assert_eq!(
+                (read_buffered.text.as_str(), read_buffered.refusal.as_str()),
+                ("First.", REFUSAL),
+                "{shape}"
+            );
+        }
+    }
+
+    /// A Responses client is Meta's own protocol: its stream gets the upstream events
+    /// as sent, with no message added before a terminal-only answer.
+    #[tokio::test]
+    async fn responses_streams_get_no_synthesized_events() {
+        let sse = [created(), completed(json!([refusal_message("msg_r")]))].concat();
+        let r = answer(Format::OpenAIResponse, true, &sse).await;
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let kinds: Vec<String> = r
+            .body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| {
+                serde_json::from_str::<Value>(d).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(kinds, ["response.created", "response.completed"], "{}", r.body);
+    }
+
+    /// `response.incomplete` keeps its reason: an output limit is Chat `length` and
+    /// Claude `max_tokens`, the partial text is shown once, and the reported usage is
+    /// the answer's, streamed and buffered.
+    #[tokio::test]
+    async fn incomplete_answers_keep_their_reason_text_and_usage() {
+        let partial = text_message("msg_p", "Partial");
+        let sse = [
+            created(),
+            event(json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_p","type":"message","role":"assistant","content":[]}})),
+            event(json!({"type":"response.output_text.delta","item_id":"msg_p","output_index":0,"content_index":0,"delta":"Partial"})),
+            terminal(
+                "response.incomplete",
+                "incomplete",
+                json!([partial]),
+                json!({"incomplete_details":{"reason":"max_output_tokens"}}),
+            ),
+        ]
+        .concat();
+        let terminal_only = [
+            created(),
+            terminal(
+                "response.incomplete",
+                "incomplete",
+                json!([partial]),
+                json!({"incomplete_details":{"reason":"max_output_tokens"}}),
+            ),
+        ]
+        .concat();
+        for sse in [sse, terminal_only] {
+            for stream in [true, false] {
+                let chat = answer(Format::OpenAI, stream, &sse).await;
+                assert!(chat.error.is_none(), "{:?}", chat.error);
+                let read_chat = read(Format::OpenAI, stream, &chat.body);
+                assert_eq!(
+                    (
+                        read_chat.text.as_str(),
+                        read_chat.stop.as_str(),
+                        read_chat.output_tokens
+                    ),
+                    ("Partial", "length", 5),
+                    "stream={stream}: {}",
+                    chat.body
+                );
+                let claude = answer(Format::Claude, stream, &sse).await;
+                assert!(claude.error.is_none(), "{:?}", claude.error);
+                let read_claude = read(Format::Claude, stream, &claude.body);
+                assert_eq!(
+                    (
+                        read_claude.text.as_str(),
+                        read_claude.stop.as_str(),
+                        read_claude.output_tokens
+                    ),
+                    ("Partial", "max_tokens", 5),
+                    "stream={stream}: {}",
+                    claude.body
+                );
+                // Usage is the incomplete answer's, committed as a success.
+                let payloads = chat.usage.payloads();
+                assert!(
+                    payloads.iter().any(|(_, raw)| {
+                        let raw = String::from_utf8_lossy(raw);
+                        raw.contains("\"output_tokens\":5") && raw.contains("\"input_tokens\":10")
+                    }),
+                    "stream={stream}: {payloads:?}"
+                );
+            }
+        }
+    }
+
+    /// An upstream that ends before a terminal event did not finish the answer: every
+    /// client, streamed or buffered, gets the disconnect after whatever already
+    /// arrived, never a normal stop. A `[DONE]` or an undocumented `response.done` is no
+    /// terminal event.
+    #[tokio::test]
+    async fn a_stream_without_a_terminal_event_is_a_disconnect() {
+        let text = event(
+            json!({"type":"response.output_text.delta","item_id":"msg_x","output_index":0,"content_index":0,"delta":"Half"}),
+        );
+        let done = event(
+            json!({"type":"response.done","response":{"id":"resp_t","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+        );
+        for (shape, sse) in [
+            ("clean end", [created(), text.clone()].concat()),
+            ("[DONE]", [created(), text.clone(), "data: [DONE]\n\n".into()].concat()),
+            ("response.done", [created(), text.clone(), done].concat()),
+            ("empty body", String::new()),
+        ] {
+            for format in [Format::OpenAI, Format::Claude, Format::OpenAIResponse] {
+                for stream in [true, false] {
+                    let label = format!("{shape} {format:?} stream={stream}");
+                    let r = answer(format, stream, &sse).await;
+                    let error = r.error.unwrap_or_else(|| panic!("{label}: no error after {}", r.body));
+                    assert_eq!(
+                        (error.status, error.scope, error.body.as_ref()),
+                        (408, FailureScope::Credential, DISCONNECTED.as_bytes()),
+                        "{label}"
+                    );
+                    if stream && format == Format::OpenAI && shape != "empty body" {
+                        let read_chat = read(format, stream, &r.body);
+                        assert_eq!(
+                            (read_chat.text.as_str(), read_chat.stop.as_str()),
+                            ("Half", ""),
+                            "{label}"
+                        );
+                    }
+                    if stream && format == Format::Claude {
+                        assert!(!r.body.contains("message_stop"), "{label}: {}", r.body);
+                    }
+                }
+            }
+        }
     }
 }
