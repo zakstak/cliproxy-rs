@@ -2086,11 +2086,12 @@ impl Scheduler {
         self.restore_with(c, record, has_model_records, cap, now, wall, false)
     }
 
-    /// [`Self::restore`] for a credential whose cooling the policy may disable (Go
-    /// v8.0.67 9d7d012b `restoreCooldownRecordLocked`). With cooling disabled only a
-    /// record with a live forced deadline restores, as its forced portion: no quota
-    /// window, no evidence. A record without Go's `force_cooldown_evaluated` mark (an
-    /// older one) is ordinary, never forced.
+    /// [`Self::restore`] that may keep only a record's forced portion (Go v8.0.67
+    /// 9d7d012b `restoreCooldownRecordLocked`): `forced_only` for a credential whose
+    /// cooling the policy disables, or for a 401 record that a later token refresh
+    /// answered (#261). Then only a record with a live forced deadline restores, as its
+    /// forced portion: no quota window, no evidence. A record without Go's
+    /// `force_cooldown_evaluated` mark (an older one) is ordinary, never forced.
     #[allow(clippy::too_many_arguments)]
     pub fn restore_with(
         &mut self,
@@ -2100,16 +2101,37 @@ impl Scheduler {
         cap: Duration,
         now: Instant,
         wall: SystemTime,
-        cooling_disabled: bool,
+        forced_only: bool,
     ) -> bool {
         let force = record
             .force_cooldown_until
             .filter(|_| record.force_cooldown_evaluated)
             .filter(|f| *f > wall);
-        if cooling_disabled {
+        if forced_only {
             let Some(force) = force else {
                 return false;
             };
+            let model = canonical_model(record.model.trim());
+            if model.is_empty() && has_model_records && record.quota.reason != "credential_quota" {
+                return false;
+            }
+            // A live cooldown keeps its own failure: the saved hold adds only its forced
+            // deadline, which nothing undercuts (#261).
+            if let Some(live) = self
+                .cooldowns
+                .get_mut(&(c.id.clone(), model.to_owned()))
+                .filter(|s| s.deadline > now)
+            {
+                let force = now + force.duration_since(wall).unwrap_or_default();
+                live.force_until = live.force_until.max(Some(force));
+                if force > live.deadline {
+                    // Evidence belongs to the deadline it set, which no longer stands.
+                    live.deadline = force;
+                    live.signals.clear();
+                    live.signals_account.clear();
+                }
+                return true;
+            }
             let mut forced = record.clone();
             forced.next_retry_after = Some(record.next_retry_after.map_or(force, |r| r.min(force)));
             forced.quota = crate::persistence::cooldown::Quota {
@@ -2405,6 +2427,38 @@ impl Scheduler {
     }
 }
 
+/// Go `ErrorCodeForceCooldown`: what a forced hold that outlived its 401 is called.
+const FORCE_COOLDOWN: &str = "force_cooldown";
+
+/// A saved 401 record as new tokens leave it ([`Scheduler::clear_unauthorized`]): no
+/// status, and error text that named the 401 names the forced hold instead. Restored
+/// with `forced_only`, so only its forced deadline counts.
+pub(crate) fn answered_record(record: &crate::persistence::cooldown::Record) -> crate::persistence::cooldown::Record {
+    let mut record = record.clone();
+    let credential_wide = record.model.trim().is_empty();
+    let error = record.last_error.get_or_insert_with(Default::default);
+    error.http_status = 0;
+    if names_unauthorized(0, &error.message.to_ascii_lowercase(), credential_wide) {
+        error.message = FORCE_COOLDOWN.into();
+    }
+    if names_unauthorized(0, &record.reason.to_ascii_lowercase(), credential_wide) {
+        record.reason = FORCE_COOLDOWN.into();
+    }
+    record
+}
+
+/// Whether a cooldown's status and lowercased error text name an authorization failure
+/// that new tokens answer ([`Scheduler::clear_unauthorized`]). Model keys match like Go
+/// `clearUnauthorizedModelStates` (a 401, or "unauthorized" in the status message, which
+/// is the error here); the credential-wide key like `isUnauthorizedError`. Go also
+/// matches the error code `unauthorized`, which cooldowns do not keep.
+pub(crate) fn names_unauthorized(status: u16, error: &str, credential_wide: bool) -> bool {
+    status == 401
+        || error.contains("status 401")
+        || error.contains("401 unauthorized")
+        || (!credential_wide && error.contains("unauthorized"))
+}
+
 /// The key a cooldown kept under model key `key` moves to now
 /// ([`Scheduler::migrate_model_keys`]), or `None` when it stays: only to a spelling that
 /// is the same name under Go's `strings.ToLower` and that `key_of` maps to itself.
@@ -2507,27 +2561,30 @@ impl Scheduler {
     /// The unauthorized part of Go `BindCodexSIWC`: the 401 cooldowns of one
     /// credential are dropped, except that a quota block still live under one stays, as
     /// a quota cooldown again with its quota reason (Go clears only `LastError` and keeps
-    /// the retry time). Returns whether anything changed.
-    ///
-    /// Model keys match like `clearUnauthorizedModelStates` (a 401, or "unauthorized" in
-    /// the status message, which is the error here); the credential-wide key like
-    /// `isUnauthorizedError`. Go also matches the error code `unauthorized`, which
-    /// cooldowns do not keep.
+    /// the retry time), and a live forced deadline stays as exactly its forced portion
+    /// (Go v8.1.19 `clearUnauthorizedModelStates`, #261): an operator's
+    /// `*-and-cooldown` rule forced it, and new tokens do not answer a rule. Returns
+    /// whether anything changed.
     pub(crate) fn clear_unauthorized(&mut self, id: &str, now: Instant) -> bool {
         self.rejected.remove(id);
         let mut changed = false;
         self.cooldowns.retain(|(cid, model), c| {
             let error = c.error.to_ascii_lowercase();
-            let unauthorized = c.status == 401
-                || error.contains("status 401")
-                || error.contains("401 unauthorized")
-                || (!model.is_empty() && error.contains("unauthorized"));
-            if cid != id || !unauthorized {
+            if cid != id || !names_unauthorized(c.status, &error, model.is_empty()) {
                 return true;
             }
             changed = true;
             let Some((end, kind)) = c.quota_block(now) else {
-                return false;
+                let forced = c.keep_forced_portion(now);
+                if forced {
+                    // Go clears `LastError` and names the hold in the status message, so
+                    // nothing reads the kept hold as a refused token.
+                    c.status = 0;
+                    if names_unauthorized(0, &error, model.is_empty()) {
+                        c.error = FORCE_COOLDOWN.into();
+                    }
+                }
+                return forced;
             };
             c.quota = true;
             c.quota_kind = Some(kind);
@@ -2697,6 +2754,130 @@ mod tests {
             assert!(s.wait(&c, "long", bind).is_some_and(|w| w > secs(30 * MIN)), "{cap:?}");
             assert_eq!(s.wait(&c, "short", bind), None, "{cap:?}: its quota had ended");
         }
+    }
+
+    /// #261: a forced cooldown (a `*-and-cooldown` rule) belongs to the operator's rule,
+    /// not to the refused token, so authorization recovery after new tokens keeps its
+    /// live forced portion (Go v8.1.19 `clearUnauthorizedModelStates`). That covers a
+    /// rule that matched the 401 itself and an ordinary 401 that landed on a live forced
+    /// cooldown. An ordinary 401 still clears, and a second recovery changes nothing.
+    #[test]
+    fn authorization_recovery_keeps_a_live_forced_portion() {
+        let rule = serde_json::json!([
+            {"status": 401, "match": ["policy hold"], "action": "continue-and-cooldown"},
+            {"status": 503, "match": ["maintenance"], "action": "stop-and-cooldown"},
+        ]);
+        let c = cred("a", serde_json::json!({"request_scoped_errors": rule}));
+        let p = Policy::default();
+        let (start, wall) = (Instant::now(), SystemTime::now());
+        let fail = |status: u16, text: &str| Outcome::Failure(ExecError::local(status, FailureScope::Model, text));
+        let mut s = Scheduler::default();
+        // The rule matched the 401: forced for the 401's 30 minutes.
+        s.record(&c, "held", &fail(401, "policy hold"), &p, start);
+        // A forced 503 (one minute), then an ordinary 401 on the same model.
+        s.record(&c, "maintained", &fail(503, "maintenance"), &p, start);
+        s.record(&c, "maintained", &fail(401, "unauthorized"), &p, start);
+        // An ordinary 401 alone.
+        s.record(&c, "plain", &fail(401, "unauthorized"), &p, start);
+        assert_eq!(s.wait(&c, "held", start), Some(secs(30 * MIN)));
+        assert_eq!(s.wait(&c, "maintained", start), Some(secs(30 * MIN)));
+        assert_eq!(entry(&s, &c, "maintained").status, 401);
+
+        let refreshed = start + secs(10);
+        assert!(s.clear_unauthorized("a", refreshed));
+        assert_eq!(
+            s.wait(&c, "held", refreshed),
+            Some(secs(30 * MIN - 10)),
+            "the rule's forced deadline stands"
+        );
+        assert_eq!(
+            s.wait(&c, "maintained", refreshed),
+            Some(secs(50)),
+            "only the forced 503 portion remains"
+        );
+        assert_eq!(s.wait(&c, "plain", refreshed), None, "an ordinary 401 clears");
+        // A kept hold no longer reads as a refused token (Go clears `LastError`).
+        let kept: Vec<_> = ["held", "maintained"]
+            .iter()
+            .map(|m| (entry(&s, &c, m).status, entry(&s, &c, m).error.as_str()))
+            .collect();
+        assert_eq!(kept, [(0, "policy hold"), (0, "force_cooldown")]);
+        let saved: Vec<_> = s
+            .records(&c, refreshed, wall)
+            .into_iter()
+            .map(|r| (r.model, r.force_cooldown_until))
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                ("held".to_owned(), Some(wall + secs(30 * MIN - 10))),
+                ("maintained".to_owned(), Some(wall + secs(50))),
+            ],
+            "the forced portions are saved as forced"
+        );
+        assert!(!s.clear_unauthorized("a", refreshed), "nothing more to clear");
+        // Once the forced portion ends, the entry no longer blocks.
+        let ended = start + secs(61);
+        assert_eq!(s.wait(&c, "maintained", ended), None);
+    }
+
+    /// #261: restoring an answered saved hold (forced only) onto a live cooldown of the
+    /// same key adds only its forced deadline; the live failure keeps its own status and
+    /// error, so a later recovery still recognizes a live 401.
+    #[test]
+    fn a_forced_only_restore_keeps_the_live_failure() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut s = Scheduler::default();
+        s.record(
+            &c,
+            "m",
+            &Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized")),
+            &p,
+            now,
+        );
+        let saved = crate::persistence::cooldown::Record {
+            auth_id: "a".into(),
+            model: "m".into(),
+            next_retry_after: Some(wall + secs(H)),
+            force_cooldown_until: Some(wall + secs(H)),
+            force_cooldown_evaluated: true,
+            last_error: Some(crate::persistence::cooldown::LastError {
+                message: "unauthorized".into(),
+                http_status: 401,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(s.restore_with(&c, &answered_record(&saved), false, secs(H), now, wall, true));
+        let live = entry(&s, &c, "m");
+        assert_eq!((live.status, live.error.as_str()), (401, "unauthorized"));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
+        // New tokens answer the live 401; the saved hold's forced deadline stays.
+        assert!(s.clear_unauthorized("a", now));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
+        assert_eq!(entry(&s, &c, "m").status, 0);
+        // A live quota whose deadline the longer saved hold takes over loses the quota
+        // evidence that belonged to its own deadline; a shorter hold leaves it.
+        s.record(&c, "q", &hinted(FailureScope::Model, secs(MIN)), &p, now);
+        let quota = s.cooldowns.get_mut(&("a".to_owned(), "q".to_owned())).unwrap();
+        quota
+            .signals
+            .insert("anthropic-ratelimit-unified-status".into(), "rejected".into());
+        quota.signals_account = "account".into();
+        let hold = |until: u64| crate::persistence::cooldown::Record {
+            model: "q".into(),
+            next_retry_after: Some(wall + secs(until)),
+            force_cooldown_until: Some(wall + secs(until)),
+            ..saved.clone()
+        };
+        assert!(s.restore_with(&c, &answered_record(&hold(MIN / 2)), false, secs(H), now, wall, true));
+        assert!(!entry(&s, &c, "q").signals.is_empty(), "the quota's deadline stands");
+        assert!(s.restore_with(&c, &answered_record(&hold(H)), false, secs(H), now, wall, true));
+        let q = entry(&s, &c, "q");
+        assert!(q.signals.is_empty() && q.signals_account.is_empty());
+        assert_eq!(s.wait(&c, "q", now), Some(secs(H)));
     }
 
     fn tag<'a>(creds: &[&'a Credential]) -> Vec<(&'a Credential, &'static str)> {
