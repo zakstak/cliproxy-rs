@@ -1652,6 +1652,14 @@ impl Connection {
         // the connection's end.
         let duplex = self.duplex.load(Ordering::Acquire);
         let mut duplex_established = false;
+        // A duplex stream lasts as long as the connection: it counts as in flight while
+        // one of its responses runs, from `response.created` to the terminal event that
+        // settles it (the executor's `terminal_response_id`), once that event went out.
+        // ponytail: a create the client sends next counts only from its
+        // `response.created`; counting from the client's frame needs the duplex queue
+        // to report it.
+        let in_flight = in_flight.filter(|_| duplex);
+        let mut running: std::collections::HashSet<String> = std::collections::HashSet::new();
         // The last payload sent was an upstream context-window `response.failed`, which
         // the executor follows with its own classified error (`preserved_failure`).
         let mut preserved_event = false;
@@ -1758,10 +1766,6 @@ impl Connection {
                     duplex_established = duplex;
                     completed = false;
                     turn.reset();
-                    // A duplex turn counts as in flight while one of its responses runs.
-                    if let Some(in_flight) = in_flight.as_ref().filter(|_| duplex) {
-                        in_flight.responding(true);
-                    }
                 }
                 turn.collect(&payload);
                 let completion = kind == "response.completed" || kind == "response.done";
@@ -1773,6 +1777,23 @@ impl Connection {
                     None => tools::record_calls(&self.tool_key, &payload),
                 }
                 turn.track_pending(&payload);
+                let mut settled = false;
+                if let Some(in_flight) = &in_flight {
+                    let id = || native_id.clone().unwrap_or_else(|| field(&payload, "response.id"));
+                    match kind.as_str() {
+                        "response.created" => {
+                            running.insert(id());
+                            in_flight.responding(true);
+                        }
+                        "response.completed" | "response.done" | "response.incomplete" | "response.failed" => {
+                            // A terminal before any `response.created` settles the
+                            // response the turn opened with.
+                            running.remove(&id());
+                            settled = running.is_empty();
+                        }
+                        _ => {}
+                    }
+                }
                 // Once the duplex's first response starts or ends, an error event is
                 // recoverable: the client may correct the request on this socket.
                 // Stream errors still close it. A native turn's failures arrive as the
@@ -1800,12 +1821,6 @@ impl Connection {
                     // relay's recoverable-error state in step with it.
                     duplex_established = duplex;
                     completed = true;
-                    // ponytail: a create the client sends next counts only from its
-                    // `response.created`; counting from the client's frame needs the
-                    // duplex queue to report it.
-                    if let Some(in_flight) = in_flight.as_ref().filter(|_| duplex) {
-                        in_flight.responding(false);
-                    }
                     completed_output = turn.completed_output(&payload);
                     completed_id = native_id.take().unwrap_or_else(|| field(&payload, "response.id"));
                 }
@@ -1834,6 +1849,9 @@ impl Connection {
                 }
                 if !send_text(socket, payload).await {
                     return Forwarded::End;
+                }
+                if settled && let Some(in_flight) = &in_flight {
+                    in_flight.responding(false);
                 }
                 if let Some(error) = committed {
                     return self.failed(socket, ctx, &error, true).await;

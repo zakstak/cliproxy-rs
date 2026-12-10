@@ -416,18 +416,25 @@ async fn interrupt_then_a_new_create_follows_the_first_party_sequence() {
 }
 
 /// Standalone in-flight counts (#252) on a `response-steering` connection, whose one
-/// duplex stream lasts as long as the connection: a running response counts, and the
-/// connection waiting between responses does not, so it cannot hold a shutdown drain.
+/// duplex stream lasts as long as the connection: it counts while any of its responses
+/// runs, overlapping ones included, and not between responses, after a completion or
+/// a failure alike, so it cannot hold a shutdown drain.
 #[tokio::test]
-async fn a_steering_connection_counts_only_its_running_responses() {
-    let interrupt_events = events("ws-events-interrupt");
+async fn a_steering_connection_counts_only_while_a_response_runs() {
+    let created = |n: u8| format!(r#"{{"type":"response.created","response":{{"id":"resp_fixture_{n}"}}}}"#);
+    let done = |n: u8| format!(r#"{{"type":"response.completed","response":{{"id":"resp_fixture_{n}","output":[]}}}}"#);
+    let failed = r#"{"type":"response.failed","response":{"id":"resp_fixture_4","status":"failed","error":{"code":"server_error","message":"The server had an error."}}}"#;
+    let frames = |events: Vec<String>| events.into_iter().map(Bytes::from).collect::<Vec<_>>();
     let proxy = proxy(
         Profile::Chatgpt,
         Script {
             ws: vec![
-                vec![Bytes::from(interrupt_events[0].clone())],
-                interrupt_events[1..].iter().cloned().map(Bytes::from).collect(),
-                fixture("sse-completed").frames(),
+                frames(vec![created(1)]),
+                // A second response starts and ends while the first still runs.
+                frames(vec![created(2), done(2)]),
+                frames(vec![done(1)]),
+                frames(vec![created(3), done(3)]),
+                frames(vec![created(4), failed.to_owned()]),
             ],
             ..Script::default()
         },
@@ -435,26 +442,37 @@ async fn a_steering_connection_counts_only_its_running_responses() {
     )
     .await;
     let running = || proxy.rt.in_flight().snapshot().in_flight;
-    let mut socket = connect(&proxy).await;
-    socket
-        .send(Message::text(client_frame("ws-create-first", "gpt-5.5")))
+    // The count drops just after the terminal event goes out.
+    let settles = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while running() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .unwrap();
+        .is_ok()
+    };
+    let create = |n: u8| {
+        Message::text(format!(
+            r#"{{"type":"response.create","model":"gpt-5.5","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"turn {n}"}}]}}]}}"#
+        ))
+    };
+    let mut socket = connect(&proxy).await;
+    socket.send(create(1)).await.unwrap();
     read(&mut socket, &["response.created"]).await;
     assert_eq!(running(), 1, "the first response runs");
-    socket
-        .send(Message::text(text(fixture("ws-interrupt").bytes())))
-        .await
-        .unwrap();
-    read(&mut socket, &["response.incomplete"]).await;
-    assert_eq!(running(), 0, "the connection waits between responses");
-    socket
-        .send(Message::text(as_create("http-request-full", "gpt-5.5")))
-        .await
-        .unwrap();
-    let turn = read(&mut socket, &TERMINAL).await;
-    assert_eq!(turn.frames, events("sse-completed"));
-    assert_eq!(running(), 0, "the second response ended");
+    socket.send(create(2)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert_eq!(running(), 1, "the first response still runs");
+    socket.send(create(3)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert!(settles().await, "the connection waits between responses");
+    socket.send(create(4)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert!(settles().await, "after a later response");
+    socket.send(create(5)).await.unwrap();
+    read(&mut socket, &["response.failed"]).await;
+    assert!(settles().await, "after a failed response");
     assert_eq!(proxy.upstream.sockets().len(), 1, "one duplex connection");
 }
 
