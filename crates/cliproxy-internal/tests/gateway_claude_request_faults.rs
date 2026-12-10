@@ -12,6 +12,10 @@
 //!   Anthropic sent, nothing else and nothing invented; per-minute limits and Cloudflare
 //!   challenges carry none. The evidence stays with the model it cools and survives a
 //!   restart with `save-cooldown-status` (cb70eacf, e458999b).
+//! - An upstream 429 that reaches the client as is hands it only its documented
+//!   rate-limit headers, under `requests.passthrough-headers`, and no `Retry-After`; a
+//!   local cooldown 429's message labels its delay `retry after` (#265; Go 1256eef2,
+//!   a5b377ee).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -407,7 +411,14 @@ fn assert_local_cooldown(status: u16, headers: &HeaderMap, body: &str, label: &s
     assert_eq!(v["type"], "error", "{label}: {body}");
     let message = v["error"]["message"].as_str().unwrap();
     assert!(message.contains("cooling down"), "{label}: {message}");
-    assert!(message.contains(" (reset after "), "{label}: the retry time: {message}");
+    assert!(
+        message.contains(" (retry after "),
+        "{label}: the retry delay: {message}"
+    );
+    assert!(
+        !message.contains(" (reset after "),
+        "{label}: the local delay is no reset: {message}"
+    );
     assert!(retry_after(headers) > 0, "{label}");
 }
 
@@ -902,6 +913,203 @@ async fn continue_rules_fail_over_without_refresh() {
                 .filter(|r| r["failed"] == false)
                 .all(|r| r["fail"].get("code").is_none())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The documented rate-limit headers a 429 test upstream sends, and what must not leak.
+fn rate_limited_headers(rejected: bool) -> Vec<(&'static str, String)> {
+    let mut sent = vec![
+        ("anthropic-ratelimit-requests-limit", "50".to_owned()),
+        ("anthropic-ratelimit-requests-remaining", "0".to_owned()),
+        ("anthropic-ratelimit-requests-reset", "2026-12-09T00:00:30Z".to_owned()),
+        (
+            "anthropic-ratelimit-unified-status",
+            if rejected { "rejected" } else { "allowed" }.to_owned(),
+        ),
+        ("anthropic-ratelimit-unified-5h-utilization", "1.0".to_owned()),
+        ("retry-after", "120".to_owned()),
+        ("set-cookie", "session=fake-private".to_owned()),
+        ("request-id", "req_fake_private".to_owned()),
+        (
+            "anthropic-ratelimit-unified-user-email",
+            "private@example.invalid".to_owned(),
+        ),
+    ];
+    if rejected {
+        sent.push(("anthropic-ratelimit-unified-5h-status", "rejected".to_owned()));
+    }
+    sent
+}
+
+/// The Anthropic rate-limit headers of a response, by name.
+fn rate_limit(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(n, _)| n.as_str().starts_with("anthropic-ratelimit-"))
+        .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// #265 (Go 1256eef2): an upstream 429 that is a rate limit, model- or account-scoped,
+/// buffered or streamed, hands the client its documented rate-limit headers under
+/// `requests.passthrough-headers`, and nothing without it. The upstream `Retry-After`,
+/// cookies, request IDs and unknown prefixed names never reach the client, and the
+/// message is the upstream's own, with no local retry delay. An entitlement refusal is
+/// no rate limit and hands none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upstream_429_forwards_only_its_documented_rate_limit_headers() {
+    const LIMITED: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit reached. Your quota will reset after 2h."}}"#;
+    const FAST: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Fast request rejected: usage credits are required for fast mode"}}"#;
+    for (label, body, rejected, forwarded) in [
+        ("model-scoped", LIMITED, false, true),
+        ("account-scoped", LIMITED, true, true),
+        ("entitlement", FAST, false, false),
+    ] {
+        for passthrough in [false, true] {
+            let dir = auth_dir(&format!("ordinary-429-{label}-{passthrough}"));
+            let sent = rate_limited_headers(rejected);
+            let reply = sent.clone();
+            let (upstream_url, m) = mock(move |_, _| error(429, body, reply.clone())).await;
+            let a = api_key(&dir, "claude-a.json", "sk-fake-a", &upstream_url, json!({}));
+            // Cooling off: every request reaches the upstream and gets its own answer.
+            let rt = runtime(
+                &dir,
+                &format!(
+                    "requests: {{passthrough-headers: {passthrough}}}\nrouting: {{cooldown: {{disable-cooling: true}}}}\n"
+                ),
+                vec![a],
+                executors(ClaudeExecutor::new("http://127.0.0.1:1").unwrap()),
+            );
+            let url = app(&rt).await;
+            let mut want: Vec<(String, String)> = sent
+                .iter()
+                .filter(|(n, _)| n.starts_with("anthropic-ratelimit-") && !n.ends_with("-user-email"))
+                .map(|(n, v)| (n.to_string(), v.clone()))
+                .collect();
+            want.sort();
+            if !(passthrough && forwarded) {
+                want.clear();
+            }
+            for stream in [false, true] {
+                let case = format!("{label} passthrough {passthrough} stream {stream}");
+                let (status, headers, text) = post(&url, "/v1/messages", messages(MODEL, "hi", stream)).await;
+                assert_eq!(status, 429, "{case}: {text}");
+                assert_eq!(rate_limit(&headers), want, "{case}");
+                for leaked in ["retry-after", "set-cookie", "request-id"] {
+                    assert!(!headers.contains_key(leaked), "{case}: {leaked} leaked");
+                }
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let message = v["error"]["message"].as_str().unwrap();
+                assert_eq!(
+                    message,
+                    serde_json::from_str::<Value>(body).unwrap()["error"]["message"],
+                    "{case}"
+                );
+                assert!(!message.contains("retry after"), "{case}: no local delay: {message}");
+            }
+            if passthrough {
+                // Every client format gets the same headers for the same failure.
+                let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+                let (status, headers, _) = post(&url, "/v1/chat/completions", chat).await;
+                assert_eq!(status, 429, "{label}");
+                assert_eq!(rate_limit(&headers), want, "{label}: chat completions");
+                assert!(!headers.contains_key("retry-after"), "{label}");
+            }
+            assert_eq!(
+                calls(&m).len(),
+                if passthrough { 3 } else { 2 },
+                "{label}: no retry, no failover"
+            );
+            assert!(
+                rt.store().cooldowns("claude-a.json").is_empty(),
+                "{label}: cooling is off"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// #265: once the pool is exhausted, the local cooldown 429 is the routing's answer. It
+/// carries the local `Retry-After` and the `retry after` delay, replays only retained
+/// rejected quota evidence (never the documented per-request headers of the 429 that
+/// caused it), with or without passthrough, buffered or streamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exhausted_pool_answers_with_its_local_retry_delay() {
+    for passthrough in [false, true] {
+        let dir = auth_dir(&format!("exhausted-{passthrough}"));
+        // Each account reports its own limit: the answer must carry the last one's.
+        let reply = |key: &str| {
+            let mut sent = rate_limited_headers(true);
+            sent[0].1 = if key == "sk-fake-a" { "50" } else { "60" }.to_owned();
+            sent
+        };
+        let (upstream_url, m) = mock(move |key, _| {
+            error(
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit reached. Your quota will reset after 2h."}}"#,
+                reply(key),
+            )
+        })
+        .await;
+        let a = api_key(
+            &dir,
+            "claude-a.json",
+            "sk-fake-a",
+            &upstream_url,
+            json!({"priority": 1}),
+        );
+        let b = api_key(&dir, "claude-b.json", "sk-fake-b", &upstream_url, json!({}));
+        let rt = runtime(
+            &dir,
+            &format!("requests: {{passthrough-headers: {passthrough}}}\n"),
+            vec![a, b],
+            executors(ClaudeExecutor::new("http://127.0.0.1:1").unwrap()),
+        );
+        let url = app(&rt).await;
+        let (status, first, _) = post(&url, "/v1/messages", messages(MODEL, "hi", false)).await;
+        assert_eq!(status, 429, "the last credential's own answer");
+        assert_eq!(
+            calls(&m),
+            ["/v1/messages sk-fake-a", "/v1/messages sk-fake-b"],
+            "both credentials were tried"
+        );
+        assert!(!first.contains_key("retry-after"));
+        let mut want: Vec<(String, String)> = reply("sk-fake-b")
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("anthropic-ratelimit-") && !n.ends_with("-user-email"))
+            .map(|(n, v)| (n.to_owned(), v))
+            .collect();
+        want.sort();
+        if !passthrough {
+            want.clear();
+        }
+        assert_eq!(rate_limit(&first), want, "passthrough {passthrough}");
+        for stream in [false, true] {
+            let case = format!("passthrough {passthrough} stream {stream}");
+            let (status, headers, body) = post(&url, "/v1/messages", messages(MODEL, "again", stream)).await;
+            assert_local_cooldown(status, &headers, &body, &case);
+            assert!(
+                body.contains("reset after 2h."),
+                "{case}: the upstream's wording: {body}"
+            );
+            let names: Vec<String> = rate_limit(&headers).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(
+                names,
+                [
+                    "anthropic-ratelimit-unified-5h-status",
+                    "anthropic-ratelimit-unified-5h-utilization",
+                    "anthropic-ratelimit-unified-status",
+                ],
+                "{case}: the retained evidence only"
+            );
+            for leaked in ["set-cookie", "request-id"] {
+                assert!(!headers.contains_key(leaked), "{case}: {leaked} leaked");
+            }
+        }
+        assert_eq!(calls(&m).len(), 2, "the cooling pool is not sent upstream");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

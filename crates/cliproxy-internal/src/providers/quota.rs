@@ -104,8 +104,61 @@ pub(crate) fn classify(mut error: ExecError, model_level_cooling: bool) -> ExecE
         } else {
             FailureScope::Model
         };
+        // Go 1256eef2: a rate limit, account- or model-scoped, offers the client its
+        // rate-limit headers as the error's addon (HTTP routes send them only under
+        // `requests.passthrough-headers`); an entitlement refusal is no rate limit and
+        // offers none.
+        if error.scope != FailureScope::Request {
+            error.addon = rate_limit_headers(&error.headers).map(Box::new);
+        }
     }
     error
+}
+
+/// Anthropic's documented rate-limit response headers, by limit and field
+/// (https://platform.claude.com/docs/en/api/rate-limits#response-headers). `retry-after`
+/// is documented there too but is never forwarded: a Claude route's `Retry-After` is the
+/// local routing deadline's, set only where one exists.
+const DOCUMENTED_LIMITS: [&str; 6] = [
+    "anthropic-ratelimit-requests-",
+    "anthropic-ratelimit-tokens-",
+    "anthropic-ratelimit-input-tokens-",
+    "anthropic-ratelimit-output-tokens-",
+    "anthropic-priority-input-tokens-",
+    "anthropic-priority-output-tokens-",
+];
+const DOCUMENTED_FIELDS: [&str; 3] = ["limit", "remaining", "reset"];
+
+fn documented_rate_limit(name: &str) -> bool {
+    DOCUMENTED_LIMITS.iter().any(|limit| {
+        name.strip_prefix(limit)
+            .is_some_and(|field| DOCUMENTED_FIELDS.contains(&field))
+    })
+}
+
+/// Go 1256eef2 `extractClaudeRateLimitHeaders`, narrowed to known names: the rate-limit
+/// metadata of one upstream 429 a client may receive. Anthropic's documented rate-limit
+/// headers and the unified subscription quota fields #94 allowlists ([`quota_field`]),
+/// each with its last value as sent, printable ASCII of at most 128 bytes. Go forwards
+/// every `anthropic-ratelimit-*` header; any other name, `retry-after` included, stays
+/// here. `None` when there is none.
+pub(crate) fn rate_limit_headers(headers: &HeaderMap) -> Option<HeaderMap> {
+    let mut out = HeaderMap::new();
+    for name in headers.keys() {
+        if !documented_rate_limit(name.as_str()) && quota_field(name.as_str()).is_none() {
+            continue;
+        }
+        let Some(value) = headers.get_all(name).iter().next_back().map(|v| v.as_bytes()) else {
+            continue;
+        };
+        if let Some(value) = quota_value(value) {
+            out.insert(
+                name.clone(),
+                http::HeaderValue::from_str(&value).expect("printable ASCII is a header value"),
+            );
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// `ParseClaudeRateLimitResetForError` now, with Go's 1–30 s fuzz.
@@ -504,6 +557,89 @@ mod tests {
         );
         error.headers.clear();
         assert_eq!(classify(error, false).scope, FailureScope::Request);
+    }
+
+    /// #265 (Go 1256eef2): an account- or model-scoped 429 carries its documented
+    /// rate-limit headers and allowlisted unified quota fields as sent, for passthrough;
+    /// `Retry-After`, other headers and an entitlement refusal carry none.
+    #[test]
+    fn rate_limits_carry_only_their_documented_rate_limit_headers() {
+        const KEPT: [(&str, &str); 9] = [
+            ("anthropic-ratelimit-requests-limit", "50"),
+            ("anthropic-ratelimit-requests-remaining", "0"),
+            ("anthropic-ratelimit-requests-reset", "2026-12-09T00:00:30Z"),
+            ("anthropic-ratelimit-tokens-remaining", "0"),
+            ("anthropic-ratelimit-input-tokens-limit", "40000"),
+            ("anthropic-ratelimit-output-tokens-reset", "2026-12-09T00:00:30Z"),
+            ("anthropic-priority-input-tokens-remaining", "100"),
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.42"),
+        ];
+        // Not documented rate-limit metadata: never forwarded.
+        const DROPPED: [(&str, &str); 6] = [
+            ("anthropic-ratelimit-requests-owner", "org-private"),
+            ("anthropic-ratelimit-unified-user-email", "private@example.invalid"),
+            ("anthropic-organization-id", "org-private"),
+            ("retry-after", "30"),
+            ("set-cookie", "session=private"),
+            ("request-id", "req_private"),
+        ];
+        let sent = headers(&[KEPT.as_slice(), DROPPED.as_slice()].concat());
+        let forwarded = |error: &ExecError| {
+            let mut names: Vec<(String, String)> = error
+                .addon
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+                .collect();
+            names.sort();
+            names
+        };
+        let mut want: Vec<(String, String)> = KEPT.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        want.sort();
+        let mut error = ExecError::local(429, FailureScope::Credential, r#"{"error":{"message":"slow down"}}"#);
+        *error.headers = sent.clone();
+        let model = classify(error.clone(), false);
+        assert_eq!(model.scope, FailureScope::Model);
+        assert_eq!(forwarded(&model), want);
+        assert_eq!(model.headers.len(), sent.len(), "the classification copy is untouched");
+        error
+            .headers
+            .insert("anthropic-ratelimit-unified-5h-status", "rejected".parse().unwrap());
+        let account = classify(error.clone(), false);
+        assert_eq!(account.scope, FailureScope::Credential);
+        assert!(forwarded(&account).contains(&(
+            "anthropic-ratelimit-unified-5h-status".to_owned(),
+            "rejected".to_owned()
+        )));
+        // Model-level cooling makes the same rejection model-scoped; it still forwards.
+        let cooled = classify(error.clone(), true);
+        assert_eq!(cooled.scope, FailureScope::Model);
+        assert_eq!(forwarded(&cooled), forwarded(&account));
+        // A last value that is not printable ASCII is dropped, not rewritten.
+        error.headers.append(
+            "anthropic-ratelimit-requests-limit",
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(
+            !forwarded(&classify(error.clone(), false))
+                .iter()
+                .any(|(n, _)| n == "anthropic-ratelimit-requests-limit")
+        );
+        // An entitlement refusal and other statuses carry none.
+        error.headers.remove("anthropic-ratelimit-unified-5h-status");
+        error.body = bytes::Bytes::from_static(br#"{"error":{"message":"Usage credits are required for fast mode"}}"#);
+        let entitlement = classify(error.clone(), false);
+        assert_eq!(entitlement.scope, FailureScope::Request);
+        assert!(entitlement.addon.is_none());
+        error.status = 503;
+        assert!(classify(error.clone(), false).addon.is_none());
+        // Nothing documented: no addon at all.
+        error.status = 429;
+        error.body = bytes::Bytes::from_static(br#"{"error":{"message":"slow down"}}"#);
+        *error.headers = headers(&[("retry-after", "30"), ("request-id", "req_private")]);
+        assert!(classify(error, false).addon.is_none());
     }
 
     #[test]

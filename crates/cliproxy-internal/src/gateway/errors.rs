@@ -189,10 +189,12 @@ pub fn claude(failure: &Failure) -> Response {
     })
 }
 
-/// A local cooldown 429 on a Claude route. The message ends with the trusted retry time
-/// (Go v8.0.67 e458999b, `(reset after 1m30s)`), and a cooldown a rejected Anthropic
-/// unified quota caused replays the quota headers Anthropic sent with that rejection,
-/// as sent (cb70eacf). Unlike Go, nothing is synthesized: no claim, window status or
+/// A local cooldown 429 on a Claude route. The message ends with the local retry delay
+/// that `Retry-After` carries, `(retry after 1m30s)` (Go v8.0.67 e458999b; a5b377ee
+/// renamed it from `reset after`: the delay is when this proxy routes again, not when a
+/// provider window resets). The upstream's own wording stays in the message as sent. A
+/// cooldown a rejected Anthropic unified quota caused replays the quota headers Anthropic
+/// sent with that rejection, as sent (cb70eacf). Unlike Go, nothing is synthesized: no claim, window status or
 /// reset Anthropic did not send, and no evidence at all for a per-minute limit, a
 /// Cloudflare challenge or a 429 without a rejected window. `Retry-After` stays the
 /// local retry time.
@@ -201,7 +203,7 @@ fn claude_cooldown(failure: &Failure, signals: &std::collections::BTreeMap<Strin
     let retry = failure.retry_after().filter(|s| *s > 0);
     let suffix = retry.map_or(String::new(), |seconds| {
         format!(
-            " (reset after {})",
+            " (retry after {})",
             gojson::duration(std::time::Duration::from_secs(seconds))
         )
     });
@@ -246,7 +248,7 @@ mod tests {
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         assert_eq!(
             String::from_utf8(body.to_vec()).unwrap(),
-            r#"{"type":"error","error":{"type":"rate_limit_error","message":"All credentials for model m are cooling down via provider claude (last error: rate_limit_error: slow down) (reset after 1m30s)"}}"#
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"All credentials for model m are cooling down via provider claude (last error: rate_limit_error: slow down) (retry after 1m30s)"}}"#
         );
         let res = claude(&cooldown(&[]));
         assert!(
@@ -257,6 +259,49 @@ mod tests {
         // Other routes keep their bodies and carry no Anthropic headers.
         let res = openai(&cooldown(&[("Anthropic-Ratelimit-Unified-Status", "rejected")]));
         assert!(!res.headers().contains_key("anthropic-ratelimit-unified-status"));
+    }
+
+    /// #265 (Go a5b377ee): the suffix names the local retry delay and leaves the upstream's
+    /// own reset wording as sent; no delay, no suffix. An upstream 429 that reached the
+    /// client as is (no local deadline) keeps its message and carries no `Retry-After`.
+    #[tokio::test]
+    async fn claude_cooldown_labels_the_local_retry_delay_and_keeps_upstream_wording() {
+        let read = |res: Response| async move {
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            v["error"]["message"].as_str().unwrap().to_owned()
+        };
+        let upstream = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit reached. Your quota will reset after 2h."}}"#;
+        let cooldown = |wait: std::time::Duration| Failure::Cooldown {
+            model: "m".into(),
+            provider: "claude".into(),
+            wait,
+            cause: Some(upstream.into()),
+            signals: Box::default(),
+        };
+        let res = claude(&cooldown(std::time::Duration::from_secs(1024)));
+        assert_eq!(res.headers()["retry-after"], "1024");
+        let message = read(res).await;
+        assert!(
+            message.ends_with("Rate limit reached. Your quota will reset after 2h.) (retry after 17m4s)"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("reset after").count(),
+            1,
+            "only the upstream's: {message}"
+        );
+        let message = read(claude(&cooldown(std::time::Duration::ZERO))).await;
+        assert!(!message.contains("retry after"), "{message}");
+
+        let mut error = crate::execution::ExecError::local(429, crate::execution::FailureScope::Model, upstream);
+        error
+            .headers
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("7200"));
+        let res = claude(&Failure::Exec(error));
+        assert_eq!(res.status(), 429);
+        assert!(!res.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(read(res).await, "Rate limit reached. Your quota will reset after 2h.");
     }
 
     // Generated client JSON is a schema contract; member order and escape spelling are not.
