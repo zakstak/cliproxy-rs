@@ -340,6 +340,7 @@ fn build_models(
             continue;
         }
         let mut entry = templates.default.clone();
+        filter_inherited_modalities(&mut entry);
         apply_model_metadata(&mut entry, &id, model, optimize, version, registry);
         apply_max_tokens(&mut entry, model);
         apply_search_tool(&mut entry, &id, false, registry, tool_search);

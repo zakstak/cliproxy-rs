@@ -255,3 +255,14 @@ fn named_templates_drop_unsupported_input_modalities() {
     // Filtering does not turn on a flag the template left off.
     assert_eq!(find("keeps-detail-off")["supports_image_detail_original"], false);
 }
+
+/// A synthesized entry whose registry entry declares no input modalities keeps the
+/// synthesis template's, narrowed the same way.
+#[test]
+fn synthesized_entries_drop_unsupported_template_modalities() {
+    let catalog = json!({"models": [template("gpt-5.5", json!(["text", "image", "audio"]), json!({}))]});
+    let models = build_with(&catalog, &["custom"]);
+    assert_eq!(models[0]["slug"], "custom");
+    assert_eq!(models[0]["input_modalities"], json!(["text", "image"]));
+    assert_eq!(models[0]["supports_image_detail_original"], true);
+}
