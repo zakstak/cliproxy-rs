@@ -203,9 +203,8 @@ routes beside `/v1` for the Muse Code CLI:
   base URL, `api.meta.ai` by default. After a 401, Go can refresh the credential and retry
   once. Request-scoped error rules can move the request to another credential.
 
-Rust serves Muse only through its client protocols under `/v1`: OpenAI Responses, Chat
-Completions (and Completions, which it converts to Chat Completions) and Anthropic
-Messages. A `/muse-code/*` request gets the 404 of an
+Rust serves Muse only through its client protocols: OpenAI Responses, Chat Completions
+(and Completions, which it converts to Chat Completions) and Anthropic Messages. A `/muse-code/*` request gets the 404 of an
 unknown path and reaches no upstream (`muse_code_client_routes_are_not_relayed` in
 `crates/cliproxy-internal/tests/gateway_retained_providers.rs`).
 
