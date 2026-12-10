@@ -1795,7 +1795,16 @@ impl Connection {
                     } else if native_terminal.unwrap_or(completion || kind == "response.incomplete")
                         || kind == "response.failed"
                     {
-                        let id = id();
+                        let id = if kind == "response.failed" {
+                            // As the executor's `failure_owner` reads a failure's ID.
+                            let view = crate::providers::codex_event::classification_view(&payload);
+                            match rawjson::get(&view, "response.id").str() {
+                                "" => rawjson::get(&view, "response_id").str().to_owned(),
+                                id => id.to_owned(),
+                            }
+                        } else {
+                            id()
+                        };
                         let ended = if !id.is_empty() {
                             running.iter().rposition(|open| open.0 == id)
                         } else if kind == "response.failed" {

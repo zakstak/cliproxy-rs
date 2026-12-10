@@ -426,6 +426,7 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
     let failed = r#"{"type":"response.failed","response":{"id":"resp_fixture_4","status":"failed","error":{"code":"server_error","message":"The server had an error."}}}"#;
     // The pinned reader ends nothing on `response.done`.
     let done_event = r#"{"type":"response.done","response":{"id":"resp_fixture_1","output":[]}}"#;
+    let failed_by_response_id = r#"{"type":"response.failed","response_id":"resp_fixture_5","response":{"status":"failed","error":{"code":"server_error","message":"The server had an error."}}}"#;
     let failed_without_id = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"The server had an error."}}}"#;
     let frames = |events: Vec<String>| events.into_iter().map(Bytes::from).collect::<Vec<_>>();
     let proxy = proxy(
@@ -444,7 +445,8 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
                 // A failure naming no response ends the latest start, which already
                 // ended: the older response still runs.
                 frames(vec![failed_without_id.to_owned()]),
-                frames(vec![done(5)]),
+                // A failure naming the older response by `response_id` ends it.
+                frames(vec![failed_by_response_id.to_owned()]),
                 frames(vec![created(6), failed_without_id.to_owned()]),
             ],
             ..Script::default()
@@ -498,8 +500,8 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
         "the failure ended the latest start, not the older response"
     );
     socket.send(create(9)).await.unwrap();
-    read(&mut socket, &["response.completed"]).await;
-    assert!(settles().await, "the older response ended");
+    read(&mut socket, &["response.failed"]).await;
+    assert!(settles().await, "the failure named the older response");
     socket.send(create(10)).await.unwrap();
     read(&mut socket, &["response.failed"]).await;
     assert!(settles().await, "after a failure that names no response");
