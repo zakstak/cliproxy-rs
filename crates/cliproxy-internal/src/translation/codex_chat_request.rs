@@ -208,12 +208,14 @@ impl Unanswered {
 }
 
 impl HistoryCalls {
-    /// A message that is not a tool message ends the batch.
+    /// A message that is not a tool message ends the batch. The maps are replaced, not
+    /// cleared: clearing costs their peak capacity, so one large batch followed by many
+    /// small ones would cost more than the request's size.
     fn end_batch(&mut self) {
         self.batch.clear();
-        self.batch_ids.clear();
+        self.batch_ids = HashMap::new();
         self.batch_next = 0;
-        self.batch_ambiguous.clear();
+        self.batch_ambiguous = HashSet::new();
     }
 
     /// An ID that more than one call of the assistant message shares. Those calls are not
