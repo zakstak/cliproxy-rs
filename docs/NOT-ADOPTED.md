@@ -1,7 +1,8 @@
 # Features this fork does not adopt
 
-These Go v8.0.67 features were researched under the
-[selective upstream tracker](https://github.com/zakstak/cliproxy-rs/issues/66) and declined.
+These Go features were researched under the selective upstream trackers for
+[v8.0.67](https://github.com/zakstak/cliproxy-rs/issues/66) and
+[v8.1.19](https://github.com/zakstak/cliproxy-rs/issues/266) and declined.
 Each section names the Go feature, the current Rust behavior, the reason, and what would
 reopen the decision. Paths refer to this repository.
 
@@ -187,3 +188,54 @@ needs it. Correct support needs pending queues, active responses, interrupts, fa
 usage per lane: an extra-large state model.
 
 **Reconsider when:** a first-party client sends `stream_id`.
+
+## Muse Code client routes, `/muse-code/*` (#263)
+
+Go v8.1.19 ([`7fd90c7a`](https://github.com/router-for-me/CLIProxyAPI/commit/7fd90c7a),
+for Go issue [7508](https://github.com/router-for-me/CLIProxyAPI/issues/7508)) serves four
+routes beside `/v1` for the Muse Code CLI:
+
+- `GET /muse-code/models` builds a catalog in the CLI's model-list format from every model
+  the proxy serves.
+- `GET /muse-code/config`, `POST /muse-code/search` and `POST /muse-code/browser_open`
+  send the caller's body, an allowlist of its headers and its query (without `key` and
+  `auth_token`) with a pooled Meta credential. They go to the origin of that credential's
+  base URL, `api.meta.ai` by default. After a 401, Go can refresh the credential and retry
+  once. Request-scoped error rules can move the request to another credential.
+
+Rust serves Muse only through its client protocols: OpenAI Responses, Chat Completions
+(and Completions, which it converts to Chat Completions) and Anthropic Messages. A `/muse-code/*` request gets the 404 of an
+unknown path and reaches no upstream (`muse_code_client_routes_are_not_relayed` in
+`crates/cliproxy-internal/tests/gateway_retained_providers.rs`).
+
+**Reason:** no first-party source documents these endpoints, or a Muse Code CLI that
+sends its key to a proxy. Meta's [Muse Code documentation](https://dev.meta.ai/docs/muse-code),
+read on 2026-12-10, names no `/muse-code/` API path. It documents
+`endpoint_transport.base_url` for one case only: a Google Cloud endpoint with
+`auth: "command"` ([Cloud providers](https://dev.meta.ai/docs/muse-code/cloud-providers)).
+The client's web search sends each query to "Meta's Muse Code search service"
+([Configuration](https://dev.meta.ai/docs/muse-code/configuration)), with no published
+request or response format. `config` and `browser_open` are not described at all. A relay
+would send caller bodies to undocumented Meta endpoints under the operator's account: a
+general credentialed relay, not a client protocol. Meta does not publish the model-list format
+either. Go issue 7508 reports that Muse Code 1.4.18 stopped reading the catalog it had
+cached on disk (schema version 2) and writes a new one (schema version 3), so the client's
+catalog handling changes between releases. The Muse Code CLI is not one of this fork's
+supported clients ([CLIENTS.md](CLIENTS.md)).
+
+Meta documents a model list for an endpoint that serves none. Its Cloud providers page
+gives one `model_catalog` row per model in `settings.json`, "because Google Cloud doesn't
+serve the model list Muse Code reads from Meta Model API". For web search,
+`tools.web_search.mode: "hosted"` runs the search "inside the model request on Meta Model
+API", which is the `/v1/responses` request this fork already sends to Meta. `"off"` turns
+off web search and web fetch. This fork does not test the CLI with these settings.
+
+**Reconsider when:** Meta documents both of these:
+
+- the request, response and authentication of a `/muse-code/` path
+- a Muse Code CLI that uses a third-party endpoint with a bearer key
+
+Also, the CLI must still fail through this proxy with `model_catalog` rows and `hosted` or
+`off` web search. In that case, add only the documented route to the Meta provider. It
+must use the existing credential selection and the shared request-logging sink, and it
+must not relay other paths.

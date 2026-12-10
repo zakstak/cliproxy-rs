@@ -499,6 +499,15 @@ fn entry(state: &Management, c: &Credential, v8: bool) -> Option<BTreeMap<&'stat
     if !account.is_empty() {
         e.insert("account", account.into());
     }
+    // The Claude plan from the OAuth profile (#257), on v8 only: the v0 auth-files
+    // listing keeps its shape, as in Go v8.1.19.
+    if v8 && c.provider.trim().eq_ignore_ascii_case("claude") {
+        for key in crate::providers::oauth::PLAN_KEYS {
+            if let Some(value) = c.metadata.get(key).and_then(crate::providers::oauth::plan_value) {
+                e.insert(key, value.into());
+            }
+        }
+    }
     let meta = path.map(std::fs::metadata);
     let modified = meta
         .as_ref()
@@ -2625,6 +2634,75 @@ mod tests {
         assert!(!enabled.disabled);
         assert_eq!(enabled.str("disabled_reason"), None);
         assert_eq!(state.rt.store().claude_renewal(&enabled), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #257: the v8 listing shows a Claude credential's saved plan when it is a usable
+    /// identifier and omits it otherwise; other providers and the v0 listing never show it.
+    #[tokio::test]
+    async fn v8_listing_shows_the_saved_claude_plan() {
+        let (state, dir) = management(
+            "plan",
+            &[
+                (
+                    "max.json",
+                    r#"{"type":"claude","email":"max@example.invalid","organization_type":" claude_max ","rate_limit_tier":"default_claude_max_20x"}"#,
+                ),
+                (
+                    "pro.json",
+                    r#"{"type":"claude","email":"pro@example.invalid","organization_type":"claude_pro"}"#,
+                ),
+                ("plain.json", r#"{"type":"claude","email":"plain@example.invalid"}"#),
+                (
+                    "odd.json",
+                    r#"{"type":"claude","organization_type":"   ","rate_limit_tier":123}"#,
+                ),
+                (
+                    "text.json",
+                    r#"{"type":"claude","organization_type":"<b>Max</b> plan","rate_limit_tier":null}"#,
+                ),
+                (
+                    "codex.json",
+                    r#"{"type":"codex","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}"#,
+                ),
+            ],
+        );
+        let listed = |path: &'static str| {
+            let state = state.clone();
+            async move {
+                let response = list(State(state), Uri::from_static(path), RawQuery(None)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                body["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| (f["name"].as_str().unwrap().to_owned(), f.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            }
+        };
+        let plan = |f: &Value| (f.get("organization_type").cloned(), f.get("rate_limit_tier").cloned());
+        let v8 = listed("/v8/management/credentials").await;
+        assert_eq!(v8.len(), 6);
+        for (name, want) in [
+            (
+                "max.json",
+                (Some(json!("claude_max")), Some(json!("default_claude_max_20x"))),
+            ),
+            ("pro.json", (Some(json!("claude_pro")), None)),
+            ("plain.json", (None, None)),
+            ("odd.json", (None, None)),
+            ("text.json", (None, None)),
+            ("codex.json", (None, None)),
+        ] {
+            assert_eq!(plan(&v8[name]), want, "{name}");
+        }
+        let v0 = listed("/v0/management/auth-files").await;
+        assert_eq!(v0.len(), 6);
+        for (name, file) in &v0 {
+            assert_eq!(plan(file), (None, None), "{name}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

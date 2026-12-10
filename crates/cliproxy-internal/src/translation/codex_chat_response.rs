@@ -7,6 +7,7 @@ use crate::translation::{
     claude_responses::{qualify_namespace_name, tool_descriptors, tool_winners},
     codex_chat_request::{flatten_custom_tools, request_tool_names, short_name_map},
     common::{UserTurnDrops, go_runes, now_unix, trim_space},
+    message_items::MessageItems,
     stream::GoStream,
 };
 use sha2::{Digest, Sha256};
@@ -196,6 +197,7 @@ struct State {
     image_hashes: HashMap<Vec<u8>, [u8; 32]>,
     citation_keys: HashSet<Vec<u8>>,
     emitted_text_runes: i64,
+    messages: MessageItems,
 }
 
 impl State {
@@ -290,6 +292,40 @@ impl State {
         true
     }
 
+    /// The text of a message whose deltas never streamed, as its done item carries it,
+    /// with that item's URL citations; false when it has no text or citation. The text
+    /// is every `output_text` part in order, as a buffered answer reads it.
+    fn message_text(&mut self, t: &mut Vec<u8>, item: &Res<'_>) -> bool {
+        let content = item.get("content");
+        let (mut text, mut citations) = (vec![], vec![]);
+        if content.is_array() {
+            for part in content.array() {
+                if part.get("type").bytes().as_ref() != b"output_text" {
+                    continue;
+                }
+                let part_text = part.get("text").bytes();
+                citations.extend(url_citations(
+                    &annotation_results(part.get("annotations")),
+                    self.emitted_text_runes,
+                    &mut self.citation_keys,
+                ));
+                self.emitted_text_runes += go_runes(&part_text).count() as i64;
+                text.extend_from_slice(&part_text);
+            }
+        }
+        if text.is_empty() && citations.is_empty() {
+            return false;
+        }
+        gj::set_str(t, "choices.0.delta.role", "assistant");
+        if !text.is_empty() {
+            gj::set_str(t, "choices.0.delta.content", &text);
+        }
+        if !citations.is_empty() {
+            gj::set_raw(t, "choices.0.delta.annotations", gj::join(&citations));
+        }
+        true
+    }
+
     fn convert(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
         let root = gj::parse(payload);
         let mut t = br#"{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":null,"native_finish_reason":null}]}"#.to_vec();
@@ -338,6 +374,9 @@ impl State {
                 let delta = root.get("delta");
                 if delta.exists() {
                     let delta = delta.bytes();
+                    if !delta.is_empty() {
+                        self.messages.streamed(&root);
+                    }
                     gj::set_str(&mut t, "choices.0.delta.role", "assistant");
                     gj::set_str(&mut t, "choices.0.delta.content", &delta);
                     self.emitted_text_runes += go_runes(&delta).count() as i64;
@@ -374,6 +413,10 @@ impl State {
             }
             b"response.output_item.added" => {
                 let item = root.get("item");
+                if item.get("type").bytes().as_ref() == b"message" {
+                    self.messages.added(&root, &item);
+                    return None;
+                }
                 if !item.exists() || !is_tool_call(&item.get("type").bytes()) {
                     return None;
                 }
@@ -434,7 +477,10 @@ impl State {
                 }
                 let item_kind = item.get("type").bytes().into_owned();
                 if item_kind == b"message" {
-                    return self.push_citations(&mut t, &root).then_some(t);
+                    if self.messages.done(&root, &item) {
+                        return self.push_citations(&mut t, &root).then_some(t);
+                    }
+                    return self.message_text(&mut t, &item).then_some(t);
                 }
                 if item_kind == b"image_generation_call" {
                     let b64 = item.get("result").bytes();

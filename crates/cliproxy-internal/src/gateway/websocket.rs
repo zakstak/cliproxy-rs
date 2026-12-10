@@ -730,6 +730,29 @@ impl LocalInterrupt {
     }
 }
 
+/// The connection's hold on the executors' state for its session: upstream sockets and
+/// xAI's response-ID state. Dropping it releases them (`Executors::close_session`), so a
+/// connection whose task is cancelled or panics leaves nothing keyed by its session.
+struct SessionRelease {
+    rt: Arc<Runtime>,
+    session: String,
+}
+
+impl Drop for SessionRelease {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.rt.executors.close_session(&self.session);
+            return;
+        }
+        // A second panic while unwinding aborts the process; a poisoned pool lock would
+        // cause one here, so the release runs on its own task.
+        let (rt, session) = (self.rt.clone(), std::mem::take(&mut self.session));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { rt.executors.close_session(&session) });
+        }
+    }
+}
+
 /// A forwarding turn; dropping it discards an interrupt the turn did not take.
 struct LocalTurn<'a>(&'a LocalInterrupt);
 
@@ -978,6 +1001,12 @@ impl Connection {
 
     async fn run(mut self, socket: WebSocket) {
         let _tools = Retained::new(self.tool_key.clone());
+        // Declared before anything that opens executor state for the session, so it is
+        // dropped after the turn in flight however `run` ends.
+        let release = SessionRelease {
+            rt: self.rt.clone(),
+            session: self.session.clone(),
+        };
         let (inner, stream) = socket.split();
         let mut sink = Sink {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
@@ -1091,7 +1120,7 @@ impl Connection {
         }
         // The reader holds the other half: stop it so the socket closes.
         client.stop();
-        self.rt.executors.close_session(&self.session);
+        drop(release);
         // The kept Home pick ends with the connection, before timeline delivery can wait.
         self.home.close();
         sink.finish(client).await;

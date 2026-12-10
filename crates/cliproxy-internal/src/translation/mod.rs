@@ -74,6 +74,7 @@ mod codex_responses;
 mod codex_strict;
 mod common;
 mod media;
+mod message_items;
 mod openai;
 mod openai_claude;
 mod openai_claude_response;

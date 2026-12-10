@@ -146,7 +146,7 @@ Uncomment the block to use it. `oauth-request-scoped-errors` is the legacy spell
 
 | Setting | What it does |
 |---|---|
-| `proxy-url` | An outbound proxy for every upstream request, such as `socks5://127.0.0.1:1080` or `http://proxy:3128`. A single account can use its own proxy instead; see [per-account proxies](MULTI-ACCOUNT.md#per-account-proxies-and-request-shaping). |
+| `proxy-url` | An outbound proxy for every upstream request and for remote model catalog downloads (`models`), such as `socks5://127.0.0.1:1080` or `http://proxy:3128`. `direct` or `none` bypasses every proxy, including `HTTPS_PROXY` and `HTTP_PROXY`. A single account can use its own proxy instead for its upstream requests; see [per-account proxies](MULTI-ACCOUNT.md#per-account-proxies-and-request-shaping). |
 | `tls-handshake-timeout-seconds` | Seconds a new connection to `api.anthropic.com` (Claude) or `chatgpt.com` (Codex) may take to be ready, so a server that accepts the connection but never answers the TLS handshake fails the attempt and request retry can engage. The default `0` waits indefinitely. It never limits a request once connected. In cliproxy-rs it also covers the DNS lookup, the TCP connect and a proxy's CONNECT, which Go leaves unbounded. |
 
 `payload` rules (`default`, `default-raw`, `override`, `override-raw`, `filter`) change the body sent to every provider except Codex: a request served by a Codex credential reaches it as the client sent it, whatever the rule's model or protocol ([docs/codex/CONTRACT.md](codex/CONTRACT.md#settings)). The `codex` protocol still matches other providers that speak it, such as xAI. With `multimedia.disable-image-generation` on, a Codex request that carries an `image_generation` tool is refused instead of having the tool removed.
@@ -200,7 +200,7 @@ While a history store is open, every upstream attempt is tracked as if `observab
 
 | Setting | What it does |
 |---|---|
-| `catalog`, `codex-catalog` | Where the model catalog (`models.json`) and the Codex client catalog come from: an absolute local path or an `http`/`https` URL. Empty keeps the default. Any other value, such as a relative path, `~/models.json` or a `file://` URL, refuses the config, as in CLIProxyAPI v8.0.35. Each catalog is read at start (the default Codex client catalog when it is first needed) and every three hours; see [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md). |
+| `catalog`, `codex-catalog` | Where the model catalog (`models.json`) and the Codex client catalog come from: an absolute local path or an `http`/`https` URL. Empty keeps the default. Any other value, such as a relative path, `~/models.json` or a `file://` URL, refuses the config, as in CLIProxyAPI v8.0.35. Each catalog is read at start (the default Codex client catalog when it is first needed) and every three hours. A URL, and the default, is downloaded through `proxy-url`; if `proxy-url` is not a usable proxy URL, the download fails and the last valid catalog stays. See [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md). |
 
 To read both catalogs now instead of waiting for the next three-hourly read, send `POST /v8/management/models/refresh` (or `POST /v8/management/routing/model-definitions/refresh`) with the management key:
 
