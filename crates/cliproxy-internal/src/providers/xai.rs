@@ -496,7 +496,8 @@ impl XaiExecutor {
         let body = if req.stream {
             let lines = wire::lines(upstream, MAX_LINE);
             let writes = prepared.replay_scope.writes.clone();
-            ResponseBody::Stream(writes.gate(Pipeline::new(&req, prepared, self.replay.clone(), capture).run(lines)))
+            let pipeline = Pipeline::new(&req, prepared, self.replay.clone(), capture, headers.clone());
+            ResponseBody::Stream(writes.gate(pipeline.run(lines)))
         } else {
             let data = fail_if_canceled(&req.usage, wire::read_all(upstream)).await;
             capture.read(&data);
@@ -1071,11 +1072,22 @@ struct Pipeline {
     usage: crate::execution::UsageSink,
     /// A completed or incomplete event carried usage (`StreamUsageBuffer.ok`).
     usage_seen: bool,
+    /// A `response.completed` or `response.incomplete` event was relayed: its blank
+    /// line ends the stream.
+    terminal_seen: bool,
     capture: wire::Capture,
+    /// The upstream response head, which a failure event's error carries.
+    headers: HeaderMap,
 }
 
 impl Pipeline {
-    fn new(req: &ExecRequest, p: Prepared, store: Arc<replay::Store>, capture: wire::Capture) -> Self {
+    fn new(
+        req: &ExecRequest,
+        p: Prepared,
+        store: Arc<replay::Store>,
+        capture: wire::Capture,
+        headers: HeaderMap,
+    ) -> Self {
         let translator: Box<dyn StreamTranslator> = match crate::translation::pair(req.response_format, Format::Codex) {
             Some(pair) => (pair.stream)(&ResponseCtx {
                 model: &req.model,
@@ -1102,7 +1114,9 @@ impl Pipeline {
             done: false,
             usage: req.usage.clone(),
             usage_seen: false,
+            terminal_seen: false,
             capture,
+            headers,
         }
     }
 
@@ -1150,6 +1164,7 @@ impl Pipeline {
                 match kind.as_slice() {
                     b"response.output_item.done" => self.items.collect(&event),
                     b"response.completed" | b"response.incomplete" => {
+                        self.terminal_seen = true;
                         // Reconstructed only after the bridge restored dispatcher children.
                         let event = response::normalize_summary_data(self.items.patch(&event));
                         if &*gj::get(&event, "type").bytes() == b"response.completed" {
@@ -1228,6 +1243,17 @@ impl Pipeline {
                 if !self.emit([&b"data: "[..], &event].concat()) {
                     return false;
                 }
+                // #262: a failure event (`error`, `response.failed`) ends the response as
+                // it ends a buffered one: the client has the event as before, and the
+                // attempt ends with the failure it names, classified like an upstream
+                // error status, instead of reading on to a clean end it would count as
+                // a success.
+                if let Some((status, doc)) = sse::terminal_failure(name.as_bytes(), &event) {
+                    let mut error = response::status_error(status, &doc);
+                    error.headers = Box::new(self.headers.clone());
+                    self.terminal(error);
+                    return false;
+                }
             }
             return true;
         }
@@ -1250,6 +1276,14 @@ impl Pipeline {
                     .filter(|f| !f.is_empty())
                     .map(|f| Ok(Bytes::from(ensure_responses_usage_details(&f)))),
             );
+        }
+        // #262: the terminal event ends the response. The stream ends with it instead of
+        // waiting for the upstream to close its body, so the attempt settles with the
+        // terminal event's usage even when the client leaves as soon as it has the
+        // event (Codex does, Go v8.0.35 `claude_executor_stream_terminal_test.go`).
+        if line.is_empty() && self.terminal_seen {
+            self.end(None);
+            return false;
         }
         true
     }

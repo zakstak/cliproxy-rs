@@ -745,11 +745,16 @@ fn stream_events(
         claude: crate::providers::claude_input_tokens::ClaudeInputTokens,
         bridge: apply_patch_responses::State,
         usage: DeferredUsage,
+        /// The attempt's record if the consumer drops the stream before it ends.
+        outcome: crate::providers::cancel::StreamOutcome,
         capture: crate::execution::CaptureSink,
         items: OutputItems,
         ready: VecDeque<Result<Bytes, ExecError>>,
         done: bool,
         responses_client: bool,
+        /// A `response.completed` or `response.incomplete` event was relayed: the blank
+        /// line that ends it ends the stream.
+        terminal: bool,
     }
     fn bridge_error() -> ExecError {
         ExecError::local(
@@ -784,8 +789,9 @@ fn stream_events(
                     }
                     Err(error) => {
                         self.done = true;
-                        self.ready
-                            .push_back(Err(ExecError::local(502, FailureScope::Request, error.0)));
+                        let error = ExecError::local(502, FailureScope::Request, error.0);
+                        self.outcome.failed(&error);
+                        self.ready.push_back(Err(error));
                         return false;
                     }
                 }
@@ -813,12 +819,21 @@ fn stream_events(
             self.done = true;
             let flushed = self.translator.flush_frames();
             self.ready.extend(flushed.into_iter().filter(|f| !f.is_empty()).map(Ok));
+            self.outcome.failed(&error);
             self.ready.push_back(Err(error));
         }
 
         fn line(&mut self, line: &[u8]) {
             let Some(event) = data_payload(line) else {
-                return self.emit(line.to_vec());
+                self.emit(line.to_vec());
+                // #262: the terminal event ends the response. The stream ends with it
+                // instead of waiting for the upstream to close its body, so the attempt
+                // settles with the event's usage even when the client leaves as soon
+                // as it has the event (Go `terminalDelivered`).
+                if !self.done && self.terminal && go_trim_space(line).is_empty() {
+                    self.end(None);
+                }
+                return;
             };
             if let Some(error) = stream_event_error(event) {
                 crate::providers::helpers::capture_error(&self.capture, &error);
@@ -833,7 +848,10 @@ fn stream_events(
                     self.items.collect(&lossy(event));
                     event.to_vec()
                 }
-                b"response.completed" | b"response.incomplete" => self.items.patch(lossy(event)).into_bytes(),
+                b"response.completed" | b"response.incomplete" => {
+                    self.terminal = true;
+                    self.items.patch(lossy(event)).into_bytes()
+                }
                 _ => event.to_vec(),
             };
             let mut out = b"data: ".to_vec();
@@ -857,12 +875,14 @@ fn stream_events(
             match self.translator.finish() {
                 Ok(frames) => self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok)),
                 Err(error) => {
-                    self.ready
-                        .push_back(Err(ExecError::local(502, FailureScope::Request, error.0)));
+                    let error = ExecError::local(502, FailureScope::Request, error.0);
+                    self.outcome.failed(&error);
+                    self.ready.push_back(Err(error));
                     return;
                 }
             }
             self.usage.commit();
+            self.outcome.settled();
         }
     }
     futures_util::stream::unfold(
@@ -871,16 +891,22 @@ fn stream_events(
             translator,
             claude,
             bridge,
+            outcome: crate::providers::cancel::StreamOutcome::new(usage.sink().clone()),
             usage,
             capture,
             items: OutputItems::default(),
             ready: VecDeque::new(),
             done: false,
             responses_client,
+            terminal: false,
         },
         |mut st| async move {
             loop {
                 if let Some(item) = st.ready.pop_front() {
+                    if item.is_err() {
+                        // The consumer settles the failure it takes (always the last item).
+                        st.outcome.settled();
+                    }
                     return Some((item, st));
                 }
                 if st.done {

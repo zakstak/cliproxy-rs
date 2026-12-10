@@ -566,8 +566,7 @@ pub async fn responses(
                         ready.extend(framer.flush());
                         if framer.data_frames > 0 {
                             let tail = futures_util::StreamExt::boxed(futures_util::stream::iter(next));
-                            let finished = framer.stopped();
-                            return respond::sse(respond::resume(ready, finished, tail, framer, keepalive));
+                            return respond::sse(respond::resume(ready, tail, framer, keepalive));
                         }
                         match next {
                             Some(Ok(_)) => unreachable!("handled above"),
@@ -591,8 +590,7 @@ pub async fn responses(
                             }
                         }
                     }
-                    let finished = framer.stopped();
-                    respond::sse(respond::resume(ready, finished, rest, framer, keepalive))
+                    respond::sse(respond::resume(ready, rest, framer, keepalive))
                 }
             }
         },
