@@ -1656,14 +1656,16 @@ impl Connection {
         // one of its responses runs, from `response.created` until the event that ends
         // it went out. Ends follow the executor (`codex_duplex`): an event the pinned
         // reader ends a response on, or a `response.failed`, settles the latest started
-        // response with its `response.id`, or the latest one when it names none.
+        // response with its `response.id`. One that names none settles the latest open
+        // response, a failure only while that is the latest start.
         // ponytail: a create the client sends next counts only from its
         // `response.created`, and a failure without an ID that the executor reads as a
         // rejected create ends the latest response here instead; exact ownership needs
         // the duplex to report it.
         let in_flight = in_flight.filter(|_| duplex);
-        // Started response IDs, oldest first; a reused ID is another response.
-        let mut running: Vec<String> = Vec::new();
+        // Started responses, oldest first, by ID (a reused ID is another response) and
+        // whether it is the latest start.
+        let mut running: Vec<(String, bool)> = Vec::new();
         // The last payload sent was an upstream context-window `response.failed`, which
         // the executor follows with its own classified error (`preserved_failure`).
         let mut preserved_event = false;
@@ -1785,16 +1787,21 @@ impl Connection {
                 if let Some(in_flight) = &in_flight {
                     let id = || native_id.clone().unwrap_or_else(|| field(&payload, "response.id"));
                     if kind == "response.created" {
-                        running.push(id());
+                        for open in &mut running {
+                            open.1 = false;
+                        }
+                        running.push((id(), true));
                         in_flight.responding(true);
                     } else if native_terminal.unwrap_or(completion || kind == "response.incomplete")
                         || kind == "response.failed"
                     {
                         let id = id();
-                        let ended = if id.is_empty() {
-                            running.len().checked_sub(1)
+                        let ended = if !id.is_empty() {
+                            running.iter().rposition(|open| open.0 == id)
+                        } else if kind == "response.failed" {
+                            running.iter().rposition(|open| open.1)
                         } else {
-                            running.iter().rposition(|open| *open == id)
+                            running.len().checked_sub(1)
                         };
                         if let Some(ended) = ended {
                             running.remove(ended);

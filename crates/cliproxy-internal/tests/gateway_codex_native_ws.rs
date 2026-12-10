@@ -439,9 +439,13 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
                 frames(vec![done(1)]),
                 frames(vec![created(3), done(3)]),
                 frames(vec![created(4), failed.to_owned()]),
-                // A reused ID is another response; a failure naming none ends the latest.
+                // A reused ID is another response.
                 frames(vec![created(5), created(5), done(5)]),
+                // A failure naming no response ends the latest start, which already
+                // ended: the older response still runs.
                 frames(vec![failed_without_id.to_owned()]),
+                frames(vec![done(5)]),
+                frames(vec![created(6), failed_without_id.to_owned()]),
             ],
             ..Script::default()
         },
@@ -487,6 +491,16 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
     read(&mut socket, &["response.completed"]).await;
     assert_eq!(running(), 1, "the other response with the reused ID still runs");
     socket.send(create(8)).await.unwrap();
+    read(&mut socket, &["response.failed"]).await;
+    assert_eq!(
+        running(),
+        1,
+        "the failure ended the latest start, not the older response"
+    );
+    socket.send(create(9)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert!(settles().await, "the older response ended");
+    socket.send(create(10)).await.unwrap();
     read(&mut socket, &["response.failed"]).await;
     assert!(settles().await, "after a failure that names no response");
     assert_eq!(proxy.upstream.sockets().len(), 1, "one duplex connection");
