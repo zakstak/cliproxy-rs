@@ -486,20 +486,18 @@ fn create_request_from_form(
     if !value.trim().is_empty() {
         gj::set_str(&mut out, "input_reference.file_id", value.trim());
     }
-    // Every value of both field spellings, `reference_image_urls` first, as Go v8.1.19
-    // reads them (d3ec7abe). A multipart form keeps values per field name, so the two
-    // spellings are not interleaved; each keeps its own order.
+    // Every value of both field spellings in the order sent. Go v8.1.19 (d3ec7abe)
+    // reads all `reference_image_urls` values before the `[]` ones.
+    const REFERENCE_KEYS: &[&str] = &["reference_image_urls", "reference_image_urls[]"];
+    let values: Vec<String> = match &form {
+        Some(form) => form.values_in_order(REFERENCE_KEYS),
+        None => crate::gateway::access::query_values(&encoded, REFERENCE_KEYS)
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .collect(),
+    };
     let mut references = Vec::new();
-    for key in ["reference_image_urls", "reference_image_urls[]"] {
-        let values = match &form {
-            Some(form) => form.value_array(key),
-            None => crate::gateway::access::query_values(&encoded, key)
-                .map(|v| String::from_utf8_lossy(&v).into_owned())
-                .collect(),
-        };
-        for value in &values {
-            form_reference_urls(value, &mut references);
-        }
+    for value in &values {
+        form_reference_urls(value, &mut references);
     }
     if !references.is_empty() {
         // One write, so a form with many references stays linear in its size.

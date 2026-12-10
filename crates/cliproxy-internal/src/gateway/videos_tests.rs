@@ -165,7 +165,9 @@ fn form_reference_urls_keep_every_url_whole_and_in_order() {
     let upper = "HTTPS://EXAMPLE.COM/A.PNG,Data:image/png;base64,AAAA,b";
     let one_a = format!("one,{A}");
     let not_json = format!("[{A},{B}");
-    let cases: Vec<(&str, bool, Vec<(&str, &str)>, Vec<&str>)> = vec![
+    // Name, multipart (else urlencoded), fields after model and prompt, references.
+    type Case<'a> = (&'a str, bool, Vec<(&'a str, &'a str)>, Vec<&'a str>);
+    let cases: Vec<Case> = vec![
         ("single data URL", true, vec![(KEY, PNG)], vec![PNG]),
         ("repeated fields", true, vec![(KEY, A), (KEY, B)], vec![A, B]),
         (
@@ -234,12 +236,18 @@ fn form_reference_urls_keep_every_url_whole_and_in_order() {
             vec!["[https://example.com/a.png", B],
         ),
         ("blank values", true, vec![(KEY, "  "), (BRACKETS, "")], vec![]),
-        // Each spelling keeps its order; `reference_image_urls` comes first.
+        // Both spellings keep the order they were sent in.
         (
             "interleaved spellings",
             true,
             vec![(BRACKETS, B), (KEY, A), (BRACKETS, PNG)],
-            vec![A, B, PNG],
+            vec![B, A, PNG],
+        ),
+        (
+            "interleaved spellings, urlencoded",
+            false,
+            vec![(BRACKETS, B), (KEY, A), (BRACKETS, PNG)],
+            vec![B, A, PNG],
         ),
     ];
     for (name, multipart, fields, want) in cases {
