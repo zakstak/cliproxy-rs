@@ -8885,3 +8885,57 @@ async fn a_create_over_the_upstream_limit_closes_1009_before_any_text() {
         assert!(upstream_frames(&proxy, 0).is_empty());
     }
 }
+
+/// #246: the pinned client's handshake carries its thread and window
+/// (`core/src/client.rs:1571-1575`), and research main `bd88bcfa05ee` adds the response
+/// exclusions, an empty value meaning "exclude nothing"
+/// (`core/tests/suite/client_websockets.rs:357-384`). The upstream handshake carries each
+/// as the client sent it, on the default cloaking setting, and the frames stay unchanged.
+#[tokio::test]
+async fn first_party_handshake_metadata_reaches_the_upstream_handshake() {
+    const THREAD: &str = "019a0000-0000-7000-8000-00000000000b";
+    const WINDOW: &str = "019a0000-0000-7000-8000-00000000000b:0";
+    for profile in [Profile::Chatgpt, Profile::Compatible] {
+        let proxy = proxy(
+            profile,
+            Script {
+                ws: replies(&["sse-completed"]),
+                ..Script::default()
+            },
+            "",
+        )
+        .await;
+        let mut socket = wreq::Client::new()
+            .websocket(format!("ws://{}/v1/responses", proxy.addr))
+            .header("authorization", "Bearer client-key")
+            .header("user-agent", CODEX_UA)
+            .header("originator", "codex_cli_rs")
+            .header("thread-id", THREAD)
+            .header("x-codex-window-id", WINDOW)
+            .header("x-codex-exclude", "tools,usage.attribution")
+            .header("x-codex-exclude-stream-fields", "")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        let frame = client_frame("ws-create-first", "gpt-5.5");
+        socket.send(Message::text(frame.clone())).await.unwrap();
+        let read = read(&mut socket, &TERMINAL).await;
+        assert_eq!(read.frames, events("sse-completed"), "{profile:?}");
+        let sockets = proxy.upstream.sockets();
+        assert_eq!(sockets.len(), 1);
+        let handshake = &sockets[0].headers;
+        let lines = |name: &str| -> Vec<&[u8]> { handshake.get_all(name).iter().map(|v| v.as_bytes()).collect() };
+        assert_eq!(lines("thread-id"), vec![THREAD.as_bytes()], "{profile:?}");
+        assert_eq!(lines("x-codex-window-id"), vec![WINDOW.as_bytes()], "{profile:?}");
+        assert_eq!(
+            lines("x-codex-exclude"),
+            vec![&b"tools,usage.attribution"[..]],
+            "{profile:?}"
+        );
+        assert_eq!(lines("x-codex-exclude-stream-fields"), vec![&b""[..]], "{profile:?}");
+        assert_eq!(upstream_frames(&proxy, 0), vec![frame], "{profile:?}");
+    }
+}
