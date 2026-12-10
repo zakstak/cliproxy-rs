@@ -53,6 +53,15 @@ impl Form {
             .unwrap_or_default()
     }
 
+    /// `c.PostFormArray(key)`: every value of the field in arrival order.
+    pub fn value_array(&self, key: &str) -> Vec<String> {
+        self.values
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect())
+            .unwrap_or_default()
+    }
+
     pub fn files(&self, key: &str) -> &[Part] {
         self.files
             .iter()
