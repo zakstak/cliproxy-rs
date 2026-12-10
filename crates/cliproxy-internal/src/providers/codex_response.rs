@@ -37,6 +37,19 @@ pub(crate) fn is_usage_limit(body: &str) -> bool {
     })
 }
 
+/// OpenAI's Sign in with ChatGPT usage limit, a 429 whose `error.code` is
+/// `subscription_sharing_usage_limit_exceeded`. The documentation says to pause new
+/// requests that use the user's ChatGPT plan, and that an app-specific limit can apply
+/// (https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery,
+/// FP5): every model of the credential, never a reset time (#245).
+fn is_plan_usage_limit(status: u16, body: &str) -> bool {
+    status == 429
+        && rawjson::get(body, "error.code")
+            .str()
+            .trim()
+            .eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
+}
+
 /// `isCodexModelCapacityError`.
 pub(crate) fn is_capacity(body: &str) -> bool {
     [text(body, "error.message"), text(body, "message"), body.to_owned()]
@@ -224,10 +237,27 @@ pub(crate) fn request_fault(status: u16, body: &str) -> bool {
 /// ([`sourced_status_error`]). It is read first: first-party Codex decides a terminal
 /// rejection from its code and status before anything else the body says, so a usage or
 /// capacity message does not turn it into a 429 (review finding 1).
+///
+/// The response's `Retry-After` is the retry advice ([`advised`]).
 pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_level_cooling: bool) -> ExecError {
     let raw = String::from_utf8_lossy(body);
     let sourced = crate::providers::codex_terminal::reading(status, &raw, &headers);
-    sourced_status_error(status, &raw, headers, model_level_cooling, sourced)
+    let advice = crate::providers::codex_retry::from_headers(&headers);
+    advised(
+        sourced_status_error(status, &raw, headers, model_level_cooling, sourced),
+        advice,
+    )
+}
+
+/// `error` with the upstream's retry advice (`crate::providers::codex_retry`, #245) as its
+/// retry hint, unless it already has one: a usage limit's own reset (`resets_at`,
+/// `resets_in_seconds`) describes when the account's quota recovers and outranks it. A
+/// request fault takes none: no account cools for it and no other account retries it.
+pub(crate) fn advised(mut error: ExecError, advice: Option<Duration>) -> ExecError {
+    if error.retry_after.is_none() && error.scope != FailureScope::Request {
+        error.retry_after = advice;
+    }
+    error
 }
 
 /// The error for `status` and body `raw` with the first-party reading `sourced`. A
@@ -283,7 +313,7 @@ pub(crate) fn with_sourced(mut error: ExecError, sourced: Option<crate::executio
 /// A plain `statusErr{code, msg}` with Go's retry hint and credential scope.
 pub(crate) fn status_error_raw(code: u16, message: &str, headers: HeaderMap, model_level_cooling: bool) -> ExecError {
     let retry_after = usage_retry_after(code, message, SystemTime::now());
-    let scope = if is_usage_limit(message) && !model_level_cooling {
+    let scope = if (is_usage_limit(message) && !model_level_cooling) || is_plan_usage_limit(code, message) {
         FailureScope::Credential
     } else if request_fault(code, message) {
         FailureScope::Request
@@ -461,16 +491,23 @@ pub(crate) fn terminal_failure(event: &str, model_level_cooling: bool) -> Option
 /// `strings.TrimSpace` does.
 pub(crate) fn received_failure(event: &str, model_level_cooling: bool) -> Option<(ExecError, String)> {
     let body = terminal_failure_body(&failure_view(event.trim()))?;
-    if crate::providers::codex_event::decode(event).is_none() {
+    let Some(decoded) = crate::providers::codex_event::decode(event) else {
         let status = go_failure_status_of(&body);
         return Some((
             sourced_status_error(status, &body, HeaderMap::new(), model_level_cooling, None),
             body,
         ));
-    }
+    };
     let logical = crate::providers::codex_event::logical_view(crate::providers::codex_event::json_trim(event));
     let rejection = crate::providers::codex_terminal::event_rejection_status(&logical);
-    failure(body, rejection, model_level_cooling)
+    // A `response.failed` advises in `response.error.headers`; an `error` event never
+    // (`crate::providers::codex_retry`, #245).
+    let advice = if decoded.kind == "response.failed" {
+        crate::providers::codex_retry::failed(&logical)
+    } else {
+        None
+    };
+    failure(body, rejection, model_level_cooling).map(|(error, body)| (advised(error, advice), body))
 }
 
 /// Whether a failure classified as `error`, with failure body `body`, is a bootstrap
@@ -574,9 +611,14 @@ pub(crate) fn is_overload(body: &str) -> bool {
         || ((kind == "server_error" || code == "server_error") && message.contains("you can retry your request"))
 }
 
-/// `newCodexBootstrapOverloadErr`: the 503 the upstream refused to put on the wire.
-pub(crate) fn bootstrap_overload(body: &str) -> ExecError {
-    status_error(503, body.as_bytes(), HeaderMap::new(), false)
+/// `newCodexBootstrapOverloadErr`: the 503 the upstream refused to put on the wire. It
+/// keeps the in-stream failure's retry hint (`failed`), the upstream's advice for the
+/// overload (#245).
+pub(crate) fn bootstrap_overload(body: &str, failed: &ExecError) -> ExecError {
+    advised(
+        status_error(503, body.as_bytes(), HeaderMap::new(), false),
+        failed.retry_after,
+    )
 }
 
 /// The failure for a `response.incomplete` that the translated route's clients cannot
@@ -1193,7 +1235,7 @@ pub(crate) async fn bootstrap(
                     && !gate.timed_out()
                     && body.as_deref().is_some_and(|body| failure_overload(&error, body)) =>
             {
-                return Bootstrap::Reject(bootstrap_overload(body.as_deref().unwrap_or_default()));
+                return Bootstrap::Reject(bootstrap_overload(body.as_deref().unwrap_or_default(), &error));
             }
             ended @ (Step::Fail { .. } | Step::Terminal(_)) => {
                 held.push_back(ended);
@@ -1905,5 +1947,176 @@ mod first_party_terminal_tests {
             let other = format!(r#"{{"type":"error","status":{status},"error":{{"code":"x","message":"notice"}}}}"#);
             assert!(ws(&other).is_none(), "{other}");
         }
+    }
+}
+
+/// #245: the upstream's retry advice (`crate::providers::codex_retry`) on every Codex
+/// failure path, and the boundaries it must not blur: a provider overload, a rate limit
+/// and an account's usage limit stay apart, a usage limit's own reset outranks the
+/// advice, a request fault stays request-scoped, and nothing is derived that the upstream
+/// did not send. The bodies are the documented failure shapes; only the classification is
+/// asserted, never the bytes the client receives.
+#[cfg(test)]
+mod retry_advice_tests {
+    use super::*;
+
+    const OVERLOADED: &str = r#"{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}"#;
+    const USAGE_LIMIT: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":3600}}"#;
+    const RATE_LIMIT: &str = r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached. Please try again in 11.054s."}}"#;
+    const INVALID: &str =
+        r#"{"error":{"type":"invalid_request_error","code":"invalid_value","message":"bad","param":"input"}}"#;
+
+    fn secs(n: u64) -> Option<Duration> {
+        Some(Duration::from_secs(n))
+    }
+
+    fn retry_after(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER, value.parse().unwrap());
+        headers
+    }
+
+    fn ws(frame: &str) -> ExecError {
+        let event = crate::providers::codex_event::decode(frame);
+        match crate::providers::codex_ws::reading(frame, event.as_ref(), false) {
+            crate::providers::codex_ws::Reading::Failure { error, .. } => error,
+            _ => panic!("no failure: {frame}"),
+        }
+    }
+
+    #[test]
+    fn an_http_failure_takes_its_retry_after_header() {
+        let soon = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(600));
+        for (status, body, header, expected) in [
+            // A provider overload: transient, on the account that answered.
+            (503, OVERLOADED, "120", (503, FailureScope::Credential, secs(120))),
+            (
+                502,
+                r#"{"error":{"message":"bad gateway"}}"#,
+                "30",
+                (502, FailureScope::Credential, secs(30)),
+            ),
+            // A rate limit: the model on that account, for the stated time.
+            (429, RATE_LIMIT, "7", (429, FailureScope::Model, secs(7))),
+            // The account's usage limit: its reset, not the generic header.
+            (429, USAGE_LIMIT, "5", (429, FailureScope::Credential, secs(3600))),
+            // A request fault cools nothing and takes no advice.
+            (400, INVALID, "9", (400, FailureScope::Request, None)),
+        ] {
+            let error = status_error(status, body.as_bytes(), retry_after(header), false);
+            assert_eq!(
+                (error.status, error.scope, error.retry_after),
+                expected,
+                "{status} {body}"
+            );
+        }
+        let error = status_error(503, OVERLOADED.as_bytes(), retry_after(&soon), false);
+        let wait = error.retry_after.unwrap();
+        assert!(
+            wait > Duration::from_secs(590) && wait <= Duration::from_secs(600),
+            "{wait:?}"
+        );
+        // Without a header or a reset nothing is derived: not from a SIWC usage limit
+        // either, which the documentation says may be an app-specific limit.
+        let siwc = r#"{"error":{"message":"m","param":null,"code":"subscription_sharing_usage_limit_exceeded"}}"#;
+        for (status, body) in [(503, OVERLOADED), (429, RATE_LIMIT), (429, siwc)] {
+            let error = status_error(status, body.as_bytes(), HeaderMap::new(), false);
+            assert_eq!(error.retry_after, None, "{status} {body}");
+        }
+        // The SIWC usage limit pauses every request on the user's plan: credential-wide,
+        // with model-level cooling too, and still without a derived reset.
+        for model_level_cooling in [false, true] {
+            let error = status_error(429, siwc.as_bytes(), HeaderMap::new(), model_level_cooling);
+            assert_eq!(
+                (error.status, error.scope, error.retry_after),
+                (429, FailureScope::Credential, None)
+            );
+        }
+        let frame = r#"{"type":"error","status":429,"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"m"}}"#;
+        assert_eq!(ws(frame).scope, FailureScope::Credential);
+        // Another status with that code keeps its own reading.
+        let other = status_error(503, siwc.as_bytes(), HeaderMap::new(), false);
+        assert_eq!(other.scope, FailureScope::Credential);
+        assert_eq!(other.status, 503);
+    }
+
+    /// A `response.failed` advises in `response.error.headers` alone; an overload keeps
+    /// that advice when it fails over as the bootstrap 503. A status-less `error` event
+    /// and Go's other header locations advise nothing.
+    #[test]
+    fn an_in_stream_failure_takes_its_error_headers() {
+        let overloaded = r#"{"type":"response.failed","response":{"id":"r1","status":"failed","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy","headers":{"retry-after":"90"}}}}"#;
+        let (error, body) = received_failure(overloaded, false).unwrap();
+        assert_eq!((error.scope, error.retry_after), (FailureScope::Credential, secs(90)));
+        assert!(failure_overload(&error, &body), "another account may serve it");
+        let failed_over = bootstrap_overload(&body, &error);
+        assert_eq!(
+            (failed_over.status, failed_over.scope, failed_over.retry_after),
+            (503, FailureScope::Credential, secs(90))
+        );
+        let quiet = r#"{"type":"response.failed","response":{"id":"r1","error":{"code":"server_is_overloaded","message":"busy"}}}"#;
+        let (error, body) = received_failure(quiet, false).unwrap();
+        assert_eq!(bootstrap_overload(&body, &error).retry_after, None);
+
+        let limited = r#"{"type":"response.failed","response":{"id":"r1","error":{"type":"usage_limit_reached","message":"m","resets_in_seconds":600,"headers":{"retry-after":"5"}}}}"#;
+        let (error, body) = received_failure(limited, false).unwrap();
+        assert_eq!(
+            (error.status, error.scope, error.retry_after),
+            (429, FailureScope::Credential, secs(600))
+        );
+        assert!(!failure_overload(&error, &body), "a usage limit is no overload");
+
+        let rate = r#"{"type":"response.failed","response":{"id":"r1","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"m","headers":{"Retry-After":"20"}}}}"#;
+        let (error, _) = received_failure(rate, false).unwrap();
+        assert_eq!((error.status, error.retry_after), (429, secs(20)));
+
+        for event in [
+            r#"{"type":"error","error":{"code":"server_is_overloaded","message":"busy","headers":{"retry-after":"90"}}}"#,
+            r#"{"type":"response.failed","headers":{"retry-after":"90"},"response":{"id":"r1","error":{"code":"server_is_overloaded"}}}"#,
+            r#"{"type":"response.failed","response":{"id":"r1","headers":{"retry-after":"90"},"error":{"code":"server_is_overloaded"}}}"#,
+        ] {
+            let (error, _) = received_failure(event, false).unwrap();
+            assert_eq!(error.retry_after, None, "{event}");
+        }
+    }
+
+    /// A wrapped status frame advises in `error.headers`, else in its `headers`; a usage
+    /// limit's reset still wins, and a connection limit without advice retries at once.
+    #[test]
+    fn a_wrapped_frame_takes_its_error_headers_then_its_own() {
+        for (frame, expected) in [
+            (
+                r#"{"type":"error","status":503,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy","headers":{"retry-after":"45"}},"headers":{"retry-after":"12"}}"#,
+                (503, FailureScope::Credential, secs(45)),
+            ),
+            (
+                r#"{"type":"error","status":503,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy"},"headers":{"retry-after":"12"}}"#,
+                (503, FailureScope::Credential, secs(12)),
+            ),
+            (
+                r#"{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"m","resets_in_seconds":1800},"headers":{"retry-after":"12"}}"#,
+                (429, FailureScope::Credential, secs(1800)),
+            ),
+            (
+                r#"{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"m"},"headers":{"retry-after":"3"}}"#,
+                (429, FailureScope::Model, secs(3)),
+            ),
+            (
+                r#"{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"m"}}"#,
+                (429, FailureScope::Model, secs(0)),
+            ),
+        ] {
+            let error = ws(frame);
+            assert_eq!((error.status, error.scope, error.retry_after), expected, "{frame}");
+        }
+    }
+
+    /// A refused upgrade advises with its handshake's `Retry-After`, 426 included.
+    #[test]
+    fn a_refused_upgrade_takes_its_retry_after_header() {
+        let refused = crate::providers::codex_ws::upgrade_refusal(503, OVERLOADED.as_bytes(), retry_after("15"), false);
+        assert_eq!((refused.status, refused.retry_after), (503, secs(15)));
+        let upgrade = crate::providers::codex_ws::upgrade_refusal(426, b"upgrade required", retry_after("4"), false);
+        assert_eq!((upgrade.status, upgrade.retry_after), (426, secs(4)));
     }
 }

@@ -1486,7 +1486,10 @@ pub(super) fn status_frame_error(payload: &str, original: &str, model_level_cool
         )
     };
     let error = response::status_error_raw(status, &out, headers, model_level_cooling);
-    let mut error = response::with_sourced(error, sourced);
+    // The frame's own advice (#245): `error.headers`, else `headers`, as the pinned reader
+    // decodes the frame; a connection limit without any is retried at once.
+    let advice = crate::providers::codex_retry::wrapped(payload);
+    let mut error = response::advised(response::with_sourced(error, sourced), advice);
     error.addon = addon;
     if error.retry_after.is_none() && connection_limit {
         error.retry_after = Some(Duration::ZERO);
@@ -1505,7 +1508,9 @@ pub(crate) fn upgrade_refusal(status: u16, body: &[u8], handshake: HeaderMap, mo
     }
     let text = String::from_utf8_lossy(body).into_owned();
     let sourced = crate::providers::codex_terminal::reading(status, &text, &handshake);
-    response::with_sourced(response::status_error_raw(status, &text, handshake, false), sourced)
+    let advice = crate::providers::codex_retry::from_headers(&handshake);
+    let error = response::status_error_raw(status, &text, handshake, false);
+    response::advised(response::with_sourced(error, sourced), advice)
 }
 
 /// One upstream message, classified.
@@ -2296,7 +2301,7 @@ async fn bootstrap(mut turn: Turn, timeout: Option<Duration>, started: Instant) 
                     // Fail over before anything was shown; the downstream session survives.
                     turn.invalidate(&error, false);
                     let body = String::from_utf8_lossy(&error.body).into_owned();
-                    let mut overloaded = response::bootstrap_overload(&body);
+                    let mut overloaded = response::bootstrap_overload(&body, &error);
                     overloaded.delivery = error.delivery;
                     return Err(overloaded);
                 }
