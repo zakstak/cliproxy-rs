@@ -151,19 +151,20 @@ fn a_tool_call_after_mid_stream_usage_is_kept() {
 
 #[test]
 fn trailing_usage_after_the_finish_reason_ends_the_message_once() {
-    let events = claude_events(&[
+    let mut chunks = vec![
         chunk(json!({"role":"assistant","content":"Hi"}), None),
         chunk(json!({}), Some("length")),
         usage(3, 2),
-        usage(3, 2),
-        None,
-    ]);
-    assert_eq!(count(&events, "message_delta"), 1, "{events:#?}");
-    assert_eq!(count(&events, "message_stop"), 1);
-    assert_eq!(names(&events).last(), Some(&"message_stop"));
-    let delta = message_delta(&events);
+    ];
+    // The trailing usage ends the message by itself, before any [DONE].
+    let ended = claude_events(&chunks);
+    assert_eq!(names(&ended).last(), Some(&"message_stop"), "{ended:#?}");
+    let delta = message_delta(&ended);
     assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
     assert_eq!(delta["usage"], json!({"input_tokens":3,"output_tokens":2}));
+    // A repeated usage chunk and [DONE] add nothing after it.
+    chunks.extend([usage(3, 2), None]);
+    assert_eq!(claude_events(&chunks), ended);
 }
 
 #[test]
