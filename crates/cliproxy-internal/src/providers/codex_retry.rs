@@ -82,10 +82,11 @@ fn from_json_headers(object: &str, now: SystemTime) -> Option<Duration> {
                     None => spellings.push((key, value)),
                 }
             }
+            // The last spelling whose value converts is the one left in the header map.
             Ok(spellings
                 .iter()
-                .filter_map(|(_, value)| header_value(&resolved(value.get())))
-                .last())
+                .rev()
+                .find_map(|(_, value)| header_value(&resolved(value.get()))))
         }
     }
     let value = serde_json::Deserializer::from_str(object.trim())
