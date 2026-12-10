@@ -606,11 +606,13 @@ impl State {
             }
             b"response.content_part.added" => {
                 self.finalize_thinking(&mut out);
-                if root.get("part.type").bytes().as_ref() == b"output_text" {
+                if is_message_text_part(&root.get("part")) {
                     self.start_text(&mut out);
                 }
             }
-            b"response.output_text.delta" => {
+            // Claude Messages has no refusal block: a refusal streams as the message's
+            // text (#248).
+            b"response.output_text.delta" | b"response.refusal.delta" => {
                 let owner = if root.get("delta").bytes().is_empty() {
                     None
                 } else {
@@ -628,7 +630,7 @@ impl State {
                 self.text_delta(&root.get("delta").bytes(), &mut out);
             }
             b"response.content_part.done" => {
-                if root.get("part.type").bytes().as_ref() == b"output_text" {
+                if is_message_text_part(&root.get("part")) {
                     let owner = self.messages.owner(&root, None);
                     self.stop_text_of(owner, &mut out);
                 }
@@ -692,12 +694,11 @@ impl State {
                         } else {
                             content.array()
                         };
-                        // Text that did not stream: each output_text part as a block of
-                        // its own, as a buffered answer shows it.
+                        // Text that did not stream: each output_text or refusal part as
+                        // a block of its own, as a buffered answer shows it.
                         let texts: Vec<_> = parts
                             .iter()
-                            .filter(|part| part.get("type").bytes().as_ref() == b"output_text")
-                            .map(|part| part.get("text").bytes())
+                            .filter_map(message_part_text)
                             .filter(|text| !text.is_empty())
                             .collect();
                         if texts.is_empty() {
@@ -769,6 +770,22 @@ impl State {
             self.append_deferred(&mut out);
         }
         vec![out]
+    }
+}
+
+/// Whether a message content part is text a Claude text block shows: `output_text`, or a
+/// `refusal`, which Claude Messages has no block of its own for (#248).
+fn is_message_text_part(part: &Res<'_>) -> bool {
+    matches!(part.get("type").bytes().as_ref(), b"output_text" | b"refusal")
+}
+
+/// The text a message content part shows: an `output_text` part's `text`, or a `refusal`
+/// part's `refusal` (OpenAI Responses `RefusalContent`, the form Meta documents too).
+fn message_part_text<'a>(part: &Res<'a>) -> Option<std::borrow::Cow<'a, [u8]>> {
+    match part.get("type").bytes().as_ref() {
+        b"output_text" => Some(part.get("text").bytes()),
+        b"refusal" => Some(part.get("refusal").bytes()),
+        _ => None,
     }
 }
 
@@ -986,8 +1003,8 @@ pub fn non_stream(ctx: &ResponseCtx<'_>, body: &[u8]) -> Result<Vec<u8>, Error> 
                     };
                     if content.is_array() {
                         content.each(|_, part| {
-                            if part.get("type").bytes().as_ref() == b"output_text" {
-                                add_text(&part.get("text").bytes());
+                            if let Some(text) = message_part_text(&part) {
+                                add_text(&text);
                             }
                             true
                         });
@@ -1170,5 +1187,40 @@ mod tests {
             done(1, "msg_b", "B1B2"),
         ];
         assert_eq!(text_blocks(&events), ["A1", "B1B2"]);
+    }
+
+    /// #248: Claude Messages has no refusal block, so a Responses `refusal` part is
+    /// text, shown once whether it streamed as `response.refusal.delta`, arrived only on
+    /// the done item, or is read from a buffered answer.
+    #[test]
+    fn refusals_are_claude_text_once() {
+        let refusal = |d: &str| json!({"type":"response.refusal.delta","output_index":0,"item_id":"msg_r","content_index":0,"delta":d});
+        let item = json!({"type":"message","id":"msg_r","role":"assistant","content":[{"type":"refusal","refusal":"No thanks."}]});
+        let added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_r","role":"assistant","content":[]}});
+        let part = |kind: &str| json!({"type":kind,"output_index":0,"item_id":"msg_r","content_index":0,"part":{"type":"refusal","refusal":""}});
+        let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+        let streamed = [
+            added.clone(),
+            part("response.content_part.added"),
+            refusal("No "),
+            refusal("thanks."),
+            part("response.content_part.done"),
+            done.clone(),
+        ];
+        assert_eq!(text_blocks(&streamed), ["No thanks."]);
+        assert_eq!(text_blocks(&[added, done]), ["No thanks."]);
+
+        let ctx = ResponseCtx {
+            model: "gpt-test",
+            original_request: b"{}",
+            translated_request: b"",
+            tool_search: false,
+        };
+        let completed =
+            json!({"type":"response.completed","response":{"id":"r","model":"m","status":"completed","output":[item]}});
+        let buffered: Value =
+            serde_json::from_slice(&non_stream(&ctx, &serde_json::to_vec(&completed).unwrap()).unwrap()).unwrap();
+        assert_eq!(buffered["content"], json!([{"type":"text","text":"No thanks."}]));
+        assert_eq!(buffered["stop_reason"], "end_turn");
     }
 }

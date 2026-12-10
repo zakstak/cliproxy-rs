@@ -716,7 +716,100 @@ fn collect_completed(
     if apply_patch.finish().is_err() {
         return Err(bridge_error());
     }
-    Err(ExecError::local(408, FailureScope::Credential, DISCONNECTED))
+    Err(disconnected())
+}
+
+/// An upstream that ended before a terminal event.
+fn disconnected() -> ExecError {
+    ExecError::local(408, FailureScope::Credential, DISCONNECTED)
+}
+
+/// Which `message` items of a Muse stream arrived as their own `output_item.done`, so
+/// the terminal event's other messages can be sent to a translator first. The keys are
+/// the Responses streaming events' `item.id` and `output_index`; an ID decides when both
+/// sides have one, as `crate::translation::message_items` attributes text.
+#[derive(Default)]
+struct StreamedMessages {
+    ids: std::collections::HashSet<Vec<u8>>,
+    /// Output indexes of done messages without an ID.
+    bare_indexes: std::collections::HashSet<i64>,
+    /// Output indexes of done messages with an ID, for terminal items without one.
+    keyed_indexes: std::collections::HashSet<i64>,
+    /// A done message or a text delta named no item, so which terminal message it was
+    /// cannot be told: nothing is sent again.
+    unkeyed: bool,
+}
+
+impl StreamedMessages {
+    fn keys(event: &[u8], id_path: &str) -> (Vec<u8>, Option<i64>) {
+        let index = gj::get(event, "output_index");
+        (
+            gj::get(event, id_path).str().into_owned().into_bytes(),
+            (index.kind == Kind::Number).then(|| index.int()),
+        )
+    }
+
+    fn item_done(&mut self, event: &[u8]) {
+        if &*gj::get(event, "item.type").bytes() != b"message" {
+            return;
+        }
+        match Self::keys(event, "item.id") {
+            (id, index) if !id.is_empty() => {
+                self.keyed_indexes.extend(index);
+                self.ids.insert(id);
+            }
+            (_, Some(index)) => {
+                self.bare_indexes.insert(index);
+            }
+            (_, None) => self.unkeyed = true,
+        }
+    }
+
+    /// A text or refusal delta: one that names no item leaves the stream's messages
+    /// unattributable. A named one is the translator's to attribute.
+    fn delta(&mut self, event: &[u8]) {
+        if gj::get(event, "delta").str().is_empty() {
+            return;
+        }
+        if let (id, None) = Self::keys(event, "item_id")
+            && id.is_empty()
+        {
+            self.unkeyed = true;
+        }
+    }
+
+    /// `response.output_item.done` events for the terminal event's messages that did not
+    /// stream one, in output order.
+    fn missing(&self, terminal: &[u8]) -> Vec<Vec<u8>> {
+        if self.unkeyed {
+            return vec![];
+        }
+        let output = gj::get(terminal, "response.output");
+        if !output.is_array() {
+            return vec![];
+        }
+        let mut events = vec![];
+        for (index, item) in output.array().iter().enumerate() {
+            if &*item.get("type").bytes() != b"message" {
+                continue;
+            }
+            let index = index as i64;
+            let id = item.get("id").str().into_owned().into_bytes();
+            let streamed = if id.is_empty() {
+                self.bare_indexes.contains(&index) || self.keyed_indexes.contains(&index)
+            } else {
+                self.ids.contains(&id) || self.bare_indexes.contains(&index)
+            };
+            if streamed {
+                continue;
+            }
+            let mut event = br#"{"type":"response.output_item.done","output_index":0,"item":{}}"#.to_vec();
+            gj::set_int(&mut event, "output_index", index);
+            gj::set_raw(&mut event, "item", item.raw());
+            events.push(event);
+        }
+        events
+    }
 }
 
 /// The ExecuteStream loop: every scanned line goes through the apply_patch bridge and then
@@ -747,6 +840,11 @@ fn stream_events(
         usage: DeferredUsage,
         capture: crate::execution::CaptureSink,
         items: OutputItems,
+        /// The message items whose own `output_item.done` streamed; `None` for a
+        /// Responses client, which reads the terminal event as sent.
+        messages: Option<StreamedMessages>,
+        /// A `response.completed` or `response.incomplete` was translated.
+        terminal: bool,
         ready: VecDeque<Result<Bytes, ExecError>>,
         done: bool,
         responses_client: bool,
@@ -831,9 +929,36 @@ fn stream_events(
             let event = match kind.as_slice() {
                 b"response.output_item.done" => {
                     self.items.collect(&lossy(event));
+                    if let Some(messages) = &mut self.messages {
+                        messages.item_done(event);
+                    }
                     event.to_vec()
                 }
-                b"response.completed" | b"response.incomplete" => self.items.patch(lossy(event)).into_bytes(),
+                b"response.output_text.delta" | b"response.refusal.delta" => {
+                    if let Some(messages) = &mut self.messages {
+                        messages.delta(event);
+                    }
+                    event.to_vec()
+                }
+                b"response.completed" | b"response.incomplete" => {
+                    // An empty output is rebuilt from the done items, which all streamed.
+                    let carries_output = !gj::get(event, "response.output").array().is_empty();
+                    let terminal = self.items.patch(lossy(event)).into_bytes();
+                    // A message only the terminal event carries reaches a Chat or Claude
+                    // client as its done item first, as a buffered answer shows it (#248).
+                    let missing = match &self.messages {
+                        Some(messages) if carries_output => messages.missing(&terminal),
+                        _ => vec![],
+                    };
+                    for item in missing {
+                        self.emit([&b"data: "[..], &item].concat());
+                        if self.done {
+                            return;
+                        }
+                    }
+                    self.terminal = true;
+                    terminal
+                }
                 _ => event.to_vec(),
             };
             let mut out = b"data: ".to_vec();
@@ -853,6 +978,15 @@ fn stream_events(
             }
             if let Some(error) = scan_error {
                 return self.fail(error);
+            }
+            // Meta documents `response.completed`, `response.incomplete` or
+            // `response.failed` as the end of every stream; a clean end before one is a
+            // disconnect, as in a buffered answer (#248). Usage reported so far stays in
+            // the failure record.
+            if !self.terminal {
+                crate::providers::helpers::capture_error(&self.capture, &disconnected());
+                self.usage.commit();
+                return self.fail(disconnected());
             }
             match self.translator.finish() {
                 Ok(frames) => self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok)),
@@ -874,6 +1008,8 @@ fn stream_events(
             usage,
             capture,
             items: OutputItems::default(),
+            messages: (!responses_client).then(StreamedMessages::default),
+            terminal: false,
             ready: VecDeque::new(),
             done: false,
             responses_client,

@@ -293,15 +293,21 @@ impl State {
     }
 
     /// The text of a message whose deltas never streamed, as its done item carries it,
-    /// with that item's URL citations; false when it has no text or citation. The text
-    /// is every `output_text` part in order, as a buffered answer reads it.
+    /// with that item's URL citations; false when it has no text, refusal or citation.
+    /// The text is every `output_text` part in order and the refusal every `refusal`
+    /// part, as a buffered answer reads them.
     fn message_text(&mut self, t: &mut Vec<u8>, item: &Res<'_>) -> bool {
         let content = item.get("content");
-        let (mut text, mut citations) = (vec![], vec![]);
+        let (mut text, mut refusal, mut citations) = (vec![], vec![], vec![]);
         if content.is_array() {
             for part in content.array() {
-                if part.get("type").bytes().as_ref() != b"output_text" {
-                    continue;
+                match part.get("type").bytes().as_ref() {
+                    b"output_text" => {}
+                    b"refusal" => {
+                        refusal.extend_from_slice(&part.get("refusal").bytes());
+                        continue;
+                    }
+                    _ => continue,
                 }
                 let part_text = part.get("text").bytes();
                 citations.extend(url_citations(
@@ -313,12 +319,15 @@ impl State {
                 text.extend_from_slice(&part_text);
             }
         }
-        if text.is_empty() && citations.is_empty() {
+        if text.is_empty() && refusal.is_empty() && citations.is_empty() {
             return false;
         }
         gj::set_str(t, "choices.0.delta.role", "assistant");
         if !text.is_empty() {
             gj::set_str(t, "choices.0.delta.content", &text);
+        }
+        if !refusal.is_empty() {
+            gj::set_str(t, "choices.0.delta.refusal", &refusal);
         }
         if !citations.is_empty() {
             gj::set_raw(t, "choices.0.delta.annotations", gj::join(&citations));
@@ -381,6 +390,17 @@ impl State {
                     gj::set_str(&mut t, "choices.0.delta.content", &delta);
                     self.emitted_text_runes += go_runes(&delta).count() as i64;
                 }
+            }
+            // A refusal is the message's `refusal`, not its content: OpenAI's Chat
+            // Completions chunk carries it as `delta.refusal` (#248).
+            b"response.refusal.delta" => {
+                let delta = root.get("delta").bytes();
+                if delta.is_empty() {
+                    return None;
+                }
+                self.messages.streamed(&root);
+                gj::set_str(&mut t, "choices.0.delta.role", "assistant");
+                gj::set_str(&mut t, "choices.0.delta.refusal", &delta);
             }
             b"response.output_text.annotation.added" | b"response.output_text.done" | b"response.content_part.done" => {
                 if !self.push_citations(&mut t, &root) {
@@ -654,7 +674,7 @@ pub fn non_stream(ctx: &ResponseCtx<'_>, raw: &[u8]) -> Result<Vec<u8>, Error> {
     let mut calls: Vec<Vec<u8>> = vec![];
     let output = response.get("output");
     if output.is_array() {
-        let (mut text, mut reasoning) = (vec![], vec![]);
+        let (mut text, mut refusal, mut reasoning) = (vec![], vec![], vec![]);
         let mut images = vec![];
         let (mut annotations, mut annotation_keys, mut text_runes) = (vec![], HashSet::new(), 0i64);
         for item in output.array() {
@@ -679,12 +699,18 @@ pub fn non_stream(ctx: &ResponseCtx<'_>, raw: &[u8]) -> Result<Vec<u8>, Error> {
                     }
                 }
                 b"message" => {
-                    // Every output_text part, with its URL citations (16d98881).
+                    // Every output_text part, with its URL citations (16d98881), and every
+                    // refusal part as the message's `refusal` (#248).
                     let content = item.get("content");
                     if content.is_array() {
                         for part in content.array() {
-                            if part.get("type").bytes().as_ref() != b"output_text" {
-                                continue;
+                            match part.get("type").bytes().as_ref() {
+                                b"output_text" => {}
+                                b"refusal" => {
+                                    refusal.extend_from_slice(&part.get("refusal").bytes());
+                                    continue;
+                                }
+                                _ => continue,
                             }
                             let part_text = part.get("text").bytes();
                             text.extend_from_slice(&part_text);
@@ -736,6 +762,9 @@ pub fn non_stream(ctx: &ResponseCtx<'_>, raw: &[u8]) -> Result<Vec<u8>, Error> {
         }
         if !text.is_empty() {
             gj::set_str(&mut t, "choices.0.message.content", text);
+        }
+        if !refusal.is_empty() {
+            gj::set_str(&mut t, "choices.0.message.refusal", refusal);
         }
         if !reasoning.is_empty() {
             gj::set_str(&mut t, "choices.0.message.reasoning_content", reasoning);
@@ -860,5 +889,69 @@ mod tests {
             ]
         );
         assert!(url_citations(&parsed.array(), 0, &mut seen).is_empty());
+    }
+
+    /// #248: a Responses `refusal` part is the Chat message's `refusal` (OpenAI Chat
+    /// Completions `message.refusal` and chunk `delta.refusal`), never its content, and
+    /// is shown once: streamed by deltas, from the done item when it did not stream, and
+    /// in a buffered answer.
+    #[test]
+    fn refusals_are_the_chat_refusal_field() {
+        let ctx = ResponseCtx {
+            model: "gpt-test",
+            original_request: b"",
+            translated_request: b"",
+            tool_search: false,
+        };
+        let item = serde_json::json!({"id":"msg_r","type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"Note. "},{"type":"refusal","refusal":"No."}]});
+        let streamed = |events: &[serde_json::Value]| {
+            let mut stream = go_stream(&ctx);
+            let (mut content, mut refusal) = (String::new(), String::new());
+            for event in events {
+                for chunk in stream.line(format!("data: {event}").as_bytes()).unwrap() {
+                    let chunk: serde_json::Value = serde_json::from_slice(&chunk).unwrap();
+                    let delta = &chunk["choices"][0]["delta"];
+                    content += delta["content"].as_str().unwrap_or_default();
+                    refusal += delta["refusal"].as_str().unwrap_or_default();
+                }
+            }
+            (content, refusal)
+        };
+        let added = serde_json::json!({"type":"response.output_item.added","output_index":0,
+            "item":{"id":"msg_r","type":"message","role":"assistant","content":[]}});
+        let done = serde_json::json!({"type":"response.output_item.done","output_index":0,"item":item});
+        let refusal_delta = |d: &str| serde_json::json!({"type":"response.refusal.delta","item_id":"msg_r","output_index":0,"content_index":1,"delta":d});
+        let text_delta = serde_json::json!({"type":"response.output_text.delta","item_id":"msg_r","output_index":0,"content_index":0,"delta":"Note. "});
+        let want = ("Note. ".to_owned(), "No.".to_owned());
+        assert_eq!(
+            streamed(&[
+                added.clone(),
+                text_delta,
+                refusal_delta("N"),
+                refusal_delta("o."),
+                done.clone()
+            ]),
+            want
+        );
+        assert_eq!(streamed(&[added, done]), want);
+        // A refusal delta alone marks its message as streamed.
+        let refusal_only = serde_json::json!({"type":"response.output_item.done","output_index":0,
+            "item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"No."}]}});
+        assert_eq!(
+            streamed(&[refusal_delta("No."), refusal_only]),
+            (String::new(), "No.".to_owned())
+        );
+
+        let completed =
+            serde_json::json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[item]}});
+        let buffered: serde_json::Value =
+            serde_json::from_slice(&non_stream(&ctx, &serde_json::to_vec(&completed).unwrap()).unwrap()).unwrap();
+        let message = &buffered["choices"][0]["message"];
+        assert_eq!(
+            (&message["content"], &message["refusal"]),
+            (&serde_json::json!("Note. "), &serde_json::json!("No."))
+        );
+        assert_eq!(buffered["choices"][0]["finish_reason"], "stop");
     }
 }
