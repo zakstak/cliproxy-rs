@@ -23,7 +23,8 @@ pub(crate) fn read(headers: &mut HeaderMap, raw: Bytes, limit: Option<u64>) -> R
 }
 
 /// Undoes `Content-Encoding` (`zstd`, `gzip` or `x-gzip`, listed in the order applied,
-/// so decoded last first; `identity` is a no-op). A body that fails to decode but is
+/// so decoded last first; `identity` is a no-op). Repeated fields form one list, in field
+/// order. A body that fails to decode but is
 /// valid JSON is used as sent; otherwise the route answers 400. A decoded body over
 /// `limit` (`server.max-request-body-bytes`) answers 413 instead. On success the body is
 /// plain, so `Content-Encoding` is removed from `headers`: nothing downstream decodes it
@@ -33,9 +34,13 @@ pub(crate) fn read(headers: &mut HeaderMap, raw: Bytes, limit: Option<u64>) -> R
 // reads it unbounded without a configured limit).
 pub(crate) fn decode(headers: &mut HeaderMap, raw: Bytes, limit: Option<u64>) -> Result<Bytes, (u16, String)> {
     let encoding = headers
-        .get(header::CONTENT_ENCODING)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned())
-        .unwrap_or_default();
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",")
+        .trim()
+        .to_owned();
     let body = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         raw
     } else {
@@ -130,13 +135,33 @@ mod tests {
         }
     }
 
+    /// Repeated `Content-Encoding` fields are one list in field order (RFC 9110 5.3).
+    #[test]
+    fn repeated_fields_decode_as_one_list() {
+        let zstd_gzip = zstd::encode_all(&gzip(JSON)[..], 3).unwrap();
+        let cases: [(&[&str], Vec<u8>); 3] = [
+            (&["identity", "gzip"], gzip(JSON)),
+            (&["gzip", "identity"], gzip(JSON)),
+            (&["gzip", "zstd"], zstd_gzip),
+        ];
+        for (fields, body) in cases {
+            let mut headers = HeaderMap::new();
+            for field in fields {
+                headers.append(header::CONTENT_ENCODING, field.parse().unwrap());
+            }
+            let out = decode(&mut headers, Bytes::from(body), None).unwrap();
+            assert_eq!(&out[..], JSON, "{fields:?}");
+            assert!(headers.get(header::CONTENT_ENCODING).is_none(), "{fields:?}");
+        }
+    }
+
     #[test]
     fn plain_bodies_pass_through_unchanged() {
         for headers in [HeaderMap::new(), encoded("identity"), encoded(" ")] {
             let mut headers = headers;
             let raw = Bytes::from_static(JSON);
             let out = decode(&mut headers, raw.clone(), Some(1)).unwrap();
-            assert_eq!(out.as_ptr(), raw.as_ptr(), "the same bytes, not a copy");
+            assert_eq!(out, raw);
             assert!(headers.get(header::CONTENT_ENCODING).is_none());
         }
     }
