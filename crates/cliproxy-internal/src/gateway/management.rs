@@ -41,7 +41,7 @@ pub struct Management {
     pub(crate) path: PathBuf,
     // ponytail: one lock for config and auth disk operations; split only if management
     // throughput matters. The watcher shares it, preventing stale disk publication.
-    pub(crate) disk: Mutex<()>,
+    pub(crate) disk: Arc<Mutex<()>>,
     /// Uploaded files no synthesizer claims, kept listed until restart like Go's
     /// fallback auths (see `credentials::upload_fallback`).
     pub(crate) fallbacks: Mutex<std::collections::BTreeSet<PathBuf>>,
@@ -154,9 +154,9 @@ impl Management {
         rt.usage_queue().configure(access.available(), &cfg);
         let state = Arc::new(Self {
             access,
+            disk: rt.store().management_disk.clone(),
             rt,
             path,
-            disk: Mutex::new(()),
             fallbacks: Mutex::default(),
             disabled_via_api: Mutex::default(),
             runtime_seen: Mutex::default(),

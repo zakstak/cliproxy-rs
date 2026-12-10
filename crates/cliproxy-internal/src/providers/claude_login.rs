@@ -524,7 +524,11 @@ pub(crate) fn credential_file_name(email: &str, organization: &str, account: &st
 
 /// `MergeExistingAuthMetadata`: fills keys the new credential lacks.
 fn merge_existing(target: &mut BTreeMap<String, Value>, existing: &serde_json::Map<String, Value>) {
+    let held = existing.get("disabled_reason").and_then(Value::as_str) == Some("account_on_hold");
     for (key, value) in existing {
+        if held && matches!(key.as_str(), "disabled" | "disabled_reason") {
+            continue;
+        }
         if !is_token_payload_key(&key.trim().go_lower()) && !target.contains_key(key) {
             target.insert(key.clone(), value.clone());
         }

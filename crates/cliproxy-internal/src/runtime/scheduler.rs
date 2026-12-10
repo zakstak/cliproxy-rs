@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::credential::Credential;
-use crate::execution::ExecError;
 #[cfg(test)]
 use crate::execution::FailureScope;
+use crate::execution::{ExecError, RenewalRejection};
 use crate::text::GoStr;
 use serde::Deserialize;
 use serde_json::Value;
@@ -805,6 +805,9 @@ pub(crate) struct Scheduler {
     /// `hasUnauthorizedAuthFailure` from `refreshAuthForRequestAtEpoch`). Neither
     /// selected nor refreshed until their tokens change ([`Self::tokens_rejected`]).
     rejected: HashMap<String, std::sync::Arc<Credential>>,
+    /// Terminal Claude renewal failures. A still-valid access token can serve after an
+    /// expired refresh token, but the failed grant is never sent again.
+    claude_renewal: HashMap<String, (std::sync::Arc<Credential>, RenewalRejection)>,
 }
 
 /// Why [`Scheduler::pick_session`] picked nothing.
@@ -1451,6 +1454,23 @@ impl Scheduler {
         self.rejected.insert(c.id.clone(), c);
     }
 
+    pub(crate) fn note_claude_renewal(&mut self, c: std::sync::Arc<Credential>, reason: RenewalRejection) {
+        self.claude_renewal.insert(c.id.clone(), (c, reason));
+    }
+
+    pub(crate) fn clear_claude_hold(&mut self, c: &Credential) {
+        if self.claude_renewal(c) == Some(RenewalRejection::AccountOnHold) {
+            self.claude_renewal.remove(&c.id);
+        }
+    }
+
+    pub(crate) fn claude_renewal(&self, c: &Credential) -> Option<RenewalRejection> {
+        let (old, reason) = self.claude_renewal.get(&c.id)?;
+        (c.provider == "claude"
+            && crate::providers::oauth::refresh_token(old) == crate::providers::oauth::refresh_token(c))
+        .then_some(*reason)
+    }
+
     /// Whether `c` still holds the tokens [`Self::reject_tokens`] recorded: the block lifts
     /// once the token set requests use changes ([`crate::runtime::active_tokens_changed`];
     /// Go v8.0.35 `updateInternalLocked` lifts it on any `CredentialsChanged`, Go v8.0.67
@@ -1459,6 +1479,14 @@ impl Scheduler {
         self.rejected
             .get(&c.id)
             .is_some_and(|r| !crate::runtime::active_tokens_changed(r, c))
+            || match self.claude_renewal(c) {
+                Some(RenewalRejection::AccountOnHold) => true,
+                Some(RenewalRejection::RefreshTokenExpired) => {
+                    c.str("access_token").is_none_or(|s| s.trim().is_empty())
+                        || crate::credential::access_token_expiry(c).is_some_and(|expiry| expiry <= SystemTime::now())
+                }
+                None => false,
+            }
     }
 
     /// [`Self::record_picked`] for an attempt picked just now.
@@ -2367,6 +2395,13 @@ impl Scheduler {
         }
         self.probes.retain(|id, _| credentials.iter().any(|c| c.id == *id));
         self.rejected.retain(|id, _| credentials.iter().any(|c| c.id == *id));
+        self.claude_renewal.retain(|id, (old, _)| {
+            credentials.iter().any(|c| {
+                c.id == *id
+                    && c.provider == "claude"
+                    && crate::providers::oauth::refresh_token(old) == crate::providers::oauth::refresh_token(c)
+            })
+        });
     }
 }
 

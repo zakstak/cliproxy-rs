@@ -114,7 +114,7 @@ impl OAuth {
         }
     }
 
-    async fn json(&self, request: wreq::RequestBuilder) -> Result<Value, ExecError> {
+    async fn json(&self, request: wreq::RequestBuilder, refresh: bool) -> Result<Value, ExecError> {
         let response = request
             .send()
             .await
@@ -125,14 +125,19 @@ impl OAuth {
             None
         };
         // Never expose a control-plane body: providers may echo tokens in errors. A known
-        // OAuth error code alone is kept, so logs and the invalid_grant backoff see it.
+        // Known error codes and terminal renewal reasons alone survive this boundary.
         let response = into_response(response).await.map_err(|error| {
-            let text = match oauth_error_code(&error.body) {
+            let rejection = refresh.then(|| renewal_rejection(error.status, &error.body)).flatten();
+            let code = rejection
+                .map(crate::execution::RenewalRejection::code)
+                .or_else(|| oauth_error_code(&error.body));
+            let text = match code {
                 Some(code) => format!("{HTTP_FAILURE}: {code}"),
                 None => HTTP_FAILURE.to_owned(),
             };
             let mut safe = ExecError::local(error.status, error.scope, text);
             safe.retry_after = backoff.or(error.retry_after);
+            safe.renewal_rejection = rejection;
             safe
         })?;
         match response.body {
@@ -166,6 +171,7 @@ impl OAuth {
             self.request(wreq::Method::GET, &self.profile_url)?
                 .header("authorization", format!("Bearer {token}"))
                 .header("cache-control", "no-cache"),
+            false,
         )
         .await
     }
@@ -173,7 +179,7 @@ impl OAuth {
     async fn tokens(&self, body: Vec<u8>, previous_refresh: &str, login: bool) -> Result<MetadataPatch, ExecError> {
         let value = tokio::time::timeout(
             Duration::from_secs(30),
-            self.json(self.request(wreq::Method::POST, &self.token_url)?.body(body)),
+            self.json(self.request(wreq::Method::POST, &self.token_url)?.body(body), !login),
         )
         .await
         .map_err(|_| acquisition_error("Claude token acquisition timed out"))??;
@@ -225,6 +231,7 @@ impl OAuth {
                     self.request(wreq::Method::GET, &self.roles_url)?
                         .header("authorization", format!("Bearer {access}"))
                         .header("cache-control", "no-cache"),
+                    false,
                 )
                 .await
             })
@@ -459,7 +466,7 @@ pub(crate) fn needs_identity(credential: &Credential) -> bool {
             || credential.str("account_uuid").unwrap_or_default().trim().is_empty())
 }
 
-fn refresh_token(credential: &Credential) -> &str {
+pub(crate) fn refresh_token(credential: &Credential) -> &str {
     credential
         .str("refresh_token")
         .filter(|s| !s.is_empty())
@@ -641,6 +648,51 @@ pub(crate) fn random_hex(n: usize) -> Result<String, ExecError> {
 
 /// The error text for a token endpoint that answered with an error status.
 const HTTP_FAILURE: &str = "Claude OAuth acquisition failed";
+
+/// Classify structured Anthropic refresh refusals (Go #7596 and #8797).
+/// Never return the description or restriction URL: either may contain private data.
+fn renewal_rejection(status: u16, body: &[u8]) -> Option<crate::execution::RenewalRejection> {
+    use crate::execution::RenewalRejection;
+    if status != 400 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    if !value
+        .get("error")?
+        .as_str()?
+        .trim()
+        .eq_ignore_ascii_case("invalid_grant")
+    {
+        return None;
+    }
+    let description = value
+        .get("error_description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let restricted = value
+        .get("error_uri")
+        .and_then(Value::as_str)
+        .and_then(|uri| url::Url::parse(uri.trim()).ok())
+        .is_some_and(|uri| {
+            uri.scheme() == "https"
+                && uri.host_str() == Some("claude.ai")
+                && uri.port_or_known_default() == Some(443)
+                && uri.username().is_empty()
+                && uri.password().is_none()
+                && (uri.path().eq_ignore_ascii_case("/restricted")
+                    || uri.path().to_ascii_lowercase().starts_with("/restricted/"))
+        });
+    if description.eq_ignore_ascii_case("account_on_hold") || restricted {
+        Some(RenewalRejection::AccountOnHold)
+    } else if description.eq_ignore_ascii_case("refresh token expired")
+        || description.eq_ignore_ascii_case("refresh_token_expired")
+    {
+        Some(RenewalRejection::RefreshTokenExpired)
+    } else {
+        None
+    }
+}
 
 /// The OAuth error code of a token endpoint's error body (an RFC 6749 `error`, or an
 /// Anthropic API `error.type`) when it is a [`known_error_code`].

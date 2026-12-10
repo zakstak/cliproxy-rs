@@ -81,6 +81,7 @@ pub(crate) async fn into_response(res: wreq::Response) -> Result<ExecResponse, E
             addon: None,
             diagnostic: None,
             sourced: None,
+            renewal_rejection: None,
         });
     }
     let is_sse = headers
