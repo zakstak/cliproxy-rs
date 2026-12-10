@@ -46,7 +46,7 @@ use std::sync::Arc;
 use axum::extract::{DefaultBodyLimit, OriginalUri, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, head, post};
 use axum::{Router, middleware};
 
 use crate::runtime::{self, Runtime};
@@ -108,6 +108,10 @@ fn api(rt: Arc<Runtime>) -> Router {
         .route_layer(auth());
     Router::new()
         .route("/healthz", get(healthz).head(healthz))
+        // Claude Code sends `HEAD /api/hello` to its base URL when it starts, to warm the
+        // connection, and ignores the answer; api.anthropic.com answers an empty 200. Go
+        // v8.0.35 answers NoRoute's 404 (docs/DIFFERENCES-FROM-GO.md, #232).
+        .route("/api/hello", head(|| async { StatusCode::OK }))
         .route("/", get(root))
         .route("/anthropic/callback", get(callback))
         .route("/codex/callback", get(callback))
@@ -115,7 +119,7 @@ fn api(rt: Arc<Runtime>) -> Router {
         .merge(v1)
         .merge(realtime::routes(&rt))
         // Matched API routes only: management answers its own HEADs (plugin routes).
-        .route_layer(middleware::from_fn(head_only_healthz))
+        .route_layer(middleware::from_fn(head_only_probes))
         // gin answers a registered path's unregistered method through NoRoute.
         .method_not_allowed_fallback(|| async { request_logging::unrouted(StatusCode::NOT_FOUND.into_response()) })
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
@@ -151,9 +155,9 @@ fn removed_routes() -> Router<Arc<Runtime>> {
 }
 
 /// gin registers HEAD for `/healthz` only, so a HEAD never falls back to a GET handler;
-/// it is NoRoute's bare 404.
-async fn head_only_healthz(req: axum::extract::Request, next: middleware::Next) -> Response {
-    if req.method() == Method::HEAD && req.uri().path() != "/healthz" {
+/// it is NoRoute's bare 404. cliproxy-rs adds Claude Code's `HEAD /api/hello` probe.
+async fn head_only_probes(req: axum::extract::Request, next: middleware::Next) -> Response {
+    if req.method() == Method::HEAD && !matches!(req.uri().path(), "/healthz" | "/api/hello") {
         return request_logging::unrouted(StatusCode::NOT_FOUND.into_response());
     }
     next.run(req).await

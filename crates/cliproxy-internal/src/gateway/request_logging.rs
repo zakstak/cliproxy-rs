@@ -2815,6 +2815,59 @@ mod tests {
         }
     }
 
+    /// Claude Code's start-up `HEAD /api/hello` (#232) is a routed 200: it writes no forced
+    /// error log with `request-log` off and an ordinary request log with it on, like any
+    /// other answered request.
+    #[tokio::test]
+    async fn claude_code_hello_probe_is_logged_as_a_success() {
+        for enabled in [false, true] {
+            let dir = scratch();
+            let state = management(&dir, enabled, false);
+            let mut app = router(
+                &state,
+                crate::gateway::app(state.rt.clone(), crate::gateway::management::router(state.clone())),
+            );
+            let response = app
+                .call(
+                    HttpRequest::builder()
+                        .method("HEAD")
+                        .uri("/api/hello")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "enabled={enabled}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(body.is_empty(), "enabled={enabled}: {body:?}");
+            // Control: a routed refusal after the probe shows that capture ran.
+            assert_eq!(
+                send(&mut app, "POST", "/v1beta/models/m:generateContent").await,
+                StatusCode::GONE
+            );
+            settle().await;
+            let mut names = logs(&dir)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            if enabled {
+                assert_eq!(names.len(), 2, "{names:?}");
+                assert!(names[0].starts_with("api-hello-"), "{names:?}");
+                assert!(names[1].starts_with("v1beta-models-m-generateContent-"), "{names:?}");
+                let probe = std::fs::read_to_string(dir.join(&names[0])).unwrap();
+                assert!(probe.contains("Status: 200\n"), "{probe}");
+            } else {
+                assert_eq!(names.len(), 1, "{names:?}");
+                assert!(
+                    names[0].starts_with("error-v1beta-models-m-generateContent-"),
+                    "{names:?}"
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn unrouted_404s_with_upstream_evidence_or_api_errors_are_still_logged() {
         for evidence in ["api-request", "deferred-request", "api-error"] {
