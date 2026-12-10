@@ -22,7 +22,7 @@ use chrono::{DateTime, Local, SecondsFormat};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::gateway::management::Management;
-use crate::gateway::observability::{RequestId, hide_key, mask_query, mask_upstream_query};
+use crate::gateway::observability::{RequestId, hide_key, mask_query, mask_upstream_query, redact_upstream_query};
 use crate::runtime::Runtime;
 
 const SMALL_BODY: u64 = 1 << 20;
@@ -1536,6 +1536,11 @@ fn cookie(name: &str) -> bool {
 /// URL is masked, with the wider upstream names of [`mask_upstream_query`]; the
 /// request itself still goes to the URL as configured.
 fn logged_url(url: &str) -> String {
+    logged_url_by(url, mask_upstream_query)
+}
+
+/// [`logged_url`] with `mask` for the query.
+fn logged_url_by(url: &str, mask: fn(&str) -> String) -> String {
     let mut out = String::new();
     let mut rest = url;
     // The authority starts after `scheme://`, or after a scheme-relative `//`.
@@ -1569,7 +1574,7 @@ fn logged_url(url: &str) -> String {
         Some((base, query)) => {
             out.push_str(base);
             out.push('?');
-            out.push_str(&mask_upstream_query(query));
+            out.push_str(&mask(query));
         }
         None => out.push_str(rest),
     }
@@ -1577,12 +1582,13 @@ fn logged_url(url: &str) -> String {
     out
 }
 
-/// The text of an upstream `Error:` line, with every URL in it passed through
-/// [`logged_url`]: error texts can quote the upstream URL, query key included. A URL
+/// The text of an upstream `Error:` line, with every URL in it masked like
+/// [`logged_url`], except that a sensitive query value becomes `<redacted>` whole
+/// ([`redact_upstream_query`]): error texts can quote the upstream URL, query key
+/// included. A URL
 /// starts at its scheme before `://`, or at a `//` that starts a word (a
 /// scheme-relative URL), and runs to the next whitespace, quote, angle bracket or
-/// backtick. Punctuation after the URL is masked with it: a masked value shows its last
-/// bytes, so leaving trailing punctuation out would show more of the value. A span that
+/// backtick, so punctuation after the URL is masked with it. A span that
 /// holds a second `//` after its authority (another URL glued to it) is replaced whole.
 /// The caller scrubs the values the request carried first, since masking would
 /// otherwise leave pieces of them that the scrub no longer recognises. Walks the text
@@ -1612,7 +1618,7 @@ fn logged_text(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
             .map_or(rest.len(), |j| after + j);
         out.push_str(&rest[..start]);
-        let masked = logged_url(&rest[start..end]);
+        let masked = logged_url_by(&rest[start..end], redact_upstream_query);
         // Another URL glued to this one (`https://a/x,https://b/y?token=t`) was not
         // masked as a URL of its own, so the whole span goes.
         let head = masked.find("//").map_or(masked.len(), |j| j + 2);
@@ -4219,7 +4225,9 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains("Error: error sending request for uri (https://proxy.example/v1?key=AIza...-1%29%3A client error (Connect)"),
+            content.contains(
+                "Error: error sending request for uri (https://proxy.example/v1?key=<redacted> client error (Connect)"
+            ),
             "{content}"
         );
         let line = |prefix: &str| {
@@ -4270,13 +4278,18 @@ mod tests {
     /// the rest of the text. The values are synthetic.
     #[test]
     fn error_lines_mask_the_urls_they_quote() {
+        // A short value is not partly shown, however much text follows the URL.
+        assert_eq!(
+            logged_text("uri (https://h.example/v1?key=abcdefgh): x"),
+            "uri (https://h.example/v1?key=<redacted> x"
+        );
         assert_eq!(
             logged_text("uri (https://h.example/v1?key=AIza-0123456789): client error (Connect)"),
-            "uri (https://h.example/v1?key=AIza...89%29%3A client error (Connect)"
+            "uri (https://h.example/v1?key=<redacted> client error (Connect)"
         );
         assert_eq!(
             logged_text("a http://u:p@h.example/x b \"wss://h.example/y?token=abcdefghijkl\" c"),
-            "a http://<redacted>@h.example/x b \"wss://h.example/y?token=abcd...ijkl\" c"
+            "a http://<redacted>@h.example/x b \"wss://h.example/y?token=<redacted>\" c"
         );
         assert_eq!(logged_text("no url: status 500"), "no url: status 500");
         assert_eq!(
@@ -4286,7 +4299,7 @@ mod tests {
         // Punctuation does not end the URL: it is masked with the value it may belong to.
         assert_eq!(
             logged_text("(https://h.example/a)b?key=SENTINEL-0001)"),
-            "(https://h.example/a)b?key=SENT...001%29"
+            "(https://h.example/a)b?key=<redacted>"
         );
         assert_eq!(
             logged_text("https://u:p)w@h.example/x"),
@@ -4304,14 +4317,14 @@ mod tests {
         // Multibyte text around a URL.
         assert_eq!(
             logged_text("\u{e9}https://h.example/v?token=abcdefghijkl \u{e9}"),
-            "\u{e9}https://h.example/v?token=abcd...ijkl \u{e9}"
+            "\u{e9}https://h.example/v?token=<redacted> \u{e9}"
         );
         assert_eq!(logged_text("\u{e9}://x"), "\u{e9}://x");
         // A scheme-relative URL that starts a word is a URL too; a `//` inside a word
         // is not.
         assert_eq!(
             logged_text("refused (//u:p@relay.example/v1?key=SENTINEL-0004): x"),
-            "refused (//<redacted>@relay.example/v1?key=SENT...04%29%3A x"
+            "refused (//<redacted>@relay.example/v1?key=<redacted> x"
         );
         assert_eq!(logged_text("a//b c // d"), "a//b c // d");
         assert_eq!(logged_text("https://a.example/x//u:p@b.example/y: x"), "<redacted> x");
@@ -4322,7 +4335,7 @@ mod tests {
         // A scheme-like text inside a query value is masked with the value.
         assert_eq!(
             logged_text("https://h.example/v1?token=abc://SENTINEL-0001"),
-            "https://h.example/v1?token=abc%3A...0001"
+            "https://h.example/v1?token=<redacted>"
         );
     }
 
