@@ -104,6 +104,9 @@ fn header_value(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let text = match raw.as_bytes().first()? {
         b'"' => serde_json::from_str::<String>(raw).ok()?,
+        // serde_json 1.0.149 (the pinned lockfile) reads the integer `-0` as `I64(0)`,
+        // which prints as `0`; any other number keeps its written text.
+        b'-' if raw == "-0" => "0".to_owned(),
         b'-' | b'0'..=b'9' | b't' | b'f' => raw.to_owned(),
         _ => return None,
     };
@@ -223,6 +226,9 @@ mod tests {
             (r#"{"retry-after":"\t5\t"}"#, 5),
             (r#"{"Retry-After":"5","retry-after":"30"}"#, 30),
             (r#"{"RETRY-AFTER":9}"#, 9),
+            (r#"{"retry-after":-0}"#, 0),
+            (r#"{"retry-after":-0.0}"#, 12),
+            (r#"{"retry-after":"-0"}"#, 12),
             (r#"{"retry-after":true}"#, 12),
             (r#"{"retry-after":{"seconds":5}}"#, 12),
             // A repeated key holds its last value, which may be no header at all.
