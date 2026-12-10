@@ -1653,13 +1653,17 @@ impl Connection {
         let duplex = self.duplex.load(Ordering::Acquire);
         let mut duplex_established = false;
         // A duplex stream lasts as long as the connection: it counts as in flight while
-        // one of its responses runs, from `response.created` to the terminal event that
-        // settles it (the executor's `terminal_response_id`), once that event went out.
+        // one of its responses runs, from `response.created` until the event that ends
+        // it went out. Ends follow the executor (`codex_duplex`): an event the pinned
+        // reader ends a response on, or a `response.failed`, settles the latest started
+        // response with its `response.id`, or the latest one when it names none.
         // ponytail: a create the client sends next counts only from its
-        // `response.created`; counting from the client's frame needs the duplex queue
-        // to report it.
+        // `response.created`, and a failure without an ID that the executor reads as a
+        // rejected create ends the latest response here instead; exact ownership needs
+        // the duplex to report it.
         let in_flight = in_flight.filter(|_| duplex);
-        let mut running: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Started response IDs, oldest first; a reused ID is another response.
+        let mut running: Vec<String> = Vec::new();
         // The last payload sent was an upstream context-window `response.failed`, which
         // the executor follows with its own classified error (`preserved_failure`).
         let mut preserved_event = false;
@@ -1780,18 +1784,24 @@ impl Connection {
                 let mut settled = false;
                 if let Some(in_flight) = &in_flight {
                     let id = || native_id.clone().unwrap_or_else(|| field(&payload, "response.id"));
-                    match kind.as_str() {
-                        "response.created" => {
-                            running.insert(id());
-                            in_flight.responding(true);
+                    if kind == "response.created" {
+                        running.push(id());
+                        in_flight.responding(true);
+                    } else if native_terminal.unwrap_or(completion || kind == "response.incomplete")
+                        || kind == "response.failed"
+                    {
+                        let id = id();
+                        let ended = if id.is_empty() {
+                            running.len().checked_sub(1)
+                        } else {
+                            running.iter().rposition(|open| *open == id)
+                        };
+                        if let Some(ended) = ended {
+                            running.remove(ended);
                         }
-                        "response.completed" | "response.done" | "response.incomplete" | "response.failed" => {
-                            // A terminal before any `response.created` settles the
-                            // response the turn opened with.
-                            running.remove(&id());
-                            settled = running.is_empty();
-                        }
-                        _ => {}
+                        // A terminal before any `response.created` ends the response the
+                        // turn opened with.
+                        settled = running.is_empty();
                     }
                 }
                 // Once the duplex's first response starts or ends, an error event is

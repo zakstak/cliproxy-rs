@@ -424,6 +424,9 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
     let created = |n: u8| format!(r#"{{"type":"response.created","response":{{"id":"resp_fixture_{n}"}}}}"#);
     let done = |n: u8| format!(r#"{{"type":"response.completed","response":{{"id":"resp_fixture_{n}","output":[]}}}}"#);
     let failed = r#"{"type":"response.failed","response":{"id":"resp_fixture_4","status":"failed","error":{"code":"server_error","message":"The server had an error."}}}"#;
+    // The pinned reader ends nothing on `response.done`.
+    let done_event = r#"{"type":"response.done","response":{"id":"resp_fixture_1","output":[]}}"#;
+    let failed_without_id = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"The server had an error."}}}"#;
     let frames = |events: Vec<String>| events.into_iter().map(Bytes::from).collect::<Vec<_>>();
     let proxy = proxy(
         Profile::Chatgpt,
@@ -432,9 +435,13 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
                 frames(vec![created(1)]),
                 // A second response starts and ends while the first still runs.
                 frames(vec![created(2), done(2)]),
+                frames(vec![done_event.to_owned()]),
                 frames(vec![done(1)]),
                 frames(vec![created(3), done(3)]),
                 frames(vec![created(4), failed.to_owned()]),
+                // A reused ID is another response; a failure naming none ends the latest.
+                frames(vec![created(5), created(5), done(5)]),
+                frames(vec![failed_without_id.to_owned()]),
             ],
             ..Script::default()
         },
@@ -465,14 +472,23 @@ async fn a_steering_connection_counts_only_while_a_response_runs() {
     read(&mut socket, &["response.completed"]).await;
     assert_eq!(running(), 1, "the first response still runs");
     socket.send(create(3)).await.unwrap();
-    read(&mut socket, &["response.completed"]).await;
-    assert!(settles().await, "the connection waits between responses");
+    read(&mut socket, &["response.done"]).await;
+    assert_eq!(running(), 1, "`response.done` ends nothing");
     socket.send(create(4)).await.unwrap();
     read(&mut socket, &["response.completed"]).await;
-    assert!(settles().await, "after a later response");
+    assert!(settles().await, "the connection waits between responses");
     socket.send(create(5)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert!(settles().await, "after a later response");
+    socket.send(create(6)).await.unwrap();
     read(&mut socket, &["response.failed"]).await;
     assert!(settles().await, "after a failed response");
+    socket.send(create(7)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert_eq!(running(), 1, "the other response with the reused ID still runs");
+    socket.send(create(8)).await.unwrap();
+    read(&mut socket, &["response.failed"]).await;
+    assert!(settles().await, "after a failure that names no response");
     assert_eq!(proxy.upstream.sockets().len(), 1, "one duplex connection");
 }
 
