@@ -198,12 +198,14 @@ routes beside `/v1` for the Muse Code CLI:
 - `GET /muse-code/models` builds a catalog in the CLI's model-list format from every model
   the proxy serves.
 - `GET /muse-code/config`, `POST /muse-code/search` and `POST /muse-code/browser_open`
-  send the caller's body, query and some of its headers to `api.meta.ai` with a pooled
-  Meta credential. A 401 makes Go refresh the credential and retry, and a failure moves
-  the request to the next credential.
+  send the caller's body, an allowlist of its headers and its query (without `key` and
+  `auth_token`) with a pooled Meta credential. They go to the origin of that credential's
+  base URL, `api.meta.ai` by default. After a 401, Go can refresh the credential and retry
+  once. Request-scoped error rules can move the request to another credential.
 
-Rust serves Muse only through the three client APIs: `/v1/responses`,
-`/v1/chat/completions` and `/v1/messages`. A `/muse-code/*` request gets the 404 of an
+Rust serves Muse only through its client protocols under `/v1`: OpenAI Responses, Chat
+Completions (and Completions, which it converts to Chat Completions) and Anthropic
+Messages. A `/muse-code/*` request gets the 404 of an
 unknown path and reaches no upstream (`muse_code_client_routes_are_not_relayed` in
 `crates/cliproxy-internal/tests/gateway_retained_providers.rs`).
 
@@ -216,9 +218,10 @@ The client's web search sends each query to "Meta's Muse Code search service"
 ([Configuration](https://dev.meta.ai/docs/muse-code/configuration)), with no published
 request or response format. `config` and `browser_open` are not described at all. A relay
 would send caller bodies to undocumented Meta endpoints under the operator's account: a
-general credentialed relay, not a client protocol. The model list is a private format as
-well. Go issue 7508 reports that it changed from schema version 2 to 3 in Muse Code
-1.4.18, which broke the cached catalogs. The Muse Code CLI is not one of this fork's
+general credentialed relay, not a client protocol. Meta does not publish the model-list format
+either. Go issue 7508 reports that Muse Code 1.4.18 stopped reading the catalog it had
+cached on disk (schema version 2) and writes a new one (schema version 3), so the client's
+catalog handling changes between releases. The Muse Code CLI is not one of this fork's
 supported clients ([CLIENTS.md](CLIENTS.md)).
 
 Meta documents a model list for an endpoint that serves none. Its Cloud providers page
