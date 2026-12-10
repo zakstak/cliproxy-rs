@@ -292,6 +292,20 @@ v8.0.35 sends `""`, and a `usage: null` from the Chat answer is left out. A
 streamed Chat chunk with no text, no finish reason and `usage: null` is dropped,
 as one without `usage` already was.
 
+## Muse Code client routes
+
+Go v8.1.19 serves `GET /muse-code/models`, `GET /muse-code/config`,
+`POST /muse-code/search` and `POST /muse-code/browser_open` for the Muse Code CLI. Go
+v8.0.35 does not, and neither does cliproxy-rs: each answers 404, as any unknown path does
+([#263](https://github.com/zakstak/cliproxy-rs/issues/263)). Go issue
+[7508](https://github.com/router-for-me/CLIProxyAPI/issues/7508) reports that Muse Code
+1.4.18, pointed at a proxy without these routes, stops at startup on the 404 for
+`/muse-code/models`. Meta documents `model_catalog` rows in the CLI's `settings.json` for
+an endpoint that has no model list. Meta also documents `tools.web_search.mode: "hosted"`,
+which runs web search inside the `/v1/responses` request.
+[Features not adopted](NOT-ADOPTED.md#muse-code-client-routes-muse-code-263) gives the
+reasons and the sources.
+
 ## Compatibility policy
 
 This fork keeps four built-in upstreams: Claude (`claude`), Codex (`codex`), Grok (`xai`) and Muse (`meta`). Functional behaviour is the contract: supported clients, configs and credential files keep working, and provider documentation, first-party clients and verified wire behaviour decide provider behaviour. Go CLIProxyAPI is a source, not an oracle. Go-compatible behaviour stays where a real client, an operator's config or a saved credential needs it, and historical regression inputs retain their original provenance. Active tests specify expected behavior independently. Go parser quirks and Go's exact wire output are not requirements on their own, and no Go comparison or benchmark gates a change ([#45](https://github.com/zakstak/cliproxy-rs/issues/45)). Codex follows its own [contract](codex/CONTRACT.md). A difference that an operator moving from Go would notice is listed on this page.
