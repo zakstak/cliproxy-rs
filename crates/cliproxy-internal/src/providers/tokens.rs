@@ -21,7 +21,42 @@ pub(crate) fn first_party(base: &str) -> bool {
     })
 }
 
-pub(crate) fn count(body: &[u8]) -> Result<Bytes, ExecError> {
+/// The origin a local count stands in for, which decides the message roles it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Anthropic's own origin: a count without a key still checks Anthropic's
+    /// Messages roles, `user` and `assistant`.
+    Anthropic,
+    /// A custom base URL: Messages forwards in-place `role: system` turns to it
+    /// unchanged, so its local count accepts and counts them too (Go 91dedfc5).
+    Custom,
+}
+
+impl Origin {
+    pub(crate) fn of(first_party: bool) -> Self {
+        if first_party { Self::Anthropic } else { Self::Custom }
+    }
+
+    fn accepts(self, role: Option<&str>) -> bool {
+        matches!(
+            (self, role),
+            (_, Some("user" | "assistant")) | (Self::Custom, Some("system"))
+        )
+    }
+
+    fn role_error(self) -> &'static str {
+        match self {
+            Self::Anthropic => "Claude token count request message role must be user or assistant",
+            Self::Custom => "Claude token count request message role must be user, assistant, or system",
+        }
+    }
+}
+
+/// Validates the message shapes a token count needs and estimates its tokens. A count
+/// is a stateless estimate of the request as sent, so it checks no generation rule:
+/// a partial tool history (a `tool_result` whose `tool_use` is not in the request, or
+/// a `tool_use` still waiting for its result) counts as written.
+pub(crate) fn count(body: &[u8], origin: Origin) -> Result<Bytes, ExecError> {
     let root: Value = serde_json::from_slice(body).map_err(|_| invalid("invalid Claude token count request JSON"))?;
     if !root.is_object() {
         return Err(invalid("Claude token count request must be a JSON object"));
@@ -34,10 +69,8 @@ pub(crate) fn count(body: &[u8]) -> Result<Bytes, ExecError> {
         if !message.is_object() {
             return Err(invalid("Claude token count request messages must contain objects"));
         }
-        if !matches!(message["role"].as_str(), Some("user" | "assistant")) {
-            return Err(invalid(
-                "Claude token count request message role must be user or assistant",
-            ));
+        if !origin.accepts(message["role"].as_str()) {
+            return Err(invalid(origin.role_error()));
         }
         if !message["content"].is_string() {
             let content = message["content"]
@@ -206,13 +239,23 @@ mod tests {
     fn estimate_matches_independent_o200k_counts_and_excludes_images_and_controls() {
         // Expectations from Python tiktoken's O200kBase over Go's documented segment order.
         let body = br#"{"system":"System text.","messages":[{"role":"user","content":[{"type":"text","text":"User text."},{"type":"image","source":{"data":"ignored-large-binary"}},{"type":"redacted_thinking","data":"ignored"}]}],"tools":[{"name":"lookup","description":"Looks up data.","input_schema":{ "type": "object" }}],"metadata":{"ignored":123},"max_tokens":9999}"#;
-        assert_eq!(count(body).unwrap(), br#"{"input_tokens":19}"#.as_slice());
         assert_eq!(
-            count(br#"{"messages":[{"role":"user","content":"Hello."}]}"#).unwrap(),
+            count(body, Origin::Anthropic).unwrap(),
+            br#"{"input_tokens":19}"#.as_slice()
+        );
+        assert_eq!(
+            count(
+                br#"{"messages":[{"role":"user","content":"Hello."}]}"#,
+                Origin::Anthropic
+            )
+            .unwrap(),
             br#"{"input_tokens":4}"#.as_slice()
         );
         let tools = br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Thinking text."},{"type":"tool_use","id":"call_1","name":"lookup","input":{"query":"Rust"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"Found it."}]}]}"#;
-        assert_eq!(count(tools).unwrap(), br#"{"input_tokens":25}"#.as_slice());
+        assert_eq!(
+            count(tools, Origin::Anthropic).unwrap(),
+            br#"{"input_tokens":25}"#.as_slice()
+        );
     }
 
     #[test]
@@ -225,8 +268,122 @@ mod tests {
             r#"{"messages":[{"role":"user","content":42}]}"#,
             r#"{"messages":[{"role":"user","content":[{}]}]}"#,
         ] {
-            let error = count(body.as_bytes()).unwrap_err();
+            let error = count(body.as_bytes(), Origin::Anthropic).unwrap_err();
             assert_eq!((error.status, error.scope), (400, FailureScope::Request));
+        }
+    }
+
+    /// O200kBase tokens of hand-written segments in the documented order (system,
+    /// then each message's role and content, tool IDs, names and compact input), so
+    /// the expectation does not come from the segment walk under test.
+    fn expected(segments: &[&str]) -> Bytes {
+        let encoder = crate::providers::tokenizer::encoder(crate::providers::tokenizer::Encoding::O200kBase).unwrap();
+        let tokens = encoder.encode_ordinary(&segments.join("\n")).len();
+        Bytes::from(format!(r#"{{"input_tokens":{tokens}}}"#))
+    }
+
+    fn refusal(body: &str, origin: Origin) -> String {
+        let error = count(body.as_bytes(), origin).unwrap_err();
+        assert_eq!((error.status, error.scope), (400, FailureScope::Request), "{body}");
+        String::from_utf8(error.body.to_vec()).unwrap()
+    }
+
+    /// Go 91dedfc5: a custom origin receives in-place `role: system` turns from
+    /// Messages, so its count accepts and counts them; Anthropic's origin keeps its
+    /// two roles, and both keep the content checks.
+    #[test]
+    fn system_turns_count_only_for_a_custom_origin() {
+        let string = r#"{"system":"top","messages":[{"role":"user","content":"one"},{"role":"system","content":"count me"},{"role":"assistant","content":"two"}]}"#;
+        let blocks = r#"{"system":"top","messages":[{"role":"user","content":"one"},{"role":"system","content":[{"type":"text","text":"count me too"}]},{"role":"assistant","content":"two"}]}"#;
+        assert_eq!(
+            count(string.as_bytes(), Origin::Custom).unwrap(),
+            expected(&["top", "user", "one", "system", "count me", "assistant", "two"])
+        );
+        assert_eq!(
+            count(blocks.as_bytes(), Origin::Custom).unwrap(),
+            expected(&["top", "user", "one", "system", "count me too", "assistant", "two"])
+        );
+        for body in [string, blocks] {
+            assert_eq!(
+                refusal(body, Origin::Anthropic),
+                "Claude token count request message role must be user or assistant"
+            );
+        }
+        for (body, message) in [
+            (
+                r#"{"messages":[{"role":"tool","content":"hello"}]}"#,
+                "Claude token count request message role must be user, assistant, or system",
+            ),
+            (
+                r#"{"messages":[{"role":"System","content":"hello"}]}"#,
+                "Claude token count request message role must be user, assistant, or system",
+            ),
+            (
+                r#"{"messages":[{"content":"hello"}]}"#,
+                "Claude token count request message role must be user, assistant, or system",
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":"one"},{"role":"system","content":42}]}"#,
+                "Claude token count request message content must be a string or array",
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":"one"},{"role":"system","content":[{"text":"missing type"}]}]}"#,
+                "Claude token count request content blocks must be typed objects",
+            ),
+            (
+                r#"{"messages":[]}"#,
+                "Claude token count request messages must be a non-empty array",
+            ),
+        ] {
+            assert_eq!(refusal(body, Origin::Custom), message);
+        }
+    }
+
+    /// A count estimates the request as written: a fragment of a tool exchange is not
+    /// refused, completed or rewritten, on either origin.
+    #[test]
+    fn partial_tool_histories_count_as_written() {
+        let cases: [(&str, &[&str]); 4] = [
+            // A result whose call is not in the request.
+            (
+                r#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_9","content":"Partial output."}]}]}"#,
+                &["user", "call_9", "Partial output."],
+            ),
+            // A call still waiting for its result ends the request.
+            (
+                r#"{"messages":[{"role":"user","content":"Read it."},{"role":"assistant","content":[{"type":"tool_use","id":"call_7","name":"read_file","input":{"path":"a.txt"}}]}]}"#,
+                &[
+                    "user",
+                    "Read it.",
+                    "assistant",
+                    "call_7",
+                    "read_file",
+                    r#"{"path":"a.txt"}"#,
+                ],
+            ),
+            // A call the next user turn does not answer.
+            (
+                r#"{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{}}]},{"role":"user","content":"Never mind."}]}"#,
+                &["assistant", "call_1", "lookup", "{}", "user", "Never mind."],
+            ),
+            // A result answering a call other than the one before it.
+            (
+                r#"{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_a","name":"lookup","input":{"q":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_b","content":[{"type":"text","text":"Other result."}]}]}]}"#,
+                &[
+                    "assistant",
+                    "call_a",
+                    "lookup",
+                    r#"{"q":1}"#,
+                    "user",
+                    "call_b",
+                    "Other result.",
+                ],
+            ),
+        ];
+        for (body, segments) in cases {
+            for origin in [Origin::Anthropic, Origin::Custom] {
+                assert_eq!(count(body.as_bytes(), origin).unwrap(), expected(segments), "{body}");
+            }
         }
     }
 }
