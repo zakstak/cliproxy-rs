@@ -198,6 +198,29 @@ pub(crate) async fn usage_queue(State(state): State<Arc<Management>>, RawQuery(r
     super::json_ordered(StatusCode::OK, &Value::Array(records))
 }
 
+/// `GET /observability/requests/in-flight` (Go b285660f `GetInFlightRequests`): how
+/// many requests are running now, from credential selection to the end of the response
+/// stream. Counts only: `{"in_flight": n, "oldest_started_at": time, "by_provider":
+/// {provider: n}}`, with `oldest_started_at` left out while nothing runs. Reading it
+/// takes nothing off any queue.
+pub(crate) async fn in_flight_requests(State(state): State<Arc<Management>>) -> Response {
+    let snapshot = state.rt.in_flight().snapshot();
+    let mut body = Map::new();
+    body.insert("in_flight".into(), snapshot.in_flight.into());
+    if let Some(oldest) = snapshot.oldest_started_at {
+        let oldest = chrono::DateTime::<chrono::Utc>::from(oldest);
+        body.insert("oldest_started_at".into(), super::auth_files::go_time(oldest).into());
+    }
+    let by_provider: Map<String, Value> = snapshot
+        .by_provider
+        .into_iter()
+        .map(|(provider, count)| (provider, count.into()))
+        .collect();
+    body.insert("by_provider".into(), by_provider.into());
+    // Go's struct field order; map keys sorted.
+    super::json_ordered(StatusCode::OK, &Value::Object(body))
+}
+
 /// `GET /observability/usage/live` (cliproxy-rs only): the dashboard's view of usage
 /// records, read by cursor without taking them off the queue. `after` is the `cursor`
 /// of the previous answer; without it the reader starts at the newest record. `count`

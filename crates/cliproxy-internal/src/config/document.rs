@@ -14,6 +14,8 @@ const PATHS: &[(&str, &str)] = &[
     ("trusted-proxies", "server.trusted-proxies"),
     ("github-token", "server.github-token"),
     ("tls", "server.tls"),
+    // Go 73b86c7f (after v8.0.35).
+    ("shutdown-timeout", "server.shutdown-timeout"),
     ("commercial-mode", "server.commercial-mode"),
     ("discovery", "server.discovery"),
     ("remote-management", "management"),

@@ -63,6 +63,7 @@ async fn server_with(
         app,
         None,
         Some(management),
+        Default::default(),
     ));
     Server { addr, rt, _dir: dir }
 }

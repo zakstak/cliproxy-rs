@@ -769,7 +769,14 @@ fn bootstrap_retries(cfg: &Config) -> usize {
 
 /// Go handlers_stream.go: a stream that failed before its first payload is retried as a
 /// whole request when the status is statusless, auth, quota, timeout or 5xx.
+///
+/// The request counts as in flight (Go b285660f `beginInFlight`) from here, through
+/// selection and every retry, to the end of its response stream.
 pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &Trace) -> Result<Done, Failure> {
+    let in_flight = rt.begin_request();
+    if let Some(scope) = &in_flight {
+        let _ = trace.5.set(scope.handle());
+    }
     // Go resolves providers before the request runs: an unknown model never starts one.
     let resolved = route(rt, &rt.registry(), &call).map_err(|e| e.failure)?;
     // The usage record's prompt prefix is the client's.
@@ -779,7 +786,35 @@ pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &T
     // When a credential that may serve this request is on the native Codex route,
     // selection reads the client's own request.
     native_possible(rt, &call, &resolved);
-    retry_bootstrap(rt, call, trace, &resolved).await
+    match retry_bootstrap(rt, call, trace, &resolved).await {
+        Ok(Done::Stream { headers, first, rest }) if in_flight.is_some() => Ok(Done::Stream {
+            headers,
+            first,
+            rest: InFlightStream { inner: rest, in_flight }.boxed(),
+        }),
+        result => result,
+    }
+}
+
+/// A response stream that keeps its request in flight until it ends or is dropped.
+struct InFlightStream {
+    inner: ExecStream,
+    in_flight: Option<crate::runtime::in_flight::Scope>,
+}
+
+impl futures_util::Stream for InFlightStream {
+    type Item = Result<Bytes, ExecError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let item = std::task::ready!(self.inner.poll_next_unpin(cx));
+        if item.is_none() {
+            self.in_flight = None;
+        }
+        std::task::Poll::Ready(item)
+    }
 }
 
 /// Whether a native Codex attempt is possible for `call`: a Responses request
@@ -876,6 +911,9 @@ pub struct Trace(
     Arc<crate::gateway::observability::Clock>,
     /// The client's prompt prefix (`crate::gateway::usage_record::prompt_prefix`).
     std::sync::OnceLock<String>,
+    /// The request's place in the standalone in-flight counts, attributed to the
+    /// provider of each selected credential.
+    std::sync::OnceLock<crate::runtime::in_flight::Handle>,
 );
 
 impl Trace {
@@ -889,6 +927,7 @@ impl Trace {
                 .map(|log| log.capture_sink())
                 .unwrap_or_default(),
             crate::gateway::observability::current_clock(),
+            Default::default(),
             Default::default(),
         );
         if let Some(id) = id.filter(|id| !id.is_empty()) {
@@ -920,6 +959,9 @@ impl Trace {
     }
 
     pub(crate) fn selected(&self, credential: &crate::credential::Credential) {
+        if let Some(in_flight) = self.5.get() {
+            in_flight.selected(&credential.provider);
+        }
         let index = crate::config::credentials::auth_index(credential);
         if index.is_empty() {
             return;

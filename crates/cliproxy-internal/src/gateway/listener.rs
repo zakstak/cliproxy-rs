@@ -2,8 +2,10 @@
 //! `server.tls.enable` is set, with `server.tls.cert` and `server.tls.key` loaded once at
 //! startup.
 //!
-//! On shutdown Go closes the server at once (`Server.Stop` calls `http.Server.Close`,
-//! documented "without graceful draining"), so the caller simply drops the future.
+//! On shutdown Go closes the server at once by default (`Server.Stop` calls
+//! `http.Server.Close`, documented "without graceful draining"), so the caller simply
+//! drops the future. With `server.shutdown-timeout` (Go 73b86c7f) the caller drops the
+//! future and then drains the served [`Connections`] within that budget.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -74,6 +76,18 @@ fn tls_settings(cfg: &Config) -> (bool, String, String) {
     (enable, text("cert"), text("key"))
 }
 
+/// `server.shutdown-timeout` (legacy `shutdown-timeout`, Go 73b86c7f): how long
+/// shutdown lets running requests finish, in whole seconds. `None` (0, negative or
+/// unset, the default) closes the server at once.
+pub fn shutdown_timeout(cfg: &Config) -> Option<std::time::Duration> {
+    let seconds = cfg
+        .document
+        .get("server")
+        .and_then(|s| s.get("shutdown-timeout"))
+        .and_then(serde_yaml_ng::Value::as_u64)?;
+    (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
+}
+
 /// Go's TLS setup in `Server.Start`: `None` when `server.tls.enable` is off; an error,
 /// worded as Go's, when the certificate or key path is empty or the pair does not load.
 // ponytail: load failures carry BoringSSL's reason, not Go's `tls.LoadX509KeyPair`
@@ -110,7 +124,41 @@ pub fn tls_acceptor(cfg: &Config) -> anyhow::Result<Option<Arc<SslAcceptor>>> {
 /// RESP connections are closed, as Go does while management is disabled; see
 /// [`serve_with_resp`].
 pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<SslAcceptor>>) -> std::io::Result<()> {
-    serve_with_resp(listener, app, tls, None).await
+    serve_with_resp(listener, app, tls, None, Connections::default()).await
+}
+
+/// The HTTP connections a listener serves, so shutdown can drain them (Go
+/// `http.Server.Shutdown`, then `Close`). A connection handed to another protocol, a
+/// RESP client or an upgraded WebSocket, is not one of them: like Go's hijacked
+/// connections it ends with the process.
+#[derive(Clone, Default)]
+pub struct Connections {
+    /// Ask each connection to finish its running requests and close.
+    graceful: tokio_util::sync::CancellationToken,
+    /// Close each connection now.
+    force: tokio_util::sync::CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
+}
+
+impl Connections {
+    /// Call once the listener's serve future is dropped, so no connection is added. Each
+    /// HTTP/1.1 connection closes after its running request (an idle one at once) and
+    /// each HTTP/2 connection sends GOAWAY and closes after its open streams; a
+    /// connection still in its handshake or sniff closes. Resolves when every
+    /// connection has closed.
+    pub async fn drain(&self) {
+        self.graceful.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
+    /// Closes every connection still open, mid-request or not.
+    pub async fn close(&self) {
+        self.graceful.cancel();
+        self.force.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
 }
 
 /// [`serve`] with Go's protocol routing (protocol_multiplexer.go `routeMuxConnection`):
@@ -132,8 +180,9 @@ pub async fn serve_with_resp(
     app: Router,
     tls: Option<Arc<SslAcceptor>>,
     management: Option<Arc<crate::gateway::management::Management>>,
+    connections: Connections,
 ) -> std::io::Result<()> {
-    accept(listener, app, tls, management, HANDSHAKE_DEADLINE).await
+    accept(listener, app, tls, management, HANDSHAKE_DEADLINE, connections).await
 }
 
 /// [`serve_with_resp`] with `limit` in place of [`HANDSHAKE_DEADLINE`], so tests can
@@ -144,6 +193,7 @@ async fn accept(
     tls: Option<Arc<SslAcceptor>>,
     management: Option<Arc<crate::gateway::management::Management>>,
     limit: std::time::Duration,
+    connections: Connections,
 ) -> std::io::Result<()> {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -160,31 +210,39 @@ async fn accept(
         go_socket_defaults(&stream);
         let (app, management, tls) = (app.clone(), management.clone(), tls.clone());
         let deadline = tokio::time::Instant::now() + limit;
-        tokio::spawn(async move {
+        let graceful = connections.graceful.clone();
+        let serving = async move {
+            // Before it is served, a connection closes as soon as a drain starts.
             let Some(acceptor) = tls else {
                 let mut first = [0u8; 1];
-                match tokio::time::timeout_at(deadline, stream.peek(&mut first)).await {
-                    Ok(Ok(n)) if n > 0 => {}
+                let peek = tokio::time::timeout_at(deadline, stream.peek(&mut first));
+                match graceful.run_until_cancelled(peek).await {
+                    Some(Ok(Ok(n))) if n > 0 => {}
                     _ => return,
                 }
                 if crate::gateway::resp::is_resp_prefix(first[0]) {
+                    // RESP clients are not drained: they end with the process, as before.
                     if let Some(management) = management {
-                        crate::gateway::resp::serve(stream, peer, management, limit).await;
+                        tokio::spawn(crate::gateway::resp::serve(stream, peer, management, limit));
                     }
                     return;
                 }
-                return serve_connection(stream, peer, app, false, limit).await;
+                return serve_connection(stream, peer, app, false, limit, graceful).await;
             };
-            let Some(mut tls) = handshake(&acceptor, stream, peer, deadline).await else {
+            let Some(Some(mut tls)) = graceful
+                .run_until_cancelled(handshake(&acceptor, stream, peer, deadline))
+                .await
+            else {
                 return;
             };
             match tls.ssl().selected_alpn_protocol() {
-                Some(b"h2") => return serve_connection(tls, peer, app, true, limit).await,
-                Some(b"http/1.1") => return serve_connection(tls, peer, app, false, limit).await,
+                Some(b"h2") => return serve_connection(tls, peer, app, true, limit, graceful).await,
+                Some(b"http/1.1") => return serve_connection(tls, peer, app, false, limit, graceful).await,
                 _ => {}
             }
-            let first = match tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls)).await {
-                Ok(Ok(byte)) => byte,
+            let read = tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls));
+            let first = match graceful.run_until_cancelled(read).await {
+                Some(Ok(Ok(byte))) => byte,
                 _ => return,
             };
             let io = Prefixed {
@@ -193,12 +251,15 @@ async fn accept(
             };
             if crate::gateway::resp::is_resp_prefix(first) {
                 if let Some(management) = management {
-                    crate::gateway::resp::serve(io, peer, management, limit).await;
+                    tokio::spawn(crate::gateway::resp::serve(io, peer, management, limit));
                 }
                 return;
             }
-            serve_connection(io, peer, app, false, limit).await;
-        });
+            serve_connection(io, peer, app, false, limit, graceful).await;
+        };
+        connections
+            .tasks
+            .spawn(connections.force.clone().run_until_cancelled_owned(serving));
     }
 }
 
@@ -299,8 +360,17 @@ async fn handshake(
 // ponytail: other HTTP/2 settings (window sizes, frame and header-list limits) are
 // hyper's defaults, not Go's, and HTTP/2 has no request-head or idle deadline. Add
 // hyper's HTTP/2 keep-alive or a stream-open deadline if h2 clients need bounding.
-async fn serve_connection<I>(io: I, peer: SocketAddr, app: Router, h2: bool, head_limit: std::time::Duration)
-where
+///
+/// Once `graceful` fires, the connection takes no new request and closes after the
+/// running ones (hyper `graceful_shutdown`).
+async fn serve_connection<I>(
+    io: I,
+    peer: SocketAddr,
+    app: Router,
+    h2: bool,
+    head_limit: std::time::Duration,
+    graceful: tokio_util::sync::CancellationToken,
+) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
@@ -310,17 +380,31 @@ where
     });
     let io = hyper_util::rt::TokioIo::new(io);
     let result = if h2 {
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        let conn = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
             .max_concurrent_streams(250)
-            .serve_connection(io, service)
-            .await
+            .serve_connection(io, service);
+        tokio::pin!(conn);
+        tokio::select! {
+            result = conn.as_mut() => result,
+            () = graceful.cancelled() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
+        }
     } else {
-        hyper::server::conn::http1::Builder::new()
+        let conn = hyper::server::conn::http1::Builder::new()
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(head_limit)
             .serve_connection(io, service)
-            .with_upgrades()
-            .await
+            .with_upgrades();
+        tokio::pin!(conn);
+        tokio::select! {
+            result = conn.as_mut() => result,
+            () = graceful.cancelled() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
+        }
     };
     if let Err(e) = result {
         tracing::trace!(%peer, "connection error: {e}");
@@ -391,6 +475,19 @@ mod tests {
         std::fs::write(&cert, x509.build().to_pem().unwrap()).unwrap();
         std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
         (cert.display().to_string(), key_path.display().to_string())
+    }
+
+    /// Go 73b86c7f: `server.shutdown-timeout` (legacy top-level `shutdown-timeout`) is
+    /// whole seconds; 0, a negative value or none closes at once.
+    #[test]
+    fn shutdown_timeout_is_an_opt_in_number_of_seconds() {
+        let timeout = |yaml: &str| shutdown_timeout(&cfg(yaml)).map(|d| d.as_secs());
+        assert_eq!(timeout("{}\n"), None);
+        assert_eq!(timeout("server: {shutdown-timeout: 0}\n"), None);
+        assert_eq!(timeout("server: {shutdown-timeout: -5}\n"), None);
+        assert_eq!(timeout("server: {shutdown-timeout: 30}\n"), Some(30));
+        assert_eq!(timeout("shutdown-timeout: 7\n"), Some(7));
+        assert!(Config::parse("server: {shutdown-timeout: soon}\n").is_err());
     }
 
     #[test]

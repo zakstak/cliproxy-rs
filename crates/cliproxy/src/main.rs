@@ -1221,11 +1221,13 @@ async fn serve(
     let app = heap_trim::layer(app);
     // Go's listener also serves the Redis protocol (usage queue) to management clients;
     // in Home mode it answers "ERR redis usage output disabled in home mode".
+    let connections = cliproxy_internal::gateway::listener::Connections::default();
     let mut server = Box::pin(cliproxy_internal::gateway::listener::serve_with_resp(
         listener,
         app,
         tls,
         Some(management),
+        connections.clone(),
     ));
     let mut home = home;
     // Go `cancelServiceRun`: a Home subscriber that stops on its own (an unsafe drain or
@@ -1252,6 +1254,12 @@ async fn serve(
             Err(anyhow::anyhow!("home subscriber stopped; shutting down"))
         }
     };
+    // Go 73b86c7f `server.shutdown-timeout`: running requests may finish within this
+    // budget once the listener closes. Not after a listener failure, or when Home
+    // stopped on its own: executions it could not drain must not run on unaccounted.
+    let drain = (!server_done && !home_failed)
+        .then(|| cliproxy_internal::gateway::listener::shutdown_timeout(&rt.config()))
+        .flatten();
     // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
     // API requests while Home drains and flushes releases and pprof drains.
     let cleanup = async {
@@ -1263,8 +1271,11 @@ async fn serve(
         }
         pprof.shutdown().await;
         advertiser.shutdown().await;
-        // A Codex refresh holding a credential file's lock writes its tokens first.
-        rt.shutdown_codex_refreshes().await;
+        // A Codex refresh holding a credential file's lock writes its tokens first. While
+        // requests drain, they may still refresh; their tokens are written after it.
+        if drain.is_none() {
+            rt.shutdown_codex_refreshes().await;
+        }
     };
     tokio::pin!(cleanup);
     if server_done {
@@ -1275,8 +1286,23 @@ async fn serve(
             _ = &mut server => cleanup.await,
         }
     }
-    // Server.Stop closes the HTTP server without draining (http.Server.Close).
+    // Server.Stop closes the HTTP server, by default without draining
+    // (http.Server.Close).
     drop(server);
+    if let Some(limit) = drain {
+        tracing::info!("draining running requests for up to {}s", limit.as_secs());
+        let drained = tokio::time::timeout(limit, async {
+            tokio::join!(connections.drain(), rt.in_flight().idle());
+        })
+        .await
+        .is_ok();
+        if !drained {
+            let running = rt.in_flight().snapshot().in_flight;
+            tracing::warn!(running, "shutdown timeout reached; closing the remaining connections");
+        }
+        connections.close().await;
+        rt.shutdown_codex_refreshes().await;
+    }
     // What the history recorder accepted is written before the process exits.
     if let Some(history) = rt.usage_queue().history()
         && !history.flush(std::time::Duration::from_secs(5)).await
