@@ -118,6 +118,14 @@ fn partition(credential: &crate::credential::Credential) -> Option<&Map<String, 
     }
 }
 
+/// When the partition's tokens were last refreshed, as the partition records it.
+pub(crate) fn last_refresh(credential: &crate::credential::Credential) -> Option<Time> {
+    let siwc = partition(credential)?;
+    ["last_refresh", "lastRefresh"]
+        .iter()
+        .find_map(|key| siwc.get(*key).and_then(super::helpers::parse_time))
+}
+
 fn text<'a>(siwc: &'a Map<String, Value>, key: &str) -> &'a str {
     siwc.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default()
 }

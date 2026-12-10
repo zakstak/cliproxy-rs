@@ -2406,6 +2406,26 @@ impl Scheduler {
     }
 }
 
+/// Go `ErrorCodeForceCooldown`: what a forced hold that outlived its 401 is called.
+const FORCE_COOLDOWN: &str = "force_cooldown";
+
+/// A saved 401 record as new tokens leave it ([`Scheduler::clear_unauthorized`]): no
+/// status, and error text that named the 401 names the forced hold instead. Restored
+/// with `forced_only`, so only its forced deadline counts.
+pub(crate) fn answered_record(record: &crate::persistence::cooldown::Record) -> crate::persistence::cooldown::Record {
+    let mut record = record.clone();
+    let credential_wide = record.model.trim().is_empty();
+    let error = record.last_error.get_or_insert_with(Default::default);
+    error.http_status = 0;
+    if names_unauthorized(0, &error.message.to_ascii_lowercase(), credential_wide) {
+        error.message = FORCE_COOLDOWN.into();
+    }
+    if names_unauthorized(0, &record.reason.to_ascii_lowercase(), credential_wide) {
+        record.reason = FORCE_COOLDOWN.into();
+    }
+    record
+}
+
 /// Whether a cooldown's status and lowercased error text name an authorization failure
 /// that new tokens answer ([`Scheduler::clear_unauthorized`]). Model keys match like Go
 /// `clearUnauthorizedModelStates` (a 401, or "unauthorized" in the status message, which
@@ -2532,13 +2552,19 @@ impl Scheduler {
             if cid != id || !names_unauthorized(c.status, &error, model.is_empty()) {
                 return true;
             }
+            changed = true;
             let Some((end, kind)) = c.quota_block(now) else {
-                let before = (c.deadline, c.trust, c.quota);
                 let forced = c.keep_forced_portion(now);
-                changed |= !forced || before != (c.deadline, c.trust, c.quota);
+                if forced {
+                    // Go clears `LastError` and names the hold in the status message, so
+                    // nothing reads the kept hold as a refused token.
+                    c.status = 0;
+                    if names_unauthorized(0, &error, model.is_empty()) {
+                        c.error = FORCE_COOLDOWN.into();
+                    }
+                }
                 return forced;
             };
-            changed = true;
             c.quota = true;
             c.quota_kind = Some(kind);
             c.quota_under = None;
@@ -2749,6 +2775,12 @@ mod tests {
             "only the forced 503 portion remains"
         );
         assert_eq!(s.wait(&c, "plain", refreshed), None, "an ordinary 401 clears");
+        // A kept hold no longer reads as a refused token (Go clears `LastError`).
+        let kept: Vec<_> = ["held", "maintained"]
+            .iter()
+            .map(|m| (entry(&s, &c, m).status, entry(&s, &c, m).error.as_str()))
+            .collect();
+        assert_eq!(kept, [(0, "policy hold"), (0, "force_cooldown")]);
         let saved: Vec<_> = s
             .records(&c, refreshed, wall)
             .into_iter()

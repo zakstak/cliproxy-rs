@@ -1653,8 +1653,9 @@ pub struct CredentialStore {
 /// Ends the upstream WebSocket sessions of one removed credential.
 type SessionCloser = Box<dyn Fn(&str) + Send + Sync>;
 
-/// A saved 401 cooldown of `c` that `c`'s last token refresh came after (Go v8.1.19
-/// `restoreCooldownRecordWithOptionsLocked`, #261): the new tokens answer it, as
+/// A saved 401 cooldown of `c` that the last refresh of the token set requests use came
+/// after (Go v8.1.19 `restoreCooldownRecordWithOptionsLocked`, #261): the SIWC partition's
+/// while `use_siwc` is on, else the outer tokens'. The new tokens answer it, as
 /// [`CredentialStore::recover_unauthorized`] does for a refresh while serving, so only
 /// its forced portion is restored. A quota is never answered by new tokens, and a record
 /// or credential without a time is not known to be older.
@@ -1670,7 +1671,11 @@ fn answered_by_refresh(c: &Credential, record: &crate::persistence::cooldown::Re
         && crate::runtime::scheduler::names_unauthorized(status, &text, record.model.trim().is_empty())
         && record
             .updated_at
-            .zip(crate::providers::last_refresh(c))
+            .zip(if crate::catalog::dynamic::uses_siwc(c) {
+                crate::providers::codex_siwc::last_refresh(c)
+            } else {
+                crate::providers::last_refresh(c)
+            })
             .is_some_and(|(saved, refreshed)| std::time::SystemTime::from(refreshed) > saved)
 }
 
@@ -1931,15 +1936,18 @@ impl CredentialStore {
                     .iter()
                     .any(|r| r.auth_id.trim() == c.id && !r.model.trim().is_empty());
                 // With cooling disabled only forced cooldowns come back (Go v8.0.67), and
-                // likewise for a 401 that a later token refresh answered (#261).
+                // likewise for a 401 that a later token refresh answered (#261), in the
+                // form a recovery while serving leaves it.
+                let answered =
+                    answered_by_refresh(c, record).then(|| crate::runtime::scheduler::answered_record(record));
                 scheduler.restore_with(
                     c,
-                    record,
+                    answered.as_ref().unwrap_or(record),
                     has_models,
                     policy.max_trusted_cooldown,
                     now,
                     wall,
-                    policy.cooling_disabled(c) || answered_by_refresh(c, record),
+                    policy.cooling_disabled(c) || answered.is_some(),
                 );
             }
         }
@@ -5602,6 +5610,10 @@ pub(crate) mod tests {
         let forced = wait_of(&rt.store, "a.json", "forced").expect("the forced cooldown stays");
         assert!(forced > Duration::from_secs(29 * 60), "{forced:?}");
         assert_eq!(wait_of(&rt.store, "a.json", "plain"), None);
+        assert!(
+            rt.store.cooldowns("a.json").iter().all(|c| c.status != 401),
+            "the kept hold is no refused token"
+        );
         let saved = crate::persistence::cooldown::load(&dir).unwrap();
         let saved: Vec<_> = saved
             .iter()
@@ -5631,33 +5643,38 @@ pub(crate) mod tests {
         let stamp = |at: std::time::SystemTime| {
             chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         };
-        // Each credential was last refreshed `refreshed` seconds ago.
+        // Each credential's outer tokens were last refreshed `refreshed` seconds ago; a
+        // SIWC credential's partition, which its requests use, `siwc` seconds ago.
         let cases = [
-            // (file, refreshed, status, forced)
-            ("refreshed-401.json", 60_u64, 401_u16, false),
-            ("stale-refresh-401.json", 600, 401, false),
-            ("refreshed-quota.json", 60, 429, false),
-            ("refreshed-forced-401.json", 60, 401, true),
+            // (file, refreshed, siwc, status, forced)
+            ("refreshed-401.json", 60_u64, None, 401_u16, false),
+            ("stale-refresh-401.json", 600, None, 401, false),
+            ("refreshed-quota.json", 60, None, 429, false),
+            ("refreshed-forced-401.json", 60, None, 401, true),
+            ("siwc-refreshed-401.json", 600, Some(60_u64), 401, false),
+            ("siwc-outer-refreshed-401.json", 60, Some(600), 401, false),
         ];
         let credentials: Vec<Credential> = cases
             .iter()
-            .map(|(name, refreshed, _, _)| {
-                file_credential(
-                    &dir,
-                    name,
-                    &serde_json::json!({
-                        "type": "claude",
-                        "access_token": "fresh",
-                        "last_refresh": stamp(ago(*refreshed)),
-                    }),
-                )
+            .map(|(name, refreshed, siwc, _, _)| {
+                let mut body = serde_json::json!({
+                    "type": "claude",
+                    "access_token": "fresh",
+                    "last_refresh": stamp(ago(*refreshed)),
+                });
+                if let Some(siwc) = siwc {
+                    body["type"] = "codex".into();
+                    body["use_siwc"] = true.into();
+                    body["siwc"] = serde_json::json!({"access_token": "siwc", "last_refresh": stamp(ago(*siwc))});
+                }
+                file_credential(&dir, name, &body)
             })
             .collect();
         // Every record was saved two minutes ago.
         let records = cases
             .iter()
-            .map(|(name, _, status, forced)| Record {
-                provider: "claude".into(),
+            .map(|(name, _, siwc, status, forced)| Record {
+                provider: if siwc.is_some() { "codex" } else { "claude" }.into(),
                 auth_id: (*name).into(),
                 model: "m".into(),
                 status: "cooling".into(),
@@ -5700,6 +5717,18 @@ pub(crate) mod tests {
             "only the forced portion: {:?}",
             wait("refreshed-forced-401.json")
         );
+        assert!(
+            rt.store
+                .cooldowns("refreshed-forced-401.json")
+                .iter()
+                .all(|c| c.status != 401),
+            "restored as a recovery leaves it"
+        );
+        assert_eq!(wait("siwc-refreshed-401.json"), None, "the SIWC tokens were refreshed");
+        assert!(
+            wait("siwc-outer-refreshed-401.json").is_some_and(|w| w > 1400),
+            "only the outer tokens were refreshed"
+        );
         // The rewrite after the restore holds what came back, nothing more.
         let mut saved: Vec<_> = crate::persistence::cooldown::load(&dir)
             .unwrap()
@@ -5712,6 +5741,7 @@ pub(crate) mod tests {
             [
                 "refreshed-forced-401.json",
                 "refreshed-quota.json",
+                "siwc-outer-refreshed-401.json",
                 "stale-refresh-401.json"
             ]
         );
