@@ -1214,6 +1214,87 @@ async fn management_writes_refuse_a_codex_is_compat_model() {
     server.abort();
 }
 
+/// #247: a Management API write that gives a Codex key Go v8.1's per-credential
+/// `disable-image-generation` is refused through the legacy list route, the v8 config
+/// path (on a key and on a group) and a whole-config upload: the file and the running
+/// config keep the last good value.
+#[tokio::test]
+async fn management_writes_refuse_a_per_key_image_generation_mode() {
+    let f = Fixture::from_yaml("codex-image-mode", |auth, hash| {
+        format!(
+            "management:\n  secret-key: '{hash}'\nauth-dir: {}\ncodex-api-key:\n  - api-key: fake-codex\n    base-url: https://codex.example.invalid\n",
+            auth.display()
+        )
+    });
+    let (base, server) = f.server().await;
+    let client = wreq::Client::new();
+    let before = f.file();
+    // The key's `api-key` line, followed by a sibling at the same indentation.
+    let key_line = before
+        .lines()
+        .find(|line| line.contains("api-key: fake-codex"))
+        .expect("the codex key in config.yaml");
+    let indent = " ".repeat(key_line.len() - key_line.trim_start_matches([' ', '-']).len());
+    let upload = before.replacen(
+        key_line,
+        &format!("{key_line}\n{indent}disable-image-generation: passthrough"),
+        1,
+    );
+    let writes = [
+        client
+            .put(format!("{base}/v0/management/codex-api-key"))
+            .bearer_auth("fake-management-only")
+            .json(&json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "disable-image-generation": "chat"}])),
+        // The legacy decoder takes a wrapped list and matches names under Go's case
+        // folding (U+017F folds to `s`), so those spellings are refused too.
+        client
+            .put(format!("{base}/v0/management/codex-api-key"))
+            .bearer_auth("fake-management-only")
+            .json(&json!({"items": [{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "Disable-Image-Generation": true}]})),
+        client
+            .put(format!("{base}/v0/management/codex-api-key"))
+            .bearer_auth("fake-management-only")
+            .json(&json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "di\u{17f}able-image-generation": false}])),
+        client
+            .put(format!("{base}/v8/management/config/api-keys/codex"))
+            .bearer_auth("fake-management-only")
+            .json(&json!([{"base-url": "https://codex.example.invalid", "keys": [{"api-key": "fake-codex", "disable-image-generation": true}]}])),
+        client
+            .put(format!("{base}/v8/management/config/api-keys/codex"))
+            .bearer_auth("fake-management-only")
+            .json(&json!([{"base-url": "https://codex.example.invalid", "disable-image-generation": false, "keys": [{"api-key": "fake-codex"}]}])),
+        client
+            .put(format!("{base}/v0/management/config.yaml"))
+            .bearer_auth("fake-management-only")
+            .header("content-type", "application/yaml")
+            .body(upload.clone()),
+    ];
+    assert_ne!(upload, before);
+    for (i, write) in writes.into_iter().enumerate() {
+        let r = write.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        assert!((400..500).contains(&status), "write {i}: {status} {text}");
+        assert!(
+            text.contains("per-credential disable-image-generation is not supported"),
+            "write {i}: {text}"
+        );
+        assert_eq!(f.file(), before, "write {i}: the file keeps the last good config");
+        let entries = cliproxy_internal::config::credentials::api_key_entries(&f.rt.config(), "codex");
+        assert_eq!(entries.len(), 1, "write {i}");
+        assert_eq!(entries[0].api_key, "fake-codex", "write {i}");
+    }
+    let r = client
+        .put(format!("{base}/v0/management/codex-api-key"))
+        .bearer_auth("fake-management-only")
+        .json(&json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "disable-image-generation": null}]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "null is Go's inherit and saves");
+    server.abort();
+}
+
 /// Go d69962e4 and 3e309fb4: a config API key is not an auth file, so the fields patch
 /// does not find it (404) and changes nothing, in memory or in config.yaml.
 #[tokio::test]

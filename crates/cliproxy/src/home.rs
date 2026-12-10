@@ -643,6 +643,19 @@ fn credential(response: &DispatchResponse, requested: &str) -> Result<Credential
     if provider.is_empty() || key.is_empty() {
         return Err(reject(502, "invalid_auth", "home returned auth without provider"));
     }
+    // Go v8.1 reads this attribute only on Codex credentials, and only when it is not
+    // blank (a44702ef, `codexAuthDisableImageGenerationOverride`).
+    if key == "codex"
+        && attributes
+            .get(cliproxy_internal::config::credentials::CODEX_IMAGE_GENERATION_ATTRIBUTE)
+            .is_some_and(|mode| !mode.trim().is_empty())
+    {
+        return Err(reject(
+            502,
+            "invalid_auth",
+            cliproxy_internal::config::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED,
+        ));
+    }
     attributes.insert(cliproxy_internal::gateway::remote::PROVIDER.into(), text("provider"));
     let prefix = cliproxy_internal::config::credentials::normalize_prefix(&text("prefix"));
     if !prefix.is_empty() {
@@ -1438,6 +1451,35 @@ mod tests {
         let body = String::from_utf8_lossy(&error.error.body);
         assert!(body.contains("quota_probe"));
         assert!(body.contains("requests/api-call"));
+    }
+
+    /// #247: a Codex credential Home dispatches with Go v8.1's per-credential image
+    /// generation mode is refused instead of served under the global mode it overrides.
+    /// A blank value is Go's "no override", and other providers never read the attribute.
+    #[test]
+    fn dispatched_codex_auths_refuse_a_per_credential_image_generation_mode() {
+        let reply = |provider: &str, mode: &str| {
+            let auth = serde_json::json!({
+                "id": "fake-home-auth",
+                "provider": provider,
+                "attributes": {"api_key": "fake-key", "codex_disable_image_generation": mode},
+            });
+            DispatchResponse::parse(auth.to_string().as_bytes()).unwrap()
+        };
+        for mode in ["true", "false", "chat", "passthrough", " Chat "] {
+            let error = credential(&reply("Codex", mode), "fake-model").unwrap_err();
+            assert_eq!(error.error.status, 502, "{mode}");
+            let body = String::from_utf8_lossy(&error.error.body);
+            assert!(body.contains("invalid_auth"), "{mode}: {body}");
+            assert!(
+                body.contains("per-credential disable-image-generation is not supported"),
+                "{mode}: {body}"
+            );
+        }
+        for (provider, mode) in [("codex", ""), ("codex", "  "), ("xai", "true"), ("claude", "chat")] {
+            let c = credential(&reply(provider, mode), "fake-model").unwrap();
+            assert_eq!(c.provider, provider, "{provider} {mode:?}");
+        }
     }
 
     /// Go `TestHomeForceMappingAliasResult`,

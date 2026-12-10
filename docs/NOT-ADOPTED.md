@@ -189,6 +189,71 @@ usage per lane: an extra-large state model.
 
 **Reconsider when:** a first-party client sends `stream_id`.
 
+## Per-credential Codex image generation mode (#247)
+
+Go v8.1 (`a44702ef`, Go issue #5874) lets one Codex credential override the global
+`multimedia.disable-image-generation` mode. The setting is `disable-image-generation` on
+a `codex-api-key` entry or on a v8 `api-keys.codex` group or key, and the
+`codex_disable_image_generation` attribute of a credential that Home dispatches. Go
+applies the credential's mode when it adds the image tool to that credential's requests
+or strips it from them. On the Images API, Go skips credentials whose mode is `true`,
+and a credential whose mode allows images can serve when the global mode is `true`.
+
+Rust has only the global mode, and it changes no Codex body. A Codex request that
+carries an `image_generation` tool, or a `tool_choice` that names it, is refused with a
+400 before dispatch when that mode would strip the tool. The Images API keeps its own
+`true` refusal ([Codex settings](codex/CONTRACT.md#settings)). Go's per-credential
+setting is refused instead of ignored. The config does not load, a reload keeps the
+running config, a Management API write is refused, and a Codex credential that Home
+dispatches with the attribute fails with `502 invalid_auth`. A null value on a key,
+which Go reads as no override, still loads from `config.yaml`.
+
+**Reason:** the problem Go fixed does not exist in this fork. Go added
+`{"type":"image_generation"}` to every Codex request by default. Azure OpenAI Responses
+endpoints behind `codex-api-key` reject that tool without an
+`x-ms-oai-image-generation-deployment` header, so every request to such a key failed.
+The override turned off that addition for one key. This fork never adds the tool to a
+request a client sends (#28,
+[Permitted transformations](codex/CONTRACT.md#permitted-transformations)). An
+`image_generation` tool reaches a credential in two cases only: a client puts it in its
+own Responses, Chat Completions or Claude request, or a client calls the Images API and
+the Images adapter builds the tool request for that image
+([Token counts and images](codex/CONTRACT.md#token-counts-and-images)). The pinned
+first-party client never puts the tool in a turn. Its image generation is its own
+`image_gen.imagegen` function tool, which calls the provider's Images API, and it offers
+that tool only on a Codex-backend sign-in that is not on the Free plan, or with an OpenAI
+actor authorization header, for a
+model that accepts image input (`codex-rs/ext/image-generation` and
+`image_generation_available` in `codex-rs/core/src/tools/spec_plan.rs` at
+`44ccf394573c`). Both cases are image requests the client made, which the global mode
+governs. A per-credential mode in
+this fork would not strip the tool. It would have to decide which credential may serve
+a request from the request's body, on native HTTP, native WebSocket, the translated
+route and the Images API. If that check ran after the scheduler picked a credential, the
+same request could pass or be refused depending on the credential picked. A Responses
+WebSocket connection stays on one credential
+([Socket and account ownership](codex/CONTRACT.md#socket-and-account-ownership)), so a
+later turn that adds the tool could not move and would have to be refused in the middle
+of a conversation. No deployment of this fork serves one model name from both
+credentials that can generate images and credentials that cannot, and no operator has
+asked for that.
+
+Accounts that differ do exist. A Sign in with ChatGPT credential does not accept image
+generation, and its refusal is a request fault that no other account retries
+([SIWC Responses profile](codex/CONTRACT.md#siwc-responses-profile)). An operator who
+holds such a credential, or an Azure-backed key, beside ChatGPT logins can keep them
+apart by model name: a `prefix` or `models` aliases on the key, or `excluded-models`.
+Clients then choose a capable pool by the model they name. To refuse image tools on
+every Codex route, set `multimedia.disable-image-generation`.
+
+**Reconsider when:** a deployment must serve one model name from credentials with
+different image capability, and a retained client sends `image_generation` to that
+name. A provider-documented signal for an account's image capability would also reopen
+this. The design would then be a credential filter that the scheduler applies before
+it picks a credential, never a body edit. When no credential qualifies, the request is
+refused with a 400. A bound WebSocket connection whose credential does not qualify
+refuses the turn with a 400 instead of moving.
+
 ## Muse Code client routes, `/muse-code/*` (#263)
 
 Go v8.1.19 ([`7fd90c7a`](https://github.com/router-for-me/CLIProxyAPI/commit/7fd90c7a),
