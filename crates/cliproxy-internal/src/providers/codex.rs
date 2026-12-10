@@ -465,7 +465,11 @@ impl CodexExecutor {
         Ok(upstream)
     }
 
-    /// [`Self::open`], then the body: SSE framed into events, anything else read whole.
+    /// [`Self::open`], then the body framed into SSE events as it arrives. The pinned
+    /// client reads a 2xx Responses body as an event stream whatever `Content-Type` it
+    /// declares (`http-client/src/transport.rs:215-266`,
+    /// `codex-api/src/sse/responses.rs:39-100`), so a missing or wrong media type never
+    /// makes this wait for the body's end (#231).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send(
         &self,
@@ -476,29 +480,12 @@ impl CodexExecutor {
         body: String,
         wire: &Wire,
         error_body: ErrorBody,
-    ) -> Result<ExecResponse, ExecError> {
+    ) -> Result<Streamed, ExecError> {
         let upstream = self.open(view, settings, url, headers, body, wire, error_body).await?;
-        let (status, headers) = (upstream.status, upstream.headers);
-        let sse = headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"));
-        let body = if sse {
-            ResponseBody::Stream(crate::providers::upstream::framed(upstream.body))
-        } else {
-            match crate::providers::proxy::read_all(upstream.body, usize::MAX, false).await {
-                Ok(body) => ResponseBody::Buffered(body),
-                Err(error) => {
-                    wire.exec_error(&error);
-                    return Err(error);
-                }
-            }
-        };
-        Ok(ExecResponse {
-            status,
-            headers,
-            body,
-            omitted: Default::default(),
+        Ok(Streamed {
+            status: upstream.status,
+            headers: upstream.headers,
+            events: crate::providers::upstream::framed(upstream.body),
         })
     }
 
@@ -768,6 +755,13 @@ pub(crate) enum ErrorBody {
     Strict,
 }
 
+/// A 2xx answer from [`CodexExecutor::send`], its body as framed SSE events.
+pub(crate) struct Streamed {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub events: ExecStream,
+}
+
 fn go_headers(headers: &HeaderMap) -> crate::providers::proxy::GoHeaders {
     let mut out = crate::providers::proxy::GoHeaders::new();
     for (name, value) in headers {
@@ -833,19 +827,6 @@ fn check_response_format(req: &ExecRequest) -> Result<(), ExecError> {
             req.response_format.as_str()
         ),
     ))
-}
-
-/// Upstream body as framed SSE events, whatever its declared content type (Go scans lines).
-pub(crate) fn events(body: ResponseBody) -> ExecStream {
-    match body {
-        ResponseBody::Stream(stream) => stream,
-        ResponseBody::Buffered(bytes) => {
-            let mut framer = crate::translation::sse::Framer::default();
-            let mut events = framer.push(&bytes).unwrap_or_default();
-            events.extend(framer.finish());
-            futures_util::stream::iter(events.into_iter().map(Ok)).boxed()
-        }
-    }
 }
 
 fn translate_error(error: crate::translation::Error) -> ExecError {

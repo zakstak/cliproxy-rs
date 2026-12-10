@@ -480,35 +480,41 @@ impl CodexExecutor {
     }
 }
 
-/// Missing MIME is not evidence of a JSON aggregate: the ChatGPT backend can omit
-/// it on a valid event stream. Inspect only enough framing to choose the reader,
-/// then replay the original chunks. Explicit media types remain authoritative.
+/// Whether the 2xx answer is an event stream. A declared `text/event-stream` is one.
+/// When the request asked for the event stream, any other media type, or none, is not
+/// evidence of a JSON aggregate: the ChatGPT backend can omit it on a valid event stream,
+/// a relay can label one `application/json`, and the pinned client reads a 2xx body as
+/// SSE whatever it declares (`http-client/src/transport.rs:215-266`,
+/// `codex-api/src/sse/responses.rs:39-100`).
+/// Inspect only enough framing to choose the reader, then replay the original chunks, so
+/// a streaming client gets each event as it arrives (#231). A body that does not open
+/// with SSE framing, such as a JSON object, keeps its reader. Without a stream request
+/// the declared type decides.
 async fn classify_response(
     mut upstream: crate::providers::proxy::Upstream,
     expected_stream: bool,
     wire: &Wire,
 ) -> Result<(bool, crate::providers::proxy::Upstream), ExecError> {
-    if let Some(mime) = upstream.headers.get(http::header::CONTENT_TYPE) {
-        let sse = mime.to_str().ok().is_some_and(|v| {
+    let declared_sse = upstream.headers.get(http::header::CONTENT_TYPE).is_some_and(|mime| {
+        mime.to_str().ok().is_some_and(|v| {
             v.split(';')
                 .next()
                 .unwrap_or_default()
                 .trim()
                 .eq_ignore_ascii_case("text/event-stream")
-        });
-        return Ok((sse, upstream));
+        })
+    });
+    if declared_sse || !expected_stream {
+        return Ok((declared_sse, upstream));
     }
-    if !expected_stream {
-        return Ok((false, upstream));
-    }
-    // ponytail: at most 64 KiB of leading empty lines before a standard SSE field.
-    // An upstream needing more should declare text/event-stream instead.
+    // ponytail: at most 64 KiB of leading empty lines and unknown fields before a
+    // standard SSE field. An upstream needing more should declare text/event-stream.
     const PREFIX_LIMIT: usize = 64 * 1024;
     let mut prefix = Vec::new();
     let mut chunks = Vec::new();
-    let mut start = 0;
+    let mut framing = Framing::default();
     let sse = loop {
-        if let Some(sse) = sse_prefix(&prefix, &mut start) {
+        if let Some(sse) = framing.scan(&prefix) {
             break sse;
         }
         if prefix.len() == PREFIX_LIMIT {
@@ -537,32 +543,64 @@ async fn classify_response(
     Ok((sse, upstream))
 }
 
-/// Only framing is inspected; event payloads are never parsed or rewritten here.
-/// The cursor makes incremental inspection linear even with one-byte chunks.
-fn sse_prefix(prefix: &[u8], start: &mut usize) -> Option<bool> {
-    if *start == 0 && prefix.first() == Some(&0xef) {
-        if prefix.len() < 3 {
-            return None;
+/// The framing scan of an undeclared answer's prefix. Only framing is inspected; event
+/// payloads are never parsed or rewritten here. The cursor makes incremental inspection
+/// linear even with one-byte chunks.
+#[derive(Default)]
+struct Framing {
+    at: usize,
+    /// Inside a line of an unknown field, which an SSE reader ignores (WHATWG
+    /// `text/event-stream` parsing).
+    unknown_line: bool,
+}
+
+impl Framing {
+    /// `Some(true)` at a comment or a standard field, `Some(false)` at a line that opens
+    /// a JSON value or a non-BOM `0xEF`, `None` while the prefix decides nothing yet.
+    fn scan(&mut self, prefix: &[u8]) -> Option<bool> {
+        if self.at == 0 && prefix.first() == Some(&0xef) {
+            if prefix.len() < 3 {
+                return None;
+            }
+            if !prefix.starts_with(b"\xef\xbb\xbf") {
+                return Some(false);
+            }
+            self.at = 3;
         }
-        if !prefix.starts_with(b"\xef\xbb\xbf") {
-            return Some(false);
+        loop {
+            if self.unknown_line {
+                match prefix[self.at..].iter().position(|b| matches!(b, b'\r' | b'\n')) {
+                    Some(end) => {
+                        self.at += end;
+                        self.unknown_line = false;
+                    }
+                    None => {
+                        self.at = prefix.len();
+                        return None;
+                    }
+                }
+            }
+            while prefix.get(self.at).is_some_and(|b| matches!(b, b'\r' | b'\n')) {
+                self.at += 1;
+            }
+            let head = &prefix[self.at..];
+            match head.first() {
+                None => return None,
+                Some(b':') => return Some(true),
+                Some(b'{' | b'[') => return Some(false),
+                Some(_) => {}
+            }
+            // A standard field name ends at its colon, or at the line's end when the line
+            // has no colon.
+            for name in [&b"data"[..], b"event", b"id", b"retry"] {
+                match head.get(name.len()) {
+                    None if name.starts_with(head) => return None,
+                    Some(b':' | b'\r' | b'\n') if head.starts_with(name) => return Some(true),
+                    _ => {}
+                }
+            }
+            self.unknown_line = true;
         }
-        *start = 3;
-    }
-    while prefix.get(*start).is_some_and(|b| matches!(b, b'\r' | b'\n')) {
-        *start += 1;
-    }
-    let head = &prefix[*start..];
-    if head.is_empty() {
-        return None;
-    }
-    let fields: &[&[u8]] = &[b"data:", b"event:", b"id:", b"retry:", b":"];
-    if fields.iter().any(|field| head.starts_with(field)) {
-        Some(true)
-    } else if fields.iter().any(|field| field.starts_with(head)) {
-        None
-    } else {
-        Some(false)
     }
 }
 
