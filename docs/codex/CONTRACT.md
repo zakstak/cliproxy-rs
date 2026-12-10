@@ -799,6 +799,53 @@ every steer and releases none.
   would be the 65th reaches the client as sent, and the connection then ends with a
   local, request-scoped error. That makes no claim about what the upstream meant.
 
+### Upstream read deadline
+
+The proxy closes an upstream socket from which it reads nothing for 300 seconds. The
+turn reading the socket then fails with `codex websockets executor: read idle timeout`,
+a request-scoped loss that does not fail over, and the client connection closes as for
+any lost socket. The deadline restarts after each application message. Ping and Pong
+control frames restart it only while the turn waits for the upstream
+([#264](https://github.com/zakstak/cliproxy-rs/issues/264)):
+
+- A turn that writes its create on the socket, a first turn or a continuation on a
+  socket kept from an earlier turn, gets the whole 300 seconds for its reply, however
+  long the socket was idle before. A create that is refused before it is written
+  changes nothing.
+- While the turn waits for the upstream, each upstream Ping or Pong restarts the
+  deadline. An ordinary turn waits from its start until its response ends, by the same
+  reading that ends the turn (a `response.done`, say, ends nothing). A steering
+  connection waits while its own bookkeeping, above, has a create that has not
+  started or was not rejected, a running response, or a steer in flight. An accepted
+  steer whose parent waits for required input (`response.steer.pending`) waits for the
+  client instead.
+- A steering connection whose responses all ended waits for nothing. Its next create
+  or steer restarts the deadline when it is sent. A request sent while the connection
+  still waits restarts nothing, so an upstream that falls silent during a response is
+  cut off 300 seconds after the last thing it sent.
+- A socket whose turn waits for nothing closes 300 seconds after its last application
+  message, whatever control frames arrive. That holds for a socket kept between turns,
+  a steering connection between responses or after it ended, and a turn that has not
+  yet taken and settled every message the reader handed it. A client that reads
+  slowly therefore cannot keep a finished response's socket open.
+
+Each rule is enforced only by the proxy. No source says whether or how often the
+ChatGPT backend sends heartbeats during a long response, so that is unknown. OpenAI's
+WebSocket mode guide documents no heartbeat or idle rule for the API. It limits an API
+connection to 60 minutes, and the pinned client handles the matching
+`websocket_connection_limit_reached` error (`responses_websocket.rs:175` and 736).
+Whether the ChatGPT backend enforces that limit is unknown, so on that profile a socket
+that sends only heartbeats while a turn waits is bounded only by the client leaving.
+The pinned client has its own read timeout, `stream_idle_timeout` (default 300 seconds,
+`model-provider-info/src/lib.rs:73` and 557-561). Its socket task answers Pings and
+does not pass control frames to the reader that times out
+(`responses_websocket.rs:78-127` and 821-822), so the client still ends a response that
+sends it no event for that long. The proxy forwards no upstream heartbeat to the
+client; [keepalive pings to the client](#permitted-transformations) are a separate
+setting. Heartbeats therefore keep a quiet response alive through the proxy for clients
+whose own timeout allows it: a pinned client with a longer `stream_idle_timeout_ms`, an
+HTTP client, or another Responses WebSocket client.
+
 ### Responses and failures
 
 The client receives each upstream text frame as it arrived. The proxy repairs no output,

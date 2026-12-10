@@ -1335,6 +1335,8 @@ impl XaiExecutor {
             Arc::downgrade(session),
             conn.clone(),
             self.ws.pool.idle,
+            // Go's xAI executor renews its deadline per application message only.
+            codex_ws::Heartbeats::Ignored,
         ));
         *reader = Some(task.abort_handle());
         drop(reader);
