@@ -35,3 +35,21 @@ export const providerEndpoint = (provider: string): string => ({
   xai: "https://api.x.ai/v1",
   meta: "https://api.meta.ai/v1",
 }[provider] || "");
+
+const claudePlans = new Map([["claude_max", "Max"], ["claude_pro", "Pro"], ["claude_team", "Team"], ["claude_enterprise", "Enterprise"]]);
+
+/**
+ * The plan an account reports, for its subtitle and search: Codex's ID-token `plan_type`, or
+ * Claude's OAuth profile plan, `organization_type` with the usage multiple that ends its
+ * `rate_limit_tier` ("Max 20x" for claude_max and default_claude_max_20x). Claude Code names
+ * the same four plans. Empty when the account reports none.
+ */
+export function planName(a: Data): string {
+  const codex = a.id_token?.plan_type;
+  if (typeof codex === "string" && codex) return codex;
+  const type = a.organization_type;
+  if (provider(a) !== "claude" || typeof type !== "string" || !type) return "";
+  const multiple = typeof a.rate_limit_tier === "string" ? /_(\d+x)$/.exec(a.rate_limit_tier)?.[1] : undefined;
+  const name = claudePlans.get(type) ?? type;
+  return multiple ? `${name} ${multiple}` : name;
+}

@@ -174,6 +174,32 @@ malformed or extreme values can no longer wrap into immediate expiry or overflow
 the local deadline. The device flow still observes cancellation and the provider's
 pending, slowdown, denial and expiry outcomes.
 
+## Claude plan in credentials
+
+A Claude login, token refresh or identity check now records the account's plan from
+the OAuth profile response (`GET /api/oauth/profile`) in the credential file:
+`organization_type` (for example `claude_max`) and `rate_limit_tier` (for example
+`default_claude_max_20x`). `GET /v8/management/credentials` lists both fields for a
+Claude credential when its file holds them. The fields are left out when they are
+missing, and the v0 `GET /v0/management/auth-files` listing is unchanged. Go v8.0.35
+neither stores nor lists the plan. Go v8.1.19 (`e9b7e9ac`) stores and lists it under
+the same names, so files from either Go version load unchanged
+([#257](https://github.com/zakstak/cliproxy-rs/issues/257)).
+
+These differences from Go v8.1.19 remain:
+
+- Only the profile supplies the plan, as in Claude Code 2.1.337. Go also reads plan
+  fields from the token response when the profile read fails. Here a failed or skipped
+  profile read keeps the saved plan.
+- A value must be an identifier of at most 64 ASCII letters, digits, `_`, `-` or `.`.
+  Otherwise it counts as missing: it is not stored from a profile, and it is not
+  listed from a file.
+- A successful profile read that omits a field removes it from the file, as in Go. A
+  login never keeps the plan of the file it replaces.
+
+The evidence is in
+`crates/cliproxy-internal/tests/providers/reference/claude/plan.md`.
+
 ## Responses tool choice on Claude
 
 A Responses request with `tool_choice: "none"` now reaches Claude with

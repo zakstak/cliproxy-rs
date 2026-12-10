@@ -14,6 +14,10 @@ struct Mock {
     /// with a body that is not JSON.
     token_statuses: Mutex<std::collections::VecDeque<u16>>,
     omit_refresh: bool,
+    /// Extra members of the profile's `organization`, such as the plan fields.
+    profile_plan: Option<Value>,
+    /// Plan fields in the token response's `organization`, which no client reads.
+    token_plan: bool,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
     hold: bool,
@@ -56,6 +60,10 @@ async fn handler(State(mock): State<Arc<Mock>>, request: Request) -> axum::respo
         if !mock.omit_refresh {
             response["refresh_token"] = "fake-rotated".into();
         }
+        if mock.token_plan {
+            response["organization"]["organization_type"] = "claude_enterprise".into();
+            response["organization"]["rate_limit_tier"] = "token_response_tier".into();
+        }
         axum::Json(response).into_response()
     } else if parts.uri.path() == "/profile" {
         if mock.profile_status != 0 {
@@ -65,11 +73,14 @@ async fn handler(State(mock): State<Arc<Mock>>, request: Request) -> axum::respo
             )
                 .into_response();
         }
-        axum::Json(
-            json!({"account":{"uuid":"profile-account", "email":"profile@example.test"},
-            "organization":{"uuid":"profile-org", "name":"Profile Organization"}}),
-        )
-        .into_response()
+        let mut profile = json!({"account":{"uuid":"profile-account", "email":"profile@example.test"},
+            "organization":{"uuid":"profile-org", "name":"Profile Organization"}});
+        if let Some(Value::Object(plan)) = &mock.profile_plan {
+            for (key, value) in plan {
+                profile["organization"][key] = value.clone();
+            }
+        }
+        axum::Json(profile).into_response()
     } else {
         axum::Json(json!({})).into_response()
     }
@@ -170,6 +181,161 @@ async fn missing_rotated_refresh_and_profile_fields_keep_saved_values() {
     assert_eq!(patch.set["refresh_token"], "fake-refresh");
     assert_eq!(patch.set["account_uuid"], "profile-account");
     assert_eq!(patch.set["email"], "profile@example.test");
+}
+
+fn with_plan(organization_type: &str, tier: &str) -> Credential {
+    let mut credential = credential();
+    credential
+        .metadata
+        .insert("organization_type".into(), organization_type.into());
+    credential.metadata.insert("rate_limit_tier".into(), tier.into());
+    credential
+}
+
+fn plan(credential: &Credential) -> (Option<&str>, Option<&str>) {
+    (credential.str("organization_type"), credential.str("rate_limit_tier"))
+}
+
+/// #257: Claude Code reads the plan from the profile's `organization` only. A profile that
+/// reports a new plan without a tier removes the old tier rather than pairing them, and plan
+/// fields in the token response are not a source.
+#[tokio::test]
+async fn refresh_takes_the_plan_from_the_profile_and_drops_a_stale_tier() {
+    let mock = Arc::new(Mock {
+        profile_plan: Some(json!({"organization_type":"claude_pro"})),
+        token_plan: true,
+        ..Default::default()
+    });
+    let oauth = service(mock).await;
+    let mut credential = with_plan("claude_max", "default_claude_max_20x");
+    let patch = oauth
+        .refresh_credential(&credential, &crate::providers::proxy::Proxy::Inherit)
+        .await
+        .unwrap();
+    patch.apply(&mut credential.metadata);
+    assert_eq!(plan(&credential), (Some("claude_pro"), None));
+    assert!(!credential.metadata.contains_key("rate_limit_tier"));
+    assert_eq!(credential.metadata["unknown"], json!({"preserve":true}));
+
+    let mock = Arc::new(Mock {
+        profile_plan: Some(json!({"organization_type":" claude_max ","rate_limit_tier":"default_claude_max_5x"})),
+        ..Default::default()
+    });
+    let oauth = service(mock).await;
+    let patch = oauth
+        .refresh_credential(&credential, &crate::providers::proxy::Proxy::Inherit)
+        .await
+        .unwrap();
+    patch.apply(&mut credential.metadata);
+    assert_eq!(plan(&credential), (Some("claude_max"), Some("default_claude_max_5x")));
+}
+
+/// A failed profile read after a successful rotation says nothing about the plan: the saved
+/// plan stays, and the token response's plan fields are not used in its place.
+#[tokio::test]
+async fn refresh_keeps_the_saved_plan_when_the_profile_read_fails() {
+    let mock = Arc::new(Mock {
+        profile_status: 503,
+        token_plan: true,
+        ..Default::default()
+    });
+    let oauth = service(mock).await;
+    let mut credential = with_plan("claude_max", "default_claude_max_20x");
+    let patch = oauth
+        .refresh_credential(&credential, &crate::providers::proxy::Proxy::Inherit)
+        .await
+        .unwrap();
+    for key in PLAN_KEYS {
+        assert!(!patch.set.contains_key(key) && !patch.remove.iter().any(|k| k == key));
+    }
+    patch.apply(&mut credential.metadata);
+    assert_eq!(credential.str("access_token"), Some("sk-ant-oat-new-fake"));
+    assert_eq!(plan(&credential), (Some("claude_max"), Some("default_claude_max_20x")));
+}
+
+/// A login's plan comes from its profile read, never from the token response.
+#[tokio::test]
+async fn login_exchange_reads_the_plan_from_the_profile() {
+    let mock = Arc::new(Mock {
+        profile_plan: Some(json!({"organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x"})),
+        token_plan: true,
+        ..Default::default()
+    });
+    let patch = service(mock)
+        .await
+        .exchange("fake-code", "fake-state", "fake-verifier")
+        .await
+        .unwrap();
+    assert_eq!(patch.set["organization_type"], "claude_max");
+    assert_eq!(patch.set["rate_limit_tier"], "default_claude_max_5x");
+
+    let mock = Arc::new(Mock {
+        token_plan: true,
+        ..Default::default()
+    });
+    let patch = service(mock)
+        .await
+        .exchange("fake-code", "fake-state", "fake-verifier")
+        .await
+        .unwrap();
+    for key in PLAN_KEYS {
+        assert!(
+            !patch.set.contains_key(key),
+            "{key} must not come from the token response"
+        );
+        assert!(patch.remove.iter().any(|k| k == key));
+    }
+}
+
+/// Identity preparation reads the profile too, and records the plan it reports.
+#[tokio::test]
+async fn identity_preparation_records_the_profile_plan() {
+    let mock = Arc::new(Mock {
+        profile_plan: Some(json!({"organization_type":"claude_team","rate_limit_tier":null})),
+        ..Default::default()
+    });
+    let oauth = service(mock).await;
+    let mut credential = with_plan("claude_max", "default_claude_max_20x");
+    credential.metadata.remove("account_uuid");
+    assert!(needs_identity(&credential));
+    let patch = oauth
+        .prepare(&credential, &crate::providers::proxy::Proxy::Inherit)
+        .await
+        .unwrap();
+    patch.apply(&mut credential.metadata);
+    assert_eq!(credential.str("account_uuid"), Some("profile-account"));
+    assert_eq!(plan(&credential), (Some("claude_team"), None));
+}
+
+#[test]
+fn plan_values_are_short_identifiers() {
+    let long = "a".repeat(64);
+    let accepted = [
+        (json!("claude_max"), "claude_max"),
+        (json!(" default_claude_max_20x\n"), "default_claude_max_20x"),
+        (json!("Tier-1.5"), "Tier-1.5"),
+        (json!(long.clone()), long.as_str()),
+    ];
+    for (raw, want) in &accepted {
+        assert_eq!(plan_value(raw), Some(*want), "{raw}");
+    }
+    let refused = [
+        json!(""),
+        json!("   "),
+        json!(null),
+        json!(123),
+        json!(true),
+        json!(["claude_max"]),
+        json!({"type":"claude_max"}),
+        json!("Max plan"),
+        json!("<b>max</b>"),
+        json!("claude_max\u{0}"),
+        json!("clau\u{e9}de"),
+        json!("a".repeat(65)),
+    ];
+    for raw in &refused {
+        assert_eq!(plan_value(raw), None, "{raw}");
+    }
 }
 
 #[tokio::test]
