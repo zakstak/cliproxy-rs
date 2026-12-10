@@ -207,17 +207,19 @@ on a v8 `api-keys.codex` group or key, and reads the `codex_disable_image_genera
 attribute on a credential that Home dispatches. Each one overrides
 `multimedia.disable-image-generation` for that credential. cliproxy-rs has only the global
 setting ([#247](https://github.com/zakstak/cliproxy-rs/issues/247)). A non-null
-per-credential value stops the config from loading, a reload with one keeps the running
-config, and a Management API write with one is refused. The message names the key and
-the setting. A Codex credential that Home dispatches with a non-blank attribute fails
-with `502 invalid_auth`. A null value loads, because Go reads it as no override. The
-setting is refused on a Claude, xAI or Meta key too; Go v8.1 refuses it there in the v8
-layout. Go v8.0.35 has no per-credential mode: it ignores the key, and its v8 layout
-refuses it on a group as an unsupported group field.
+per-credential value on any API key stops the config from loading, a reload with one
+keeps the running config, and a Management API write with one is refused. The message
+names the key and the setting. A null value on a key, which Go reads as no override,
+still loads from `config.yaml`; the strict field check of a v8 Management API write
+refuses it as an unknown setting, as before. A value on a v8 group is refused even when
+it is null, as before. A Codex credential that Home dispatches with a non-blank
+attribute fails with `502 invalid_auth`. Go v8.0.35 has no per-credential mode: it
+ignores the setting on a key and refuses it on a v8 group as an unsupported group field.
 
 Go added the override so that a key behind an Azure OpenAI endpoint could stop Go from
-adding an `image_generation` tool that the endpoint rejects. cliproxy-rs adds no tool to
-a Codex request, so remove the setting. To keep image-capable and image-incapable
+adding an `image_generation` tool that the endpoint rejects. cliproxy-rs never adds that
+tool to a request a client sends. Only an Images API request, where the client asked for
+an image, is built with it. Remove the setting. To keep image-capable and image-incapable
 credentials apart, give them different model names with `prefix`, `models` aliases or
 `excluded-models`. [NOT-ADOPTED.md](NOT-ADOPTED.md#per-credential-codex-image-generation-mode-247)
 gives the reasons and when the decision would be reconsidered.

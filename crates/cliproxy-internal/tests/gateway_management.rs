@@ -1235,6 +1235,16 @@ async fn management_writes_refuse_a_per_key_image_generation_mode() {
             .put(format!("{base}/v0/management/codex-api-key"))
             .bearer_auth("fake-management-only")
             .json(&json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "disable-image-generation": "chat"}])),
+        // The legacy decoder takes a wrapped list and matches names under Go's case
+        // folding (U+017F folds to `s`), so those spellings are refused too.
+        client
+            .put(format!("{base}/v0/management/codex-api-key"))
+            .bearer_auth("fake-management-only")
+            .json(&json!({"items": [{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "Disable-Image-Generation": true}]})),
+        client
+            .put(format!("{base}/v0/management/codex-api-key"))
+            .bearer_auth("fake-management-only")
+            .json(&json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "di\u{17f}able-image-generation": false}])),
         client
             .put(format!("{base}/v8/management/config/api-keys/codex"))
             .bearer_auth("fake-management-only")
@@ -1264,6 +1274,14 @@ async fn management_writes_refuse_a_per_key_image_generation_mode() {
         assert_eq!(entries.len(), 1, "write {i}");
         assert_eq!(entries[0].api_key, "fake-codex", "write {i}");
     }
+    let r = client
+        .put(format!("{base}/v0/management/codex-api-key"))
+        .bearer_auth("fake-management-only")
+        .json(&json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "disable-image-generation": null}]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "null is Go's inherit and saves");
     server.abort();
 }
 

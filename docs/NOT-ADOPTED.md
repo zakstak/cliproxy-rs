@@ -205,21 +205,28 @@ carries an `image_generation` tool, or a `tool_choice` that names it, is refused
 `true` refusal ([Codex settings](codex/CONTRACT.md#settings)). Go's per-credential
 setting is refused instead of ignored. The config does not load, a reload keeps the
 running config, a Management API write is refused, and a Codex credential that Home
-dispatches with the attribute fails with `502 invalid_auth`. A null value, which Go
-reads as no override, loads.
+dispatches with the attribute fails with `502 invalid_auth`. A null value on a key,
+which Go reads as no override, still loads from `config.yaml`.
 
 **Reason:** the problem Go fixed does not exist in this fork. Go added
 `{"type":"image_generation"}` to every Codex request by default. Azure OpenAI Responses
 endpoints behind `codex-api-key` reject that tool without an
 `x-ms-oai-image-generation-deployment` header, so every request to such a key failed.
-The override turned off that addition for one key. This fork adds no tool to a Codex
-request (#28, [Permitted transformations](codex/CONTRACT.md#permitted-transformations)).
-An image tool reaches a key only when the client sends it. The first-party client sends
-it only when the image feature is on, the sign-in is not on a Free plan, the provider
-can generate images, the model accepts image input, and the provider uses a ChatGPT
-sign-in through the Codex backend or an OpenAI actor authorization header
-(`image_generation_available` in `codex-rs/core/src/tools/spec_plan.rs` at
-`44ccf394573c`). A per-credential mode in
+The override turned off that addition for one key. This fork never adds the tool to a
+request a client sends (#28,
+[Permitted transformations](codex/CONTRACT.md#permitted-transformations)). An
+`image_generation` tool reaches a credential in two cases only: a client puts it in its
+own Responses, Chat Completions or Claude request, or a client calls the Images API and
+the Images adapter builds the tool request for that image
+([Token counts and images](codex/CONTRACT.md#token-counts-and-images)). The pinned
+first-party client never puts the tool in a turn. Its image generation is its own
+`image_gen.imagegen` function tool, which calls the provider's Images API, and it offers
+that tool only on a Codex-backend sign-in that is not on the Free plan, or with an OpenAI
+actor authorization header, for a
+model that accepts image input (`codex-rs/ext/image-generation` and
+`image_generation_available` in `codex-rs/core/src/tools/spec_plan.rs` at
+`44ccf394573c`). Both cases are image requests the client made, which the global mode
+governs. A per-credential mode in
 this fork would not strip the tool. It would have to decide which credential may serve
 a request from the request's body, on native HTTP, native WebSocket, the translated
 route and the Images API. If that check ran after the scheduler picked a credential, the
