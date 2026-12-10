@@ -1232,11 +1232,13 @@ async fn serve(
     let app = heap_trim::layer(app);
     // Go's listener also serves the Redis protocol (usage queue) to management clients;
     // in Home mode it answers "ERR redis usage output disabled in home mode".
+    let drain = cliproxy_internal::gateway::listener::Drain::default();
     let mut server = Box::pin(cliproxy_internal::gateway::listener::serve_with_resp(
         listener,
         app,
         tls,
         Some(management),
+        drain.clone(),
     ));
     let mut home = home;
     // Go `cancelServiceRun`: a Home subscriber that stops on its own (an unsafe drain or
@@ -1263,6 +1265,16 @@ async fn serve(
             Err(anyhow::anyhow!("home subscriber stopped; shutting down"))
         }
     };
+    // Go 73b86c7f `server.shutdown-timeout`, read now as Go reads its live config at
+    // Stop: running work may finish within this budget once the listener closes.
+    // Standalone only. In Home mode, Home's own drain settles its executions while the
+    // server still serves, and the server then closes at once as before, so nothing
+    // runs on that Home could no longer account for.
+    let budget = cliproxy_internal::gateway::listener::shutdown_timeout(&rt.config());
+    if budget.is_some() && home.is_some() {
+        tracing::info!("server.shutdown-timeout does not apply in Home mode; closing at once after Home settles");
+    }
+    let budget = budget.filter(|_| home.is_none());
     // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
     // API requests while Home drains and flushes releases and pprof drains.
     let cleanup = async {
@@ -1274,8 +1286,11 @@ async fn serve(
         }
         pprof.shutdown().await;
         advertiser.shutdown().await;
-        // A Codex refresh holding a credential file's lock writes its tokens first.
-        rt.shutdown_codex_refreshes().await;
+        // A Codex refresh holding a credential file's lock writes its tokens first. With a
+        // drain, after it: a request it lets finish may still need a refresh.
+        if budget.is_none() {
+            rt.shutdown_codex_refreshes().await;
+        }
     };
     tokio::pin!(cleanup);
     if server_done {
@@ -1286,8 +1301,36 @@ async fn serve(
             _ = &mut server => cleanup.await,
         }
     }
-    // Server.Stop closes the HTTP server without draining (http.Server.Close).
+    // Server.Stop closes the HTTP server: by default without draining
+    // (http.Server.Close), with a budget after draining (http.Server.Shutdown).
     drop(server);
+    if let Some(budget) = budget {
+        tracing::info!(
+            "shutdown: letting running requests finish for up to {}s",
+            budget.as_secs()
+        );
+        let drained = tokio::select! {
+            drained = drain.drain(budget) => Some(drained),
+            // A second signal stops waiting.
+            () = shutdown_signal() => None,
+        };
+        match drained {
+            Some(cliproxy_internal::gateway::listener::Drained::Finished) => {
+                tracing::info!("shutdown: running requests finished");
+            }
+            Some(cliproxy_internal::gateway::listener::Drained::Closed { open }) => {
+                tracing::warn!(
+                    "shutdown: {}s passed; closing {open} connections still running",
+                    budget.as_secs()
+                );
+            }
+            None => {
+                tracing::warn!("shutdown: second signal; closing running requests now");
+                drain.close().await;
+            }
+        }
+        rt.shutdown_codex_refreshes().await;
+    }
     // What the history recorder accepted is written before the process exits.
     if let Some(history) = rt.usage_queue().history()
         && !history.flush(std::time::Duration::from_secs(5)).await
@@ -1644,6 +1687,69 @@ mod tests {
         let _ = stop.send(());
         server.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shutdown sequence with and without `server.shutdown-timeout`. With it, the
+    /// drain closes an idle Responses WebSocket with 1012 (service restart) before
+    /// `serve` returns. Without it (the default), `serve` returns without touching the
+    /// socket, as before.
+    #[tokio::test]
+    async fn shutdown_drains_only_with_a_timeout() {
+        use futures_util::StreamExt;
+        for (timeout, drained) in [(5, true), (0, false)] {
+            let dir = std::env::temp_dir().join(format!("cpa-drain-{timeout}-{}", std::process::id()));
+            let auth = dir.join("auth");
+            std::fs::create_dir_all(&auth).unwrap();
+            let path = dir.join("config.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "host: 127.0.0.1\nport: 0\nauth-dir: '{}'\nserver:\n  shutdown-timeout: {timeout}\n",
+                    auth.display()
+                ),
+            )
+            .unwrap();
+            let config = Config::load(&path).unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (listening, listener) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve(
+                config,
+                path,
+                "fake-tui-password".into(),
+                true,
+                None,
+                async {
+                    let _ = stopped.await;
+                },
+                Some(listening),
+            ));
+            let (addr, _) = listener.await.unwrap();
+            // No client key: loopback clients are admitted.
+            let mut socket = wreq::Client::new()
+                .websocket(format!("ws://{addr}/v1/responses"))
+                .send()
+                .await
+                .unwrap()
+                .into_websocket()
+                .await
+                .unwrap();
+            let _ = stop.send(());
+            tokio::time::timeout(std::time::Duration::from_secs(20), server)
+                .await
+                .expect("serve returns")
+                .unwrap()
+                .unwrap();
+            let next = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next()).await;
+            match next {
+                Ok(Some(Ok(wreq::ws::message::Message::Close(Some(frame))))) => {
+                    assert!(drained, "closed without a drain");
+                    assert_eq!(u16::from(frame.code), 1012);
+                }
+                Err(_) => assert!(!drained, "the drain left the socket open"),
+                other => panic!("{timeout}: {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Go `TestSIWCManagementRouteAccessControl`: the v8 SIWC bind route answers its

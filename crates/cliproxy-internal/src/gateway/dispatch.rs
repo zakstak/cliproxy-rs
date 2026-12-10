@@ -796,8 +796,9 @@ pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &T
 /// after the rendered response handed what follows the stream's end (a `[DONE]`, say)
 /// to the connection, or when the client left.
 // ponytail: an HTTP count ends once hyper took the whole body, which may still sit in
-// the connection's write buffer. Counting to transport completion needs the listener's
-// per-connection tracking that the shutdown drain (#251) adds.
+// the connection's write buffer. The shutdown drain does not use these counts: it waits
+// for the listener's connections (`crate::gateway::listener::Drain`). Counting to
+// transport completion here needs a per-connection flush signal from the listener.
 struct InFlightStream {
     inner: ExecStream,
     _in_flight: crate::runtime::in_flight::Scope,

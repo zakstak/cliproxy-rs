@@ -442,7 +442,8 @@ consumes nothing. The view holds no request data, keys, account identifiers or c
 addresses. A request counts from dispatch, before credential selection, through every
 retry, until the server has handed its whole streamed response to the client
 connection, or until the client leaves. Over HTTP the last bytes may still be in the
-connection's write buffer then. A response that is not streamed counts until it is
+connection's write buffer then. The [shutdown drain](#shutdown-drain) does not use
+these counts: it waits for the connections themselves. A response that is not streamed counts until it is
 ready. Codex Alpha Search and Realtime calls are not
 counted, as in Go. Home mode serves no Management API, and the counts stay empty
 there because Home's execution registry tracks its executions.
@@ -459,6 +460,53 @@ These details differ from Go:
   before upstream starts it, or from an automatic successor upstream starts, until
   the event that ends it has gone out to the client. A frame the proxy answers itself, such as an
   unsupported frame type, counts until its error event goes out.
+
+## Shutdown drain
+
+[#251](https://github.com/zakstak/cliproxy-rs/issues/251) adds `server.shutdown-timeout`
+(legacy top-level `shutdown-timeout`), which Go added after v8.0.35 (CLIProxyAPI
+73b86c7f). It is a number of whole seconds. `0`, a negative value or no setting keeps
+the default: shutdown closes the server at once, as before. A positive value lets
+running work finish within that time after the listener closes, and then closes what
+is still running. The value is read at shutdown, so a reloaded config applies.
+
+During the drain:
+
+- The listener accepts no new connection. An idle keep-alive connection closes at once,
+  and so does a connection still in its TLS handshake or before its first byte.
+- A running HTTP request finishes. The drain waits until hyper has written the whole
+  response to the connection and flushed it to the socket, not only until the handler
+  returned. An HTTP/1.1 connection closes after its request. An HTTP/2 connection sends
+  GOAWAY and closes after its open streams. A retry inside the request, a streamed
+  video download and every other response count the same way. A client that leaves
+  ends its request as it does at any other time.
+- An idle Responses WebSocket closes at once with 1012 (service restart), the close that
+  tells a client to reconnect and replay. A connection whose turn runs gets the whole
+  reply first and then 1012. A frame the client sent meanwhile is not sent upstream.
+- A `codex.response-steering` connection closes with 1012 once its duplex stream serves
+  nothing, by the executor's own account of what runs. This includes a response whose
+  ending the proxy withheld from the client. Until then, a steer for a response that
+  runs still goes upstream. A new `response.create` is held back, never sent, and no
+  later frame is read.
+- When the time is up, connections and HTTP/2 streams close mid-response, which cancels
+  their upstream requests as a client that leaves does. Each Responses WebSocket cancels
+  its turn the same way and closes with 1012. The server waits at most five more
+  seconds for those sockets to close.
+- A second SIGINT or SIGTERM closes everything at once.
+- A Codex token refresh that a running request starts is still written: the refresh
+  shutdown ("Shutdown and Codex token refreshes" under
+  [Deliberate differences](#deliberate-differences)) runs after the drain, so the
+  drain's time adds to it.
+
+These details differ from Go:
+
+- Go drains HTTP requests only. Its WebSockets end with the process, without a close
+  frame. cliproxy-rs drains Responses WebSocket turns as described above. Realtime
+  sockets and Redis protocol (RESP) connections are not drained, as in Go: they stay
+  open during the drain and end with the process.
+- Standalone only. In Home mode the setting is ignored, and the server logs that.
+  Home's own drain settles its executions while the server still serves, and the server
+  then closes at once, as before. Go drains in Home mode too.
 
 ## Compatibility policy
 

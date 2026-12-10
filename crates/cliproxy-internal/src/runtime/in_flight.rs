@@ -27,6 +27,9 @@ struct Open {
     delivering: usize,
     /// The provider of the credential selected last; `None` before selection.
     provider: Option<String>,
+    /// Whether the request runs ([`Open::settle`]), for [`Handle::idle`]. Closing the
+    /// request drops it, which also ends a wait.
+    running: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -67,6 +70,7 @@ impl InFlight {
                 serving: true,
                 delivering: 0,
                 provider: None,
+                running: tokio::sync::watch::Sender::new(true),
             },
         );
         Scope(Handle {
@@ -105,6 +109,7 @@ impl Open {
         let running = self.serving || self.delivering > 0;
         if self.started.is_some() != running {
             self.started = running.then(SystemTime::now);
+            self.running.send_replace(running);
         }
     }
 }
@@ -123,6 +128,25 @@ impl Handle {
     pub(crate) fn delivering(&self) -> Delivering {
         self.update(|open| open.delivering += 1);
         Delivering(self.clone())
+    }
+
+    /// Resolves once the request does not run: its stream serves nothing and no reply
+    /// is being written ([`Handle::delivering`]), or the request closed. A shutdown
+    /// drain closes a Codex response-steering connection then
+    /// (`crate::gateway::websocket`): the stream's executor reports what it serves, and
+    /// the connection takes the next item only after it wrote the last one.
+    pub(crate) async fn idle(&self) {
+        let Some(mut running) = self
+            .tracker
+            .state()
+            .open
+            .get(&self.id)
+            .map(|open| open.running.subscribe())
+        else {
+            return;
+        };
+        // An error means the request closed.
+        let _ = running.wait_for(|running| !running).await;
     }
 
     /// Attributes the request to `provider`, the provider of the credential it selected.
@@ -251,5 +275,45 @@ mod tests {
         assert_eq!(tracker.snapshot(), Snapshot::default());
         drop(steering);
         assert_eq!(tracker.snapshot(), Snapshot::default());
+    }
+
+    /// `idle` waits while the request runs, a reply being written included, and
+    /// resolves when nothing runs or the request closes.
+    #[tokio::test]
+    async fn idle_waits_for_the_request_to_stop_running() {
+        use futures_util::FutureExt;
+        let tracker = Arc::new(InFlight::default());
+        let scope = tracker.begin();
+        let handle = scope.handle();
+        assert!(handle.idle().now_or_never().is_none(), "a new request runs");
+
+        let idle = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.idle().await }
+        });
+        let delivering = handle.delivering();
+        handle.running(false);
+        tokio::task::yield_now().await;
+        assert!(!idle.is_finished(), "a reply is still being written");
+        drop(delivering);
+        tokio::time::timeout(std::time::Duration::from_secs(5), idle)
+            .await
+            .expect("the request stopped running")
+            .unwrap();
+        assert!(handle.idle().now_or_never().is_some());
+
+        handle.running(true);
+        let idle = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.idle().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!idle.is_finished());
+        drop(scope);
+        tokio::time::timeout(std::time::Duration::from_secs(5), idle)
+            .await
+            .expect("the request closed")
+            .unwrap();
+        assert!(handle.idle().now_or_never().is_some(), "a closed request is idle");
     }
 }
