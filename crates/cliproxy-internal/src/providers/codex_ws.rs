@@ -1962,8 +1962,11 @@ pub(super) fn reading(text: &str, event: Option<&crate::providers::codex_event::
     } else {
         None
     };
+    // Only a frame the pinned reader maps as a wrapped error advises (#245); a status the
+    // wrapped struct refuses leaves the frame to the `error` branch, which reads none.
+    let advises = matches!(wrapped, Some(Wrapped::Status(_) | Wrapped::Retryable(Some(_))));
     let status_frame = |view: &str| {
-        let advice = crate::providers::codex_retry::wrapped(text);
+        let advice = advises.then(|| crate::providers::codex_retry::wrapped(text)).flatten();
         status_frame_error(view, text, advice, cooling).map(|error| Reading::Failure { error, body: None })
     };
     // The event as received: `response::received_failure` takes the pinned reader's view

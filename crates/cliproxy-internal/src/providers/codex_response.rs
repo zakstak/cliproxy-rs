@@ -2107,6 +2107,10 @@ mod retry_advice_tests {
             let error = ws(frame);
             assert_eq!((error.status, error.scope, error.retry_after), expected, "{frame}");
         }
+        // A status the wrapped struct cannot read leaves the frame to the `error` branch,
+        // which reads no advice, even where a terminal code still fails the turn.
+        let unwrapped = r#"{"type":"error","status":"404","error":{"code":"model_not_found","message":"m","headers":{"retry-after":"30"}},"headers":{"retry-after":"12"}}"#;
+        assert_eq!(ws(unwrapped).retry_after, None);
     }
 
     /// A refused upgrade advises with its handshake's `Retry-After`, 426 included.
