@@ -130,10 +130,15 @@ impl Drop for Env {
     }
 }
 
-fn config(dir: &Path, [catalog, codex]: [&str; 2]) -> cliproxy_internal::config::Config {
+fn config(dir: &Path, sources: [&str; 2]) -> cliproxy_internal::config::Config {
+    config_with(dir, sources, "")
+}
+
+/// [`config`] with `extra` YAML appended.
+fn config_with(dir: &Path, [catalog, codex]: [&str; 2], extra: &str) -> cliproxy_internal::config::Config {
     let hash = bcrypt::hash(MANAGEMENT_KEY, 4).unwrap();
     let mut yaml = format!(
-        "api-keys:\n  - {CLIENT_KEY}\nmanagement:\n  secret-key: '{hash}'\nauth-dir: '{}'\n",
+        "api-keys:\n  - {CLIENT_KEY}\nmanagement:\n  secret-key: '{hash}'\nauth-dir: '{}'\n{extra}",
         dir.join("auth").display()
     );
     if !catalog.is_empty() || !codex.is_empty() {
@@ -768,4 +773,153 @@ async fn fallback_after_commit_starts_a_new_read() {
         Outcome::Failed("model catalog source changed during refresh")
     );
     assert!(matches!(new.await.catalog.outcome, Outcome::Refreshed { .. }));
+}
+
+/// A local forward proxy in front of `mock`: it records each request target (the
+/// absolute URL a client sends a proxy) and answers from `mock` by the last path
+/// segment, so a synthetic `.invalid` host is never resolved or dialled.
+async fn forward_proxy(mock: Arc<Mock>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record = seen.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let target = request.uri().to_string();
+        record.lock().unwrap().push(target.clone());
+        let name = target.rsplit('/').next().unwrap_or_default().to_owned();
+        serve_catalog(State(mock.clone()), UrlPath(name))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, seen)
+}
+
+/// Issue #253 (Go CLIProxyAPI `63b80cfd`): the configured `proxy-url` carries every
+/// remote catalog read, automatic and on demand, started or not; a reload that changes
+/// only the proxy reads again through the new one; `direct` reads the source itself; an
+/// unusable proxy fails remote reads without a request, answers 502 and keeps the last
+/// valid catalogs; a local file is still read. Every source is a synthetic `.invalid`
+/// host behind the local proxy, a loopback mock or a local file.
+#[tokio::test]
+async fn configured_proxy_carries_automatic_and_on_demand_reads() {
+    let _serial = SERIAL.lock().await;
+    let (direct, base) = mock().await;
+    let (proxied, _) = mock().await;
+    let (proxy, seen) = forward_proxy(proxied.clone()).await;
+    let targets = || seen.lock().unwrap().clone();
+    let synthetic = [
+        "http://catalog.invalid/models.json",
+        "http://catalog.invalid/codex.json",
+    ];
+    let env = start_env("proxy", synthetic, false, &["c.json"]).await;
+    // The top-level spelling Go writes.
+    assert!(
+        env.rt
+            .publish_config(config_with(&env.dir, synthetic, &format!("proxy-url: '{proxy}'\n")))
+    );
+
+    // Not started: an on-demand read falls back to the config, its proxy included.
+    let (status, body, text) = refresh(&env, ROUTES[0]).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        body["sources"],
+        json!({"catalog": synthetic[0], "codex-catalog": synthetic[1]})
+    );
+    let mut first = targets();
+    first.sort();
+    assert_eq!(first, [synthetic[1], synthetic[0]]);
+
+    // Started: the automatic reads, then an on-demand one, all through the proxy.
+    cliproxy_internal::gateway::model_updater::start(&env.rt, false);
+    until("the proxied startup reads", || seen.lock().unwrap().len() == 4).await;
+    proxied.set_general(200, with_models(&[("claude", "claude-proxy-253")]));
+    let (status, body, text) = refresh(&env, ROUTES[1]).await;
+    assert_eq!(
+        (status, &body["changed_providers"]),
+        (200, &json!(["claude"])),
+        "{text}"
+    );
+    assert!(pinned().lookup("claude-proxy-253").is_some());
+    assert_eq!(targets().len(), 6);
+    assert!(
+        targets().iter().all(|t| synthetic.contains(&t.as_str())),
+        "{:?}",
+        targets()
+    );
+
+    // `direct` (in the `requests` section): loopback sources are read themselves.
+    let local = [format!("{base}/models.json"), format!("{base}/codex.json")];
+    let local = [local[0].as_str(), local[1].as_str()];
+    assert!(
+        env.rt
+            .publish_config(config_with(&env.dir, local, "requests:\n  proxy-url: direct\n"))
+    );
+    until("the direct reads after the reload", || direct.hits() == (1, 1)).await;
+    let (status, _, text) = refresh(&env, ROUTES[0]).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(direct.hits(), (2, 2));
+    assert!(pinned().lookup("claude-proxy-253").is_none());
+    assert_eq!(targets().len(), 6, "a direct read used the proxy");
+
+    // Only the proxy changes: both loops read again at once, through the proxy.
+    assert!(
+        env.rt
+            .publish_config(config_with(&env.dir, local, &format!("proxy-url: '{proxy}'\n")))
+    );
+    until("the reads after a proxy-only reload", || {
+        seen.lock().unwrap().len() == 8
+    })
+    .await;
+    let mut reread = targets()[6..].to_vec();
+    reread.sort();
+    assert_eq!(reread, [local[1], local[0]]);
+    assert_eq!(direct.hits(), (2, 2), "a proxied read went direct");
+
+    // An unusable proxy: nothing is sent, 502, and the last valid catalogs stay.
+    proxied.set_codex(200, codex_variant(7));
+    let (status, _, text) = refresh(&env, ROUTES[0]).await;
+    assert_eq!(status, 200, "{text}");
+    let generation = catalog_generation();
+    let codex = cliproxy_internal::protocol::codex_catalog::snapshot().0;
+    assert_eq!(codex.as_slice(), codex_variant(7).as_slice());
+    let invalid = "proxy-url: 'ftp://catalog-user:secret-253@127.0.0.1:21'\n";
+    assert!(env.rt.publish_config(config_with(&env.dir, local, invalid)));
+    let (status, body, text) = refresh(&env, ROUTES[1]).await;
+    assert_eq!(status, 502, "{text}");
+    for (name, source) in [("catalog", local[0]), ("codex-catalog", local[1])] {
+        assert_eq!(
+            body["catalogs"][name],
+            json!({"source": source, "refreshed": false, "error": "no valid model catalog source"})
+        );
+    }
+    assert!(!text.contains("secret-253") && !text.contains("catalog-user"), "{text}");
+    assert_eq!(
+        (direct.hits(), targets().len()),
+        ((2, 2), 10),
+        "an unusable proxy sent a read"
+    );
+    assert_eq!(catalog_generation(), generation);
+    assert_eq!(cliproxy_internal::protocol::codex_catalog::snapshot().0, codex);
+
+    // A local file ignores the unusable proxy; the remote Codex source still fails.
+    let file = env.dir.join("models.json");
+    std::fs::write(&file, with_models(&[("claude", "claude-file-253")])).unwrap();
+    let path = file.to_str().unwrap();
+    assert!(env.rt.publish_config(config_with(&env.dir, [path, local[1]], invalid)));
+    until("the file read after the reload", || {
+        pinned().lookup("claude-file-253").is_some()
+    })
+    .await;
+    std::fs::write(&file, EMBEDDED).unwrap();
+    let (status, body, text) = refresh(&env, ROUTES[0]).await;
+    assert_eq!(status, 502, "{text}");
+    assert_eq!(
+        body["catalogs"]["catalog"],
+        json!({"source": path, "refreshed": true, "changed_providers": ["claude"]})
+    );
+    assert_eq!(body["catalogs"]["codex-catalog"]["refreshed"], json!(false));
+    assert!(pinned().lookup("claude-file-253").is_none());
+    assert_eq!((direct.hits(), targets().len()), ((2, 2), 10));
+
+    assert!(env.rt.publish_config(env.config(local)));
+    restore(&env, &direct).await;
 }
