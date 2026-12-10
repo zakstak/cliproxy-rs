@@ -34,8 +34,12 @@ async fn server_with(
     let dir = std::env::temp_dir().join(format!("cpa-resp-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.yaml");
-    let yaml = "observability:\n  usage:\n    usage-statistics-enabled: true\n";
-    std::fs::write(&path, yaml).unwrap();
+    // A private auth-dir, never the default `~/.cli-proxy-api`.
+    let yaml = format!(
+        "auth-dir: {}\nobservability:\n  usage:\n    usage-statistics-enabled: true\n",
+        dir.join("auth").display()
+    );
+    std::fs::write(&path, &yaml).unwrap();
     let executors = Executors {
         claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
         codex: Default::default(),
@@ -43,7 +47,7 @@ async fn server_with(
         xai: Default::default(),
     };
     let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
-        Config::parse(yaml).unwrap(),
+        Config::parse(&yaml).unwrap(),
         credentials,
         executors,
     ));
@@ -285,6 +289,24 @@ async fn auth_and_pop_contracts() {
     assert_eq!(line(&mut conn).await, "-ERR value is not an integer or out of range");
     command(&mut conn, &["GET", "k"]).await;
     assert_eq!(line(&mut conn).await, "-ERR unknown command 'get'");
+}
+
+/// Commands before `AUTH` carry no key and never ban the address; Go counts each one
+/// (docs/DIFFERENCES-FROM-GO.md "Management ban counting").
+#[tokio::test]
+async fn commands_before_auth_never_ban() {
+    let s = server(Some(PASSWORD)).await;
+    let mut conn = connect(s.addr).await;
+    for _ in 0..6 {
+        command(&mut conn, &["LPOP", "usage"]).await;
+        assert_eq!(line(&mut conn).await, "-NOAUTH Authentication required.");
+    }
+    command(&mut conn, &["AUTH"]).await;
+    assert_eq!(
+        line(&mut conn).await,
+        "-ERR wrong number of arguments for 'auth' command"
+    );
+    auth(&mut conn).await;
 }
 
 /// Go `TestAcceptMuxNotBlockedByIdleConnection`: a client that never sends a byte

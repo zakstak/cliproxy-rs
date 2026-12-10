@@ -2272,3 +2272,56 @@ fn a_withheld_failure_is_never_rendered() {
     big.delivery = withheld(r#"{"type":"error","status":413}"#);
     assert!(super::close_code(&super::Failure::from_exec(&big)).is_none());
 }
+
+/// With no client keys, each send rechecks the connection as a new upgrade would be
+/// checked: a remote connection admitted while `access.allow-open-access` was on stops
+/// at its next send once the operator turns it off, and a local one keeps going.
+#[tokio::test]
+async fn a_keyless_connection_follows_the_open_access_setting() {
+    let dir = std::env::temp_dir().join(format!("cpa-ws-open-access-{}", uuid::Uuid::new_v4()));
+    let config = |open: bool| {
+        Config::parse(&format!(
+            "auth-dir: {}\naccess:\n  allow-open-access: {open}\n",
+            dir.join("auth").display()
+        ))
+        .unwrap()
+    };
+    let executors = Executors {
+        claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: Default::default(),
+        meta: Default::default(),
+        xai: Default::default(),
+    };
+    let rt = Arc::new(crate::gateway::testing::runtime(config(true), vec![], executors));
+    let caller = crate::execution::Caller {
+        principal: String::new(),
+        source: "",
+        provider: String::new(),
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("host", "127.0.0.1:8317".parse().unwrap());
+    let uri = axum::http::Uri::from_static("/v1/responses");
+    let authority = |peer: &str| {
+        super::ClientAuthority::new(
+            &rt,
+            &caller,
+            super::Upgrade {
+                peer: Some(peer.parse().unwrap()),
+                headers: &headers,
+                uri: &uri,
+            },
+            String::new(),
+        )
+    };
+    let (remote, local) = (authority("203.0.113.5:40000"), authority("127.0.0.1:40000"));
+    assert!(remote.refusal().is_none(), "open access admits the remote connection");
+    assert!(rt.publish_config(config(false)));
+    let refusal = remote.refusal().expect("local-only again");
+    assert!(
+        refusal.message.contains("only clients on this machine"),
+        "{}",
+        refusal.message
+    );
+    assert!(local.refusal().is_none(), "a local connection is unaffected");
+    let _ = std::fs::remove_dir_all(&dir);
+}

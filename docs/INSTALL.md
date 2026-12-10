@@ -64,6 +64,7 @@ Inside the container the config is `/data/config.yaml`. In that config:
 
 - Set `server.host` to `""` or `0.0.0.0` so the server listens on the container's interface.
 - Set `oauth.auth-dir` to `/data/auth` so credentials persist in the mounted volume.
+- Set `access.api-keys`. Requests reach the container from Docker's bridge network, never from a loopback address, so a container with no client keys answers every proxy request with `403` ("no client keys are configured, so only clients on this machine may use the proxy"). If you want a keyless container anyway, set `access.allow-open-access: true` and publish the port on `127.0.0.1` only. A Go CLIProxyAPI container with no keys serves everyone who can reach it.
 - Set `management.allow-remote: true` if you want the dashboard. Docker forwards the published port from its bridge network, so even requests from your own machine reach the server from a non-local address, and with `allow-remote: false` the management API refuses them ("remote management disabled"). Publishing the port on `127.0.0.1` as above still keeps other machines out. The Go server behaves the same way in a container.
 
 The image declares no `VOLUME`. Mount a host directory or named volume at `/data` to keep configuration and credentials when you replace the container.
@@ -179,9 +180,10 @@ The server reloads `config.yaml` and the credential directory when they change. 
 
 ## Running it safely
 
-- Set `access.api-keys`. With an empty list, anyone who can reach the proxy can use its accounts.
+- Set `access.api-keys`. With an empty list, the proxy serves only programs on this computer and refuses browser requests from websites. A tunnel or reverse proxy on the same machine that adds `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `CF-Connecting-IP` counts as another machine, so it is refused too. One that adds none of them, such as an SSH port forward, looks local: anyone who can use it can use the proxy. `access.allow-open-access: true` turns this check off, and then anyone who can reach the proxy can use its accounts. The server logs which of the two applies at start.
+- For a deliberate remote deployment (another machine, a container, a tunnel or a reverse proxy), set `access.api-keys` rather than `access.allow-open-access`. Clients then send the key, from any address, and other websites can read answers only to requests that carry a key. Add `management.allow-remote: true` with a strong `management.secret-key` for the dashboard, and `server.trusted-proxies` for a local tunnel or reverse proxy.
 - Keep `server.host: "127.0.0.1"` for local use. An empty host listens on every interface. For another machine, use an [SSH tunnel or private network](MULTI-ACCOUNT.md#reach-the-proxy-from-other-machines). An SSH tunnel from your computer is `ssh -L 8317:127.0.0.1:8317 you@server`.
-- Set `management.secret-key` or `MANAGEMENT_PASSWORD` to enable management. Keep the management key separate from client keys. `management.allow-remote` defaults to `false`.
+- Set `management.secret-key` or `MANAGEMENT_PASSWORD` to enable management. Keep the management key separate from client keys. `management.allow-remote` defaults to `false`. Five wrong keys from one address block that address for 30 minutes. A request with no key does not count, and a browser request from another website is refused before its key is checked, so a web page cannot block your dashboard.
 - Behind a local reverse proxy or tunnel, set `server.trusted-proxies` to its addresses, for example `[127.0.0.1, "::1"]`, and restart. Otherwise forwarded requests appear local: remote-management restrictions cannot distinguish them, and failed management logins share one address's lockout.
 - Use HTTPS or an encrypted tunnel for network access. The proxy supports `server.tls` for direct HTTPS.
 - Protect `config.yaml`, credential files, backups, and request logs. Account files contain usable tokens. A copied credential directory still refers to the same accounts and can rotate their refresh tokens.

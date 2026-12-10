@@ -663,8 +663,9 @@ the current config. A key removed from `api-keys` stops the next send, and the
 connection never acts as another accepted key it also presents. A refused frame reaches
 no upstream, and the client gets a 401 `error` event that names no key; at admission the
 connection stays open, and a refusal at the write itself ends the turn or the steering
-stream with that event. With no client keys configured, access is open, as for a new
-connection. Client keys are proxy access control, not a Codex payload rule: the frame
+stream with that event. With no client keys configured, the connection is checked as a
+new one would be: open, or, in the keyless local-only mode, refused unless the upgrade
+came from this machine ([DIFFERENCES-FROM-GO.md](../DIFFERENCES-FROM-GO.md#keyless-proxy-and-browser-requests)). Client keys are proxy access control, not a Codex payload rule: the frame
 itself is never changed.
 
 ### Requests

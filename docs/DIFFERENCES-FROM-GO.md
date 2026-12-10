@@ -86,6 +86,67 @@ host. Unrelated peers can no longer use that entry to supply a forwarded client
 address. Explicit CIDR entries keep their configured network boundaries; use an
 explicit CIDR when a range is intended.
 
+## Keyless proxy and browser requests
+
+These changes ([#234](https://github.com/zakstak/cliproxy-rs/issues/234)) port
+upstream cliproxy-rs
+[#277](https://github.com/vayungodara/cliproxy-rs/commit/11aea46d). Configs with
+client keys keep Go's client-route behaviour.
+
+- Keyless proxy: with an empty `access.api-keys`, Go serves every client that
+  reaches the port. cliproxy-rs serves local clients only. It answers `403` with
+  a gin-style `{"error": ...}` body in three cases:
+  - `no client keys are configured, so only clients on this machine may use the proxy`:
+    the peer is not a loopback address (127.0.0.0/8, `::1` or IPv4-mapped
+    loopback), or it sends `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or
+    `CF-Connecting-IP`. A tunnel or reverse proxy on the same machine that adds one
+    of these headers therefore counts as another machine. One that adds none, such
+    as an SSH port forward or a plain TCP relay, cannot be told apart from a local
+    client: anyone who can use it can use the proxy.
+  - `no client keys are configured, so only requests addressed to localhost or a loopback address are served`:
+    the `Host` (or HTTP/2 authority) is not `localhost`, a `.localhost` name or a
+    loopback IP literal. No DNS lookup decides this, so a web page on a domain
+    that resolves to 127.0.0.1 is refused.
+  - `no client keys are configured, so requests from other websites are refused`:
+    `Sec-Fetch-Site` is `cross-site` or `same-site`, or `Origin` is not http(s)
+    on `localhost`, a `.localhost` name or a loopback address. `Origin: null`
+    and app schemes such as `app://` count as other websites, and a local web
+    app on another port counts as another site.
+
+  The rule covers every route behind client auth: the API routes, the Responses
+  WebSocket and the Realtime routes. The Realtime routes that use OpenAI's error
+  envelope answer `403` with `type` `invalid_request_error` and `code`
+  `client_access_refused`. A Realtime client secret minted by an admitted client
+  is a credential and is accepted as before. An open Responses WebSocket is
+  checked again before each send, as a new connection would be: a remote
+  connection stops once the proxy becomes local-only. `/healthz`, `/` and the
+  OAuth callbacks are not behind client auth and are unchanged. A Docker
+  container sees requests from its bridge gateway, so a keyless container refuses
+  them all. Home mode is unchanged, since Home checks each request's key.
+- `access.allow-open-access: true` restores Go's open keyless proxy, including
+  `Access-Control-Allow-Origin: *`. It changes nothing while `access.api-keys`
+  has a key. Changes apply on reload, without a restart. Go starts with the
+  setting in the file and ignores it; a config edit through Go's v8 Management
+  API moves it into a comment, so the proxy is local-only again when you return
+  to cliproxy-rs.
+- CORS: Go answers every response with `Access-Control-Allow-Origin: *`.
+  cliproxy-rs sends no CORS headers on `/v0/management` and `/v8/management`
+  responses, including preflights. In the keyless local-only mode it echoes a
+  loopback `Origin` (with `Vary: Origin`) only on requests it serves, and sends no
+  CORS headers otherwise. With client keys or `access.allow-open-access: true`,
+  other routes send Go's headers. Every `OPTIONS` request still ends with `204`
+  before routing, as in Go.
+- Management requests from other websites: management routes answer `403`
+  (`{"error":"management requests from another website are refused"}`) before
+  authentication when the browser's `Sec-Fetch-Site` is `cross-site` or
+  `same-site`. When that header is absent, they answer the same when `Origin`
+  does not name the request's own `Host` or first `X-Forwarded-Host`. A request
+  without either header, such as one from curl, a script or the TUI, is checked as
+  before. These refusals never count towards the ban. Go accepts such requests.
+- Management ban counting: only a wrong key counts towards the five failures that
+  ban an address for 30 minutes. Go also counts a request with no key, on HTTP
+  routes and for RESP commands sent before `AUTH`.
+
 ## Compatibility policy
 
 This fork keeps four built-in upstreams: Claude (`claude`), Codex (`codex`), Grok (`xai`) and Muse (`meta`). Functional behaviour is the contract: supported clients, configs and credential files keep working, and provider documentation, first-party clients and verified wire behaviour decide provider behaviour. Go CLIProxyAPI is a source, not an oracle. Go-compatible behaviour stays where a real client, an operator's config or a saved credential needs it, and historical regression inputs retain their original provenance. Active tests specify expected behavior independently. Go parser quirks and Go's exact wire output are not requirements on their own, and no Go comparison or benchmark gates a change ([#45](https://github.com/zakstak/cliproxy-rs/issues/45)). Codex follows its own [contract](codex/CONTRACT.md). A difference that an operator moving from Go would notice is listed on this page.
