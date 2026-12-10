@@ -58,6 +58,113 @@ sentence in the GPT-6 token-count test counts as 24 `cl100k_base` tokens and 16
 `o200k_base` tokens. Other models, including names like `gpt-60`,
 keep their current encoding.
 
+## Retained model catalog refresh
+
+[#235](https://github.com/zakstak/cliproxy-rs/issues/235) and
+[#236](https://github.com/zakstak/cliproxy-rs/issues/236) reconcile the embedded
+catalogs with first-party sources read on 2026-12-09. The embedded catalogs apply
+until a remote catalog is read, and with `--local-model` or the `embed` source.
+
+Codex plan sections in `models.json`:
+
+- `codex-free` no longer lists `gpt-6.1-terra` or `gpt-5.5`. `codex-team` and
+  `codex-plus` no longer list `gpt-5.5`. OpenAI's
+  [plan availability](https://learn.chatgpt.com/docs/pricing) lists GPT-6.1 Terra for
+  Plus, Pro, Business, Enterprise and Edu, and only GPT-6 Luna for Free and Go. The
+  [Codex models page](https://learn.chatgpt.com/docs/models) retires GPT-5.5 for
+  ChatGPT sign-in on 2026-10-14 and keeps it for the API. Codex refused both models
+  on ChatGPT logins with `model_not_found` (CLIProxyAPI issues #8012 and #7035). The
+  first-party client catalog still lists both for these plans, but the client treats
+  that list as a catalog, not an entitlement. Go v8.1.19 removes Terra from its Free
+  section too, and removes GPT-5.5 from every section.
+- No ChatGPT (Codex OAuth) login registers `gpt-5.5`, whatever its plan or a remote
+  catalog lists, because OpenAI retired it for ChatGPT sign-in on every plan. Codex
+  API keys keep it: `codex-pro` still lists it, because API keys use that section as
+  well, and an API key's configured `models` list can still name it. Go v8.1.19 drops
+  it for API keys too.
+- Every Codex entry takes its `description` and its `context_length` (the default
+  `context_window`) from openai/codex `codex-rs/models-manager/models.json` at
+  [`5e9ddf4a6a1a`](https://github.com/openai/codex/blob/5e9ddf4a6a1ae632655ad8ea50880295e08f85bf/codex-rs/models-manager/models.json),
+  unchanged since `6c0cee502d21`. GPT-6.1 Sol changes from 272,000 to 500,000 tokens,
+  which the Codex models page confirms. The GPT-5.6 entries change from 372,000
+  (Free, Team, Plus) or 921,000 (Pro) to 272,000 tokens. `codex-auto-review` gains the
+  `max` effort that catalog lists. These values change model listings only.
+- Unchanged: display names; `max_completion_tokens`, which the first-party catalog
+  does not state; and `ultra`, which only the GPT-6.2 entries carry, as before. OpenAI
+  removed GPT-5.6 Sol and Terra from the picker on 2026-12-02 and moves their threads
+  from 2026-12-23; they stay listed until a source shows that Codex refuses them.
+  GPT-5.6 Terra, GPT-5.6 Luna and Codex Auto Review stay in `codex-free`, because no
+  refusal is recorded for them.
+- A ChatGPT Go login (`plan_type` `go`) now registers the `codex-free` section, as a
+  Free login does, instead of `codex-team`. Go CLIProxyAPI maps `go` to its Team
+  section, which lists Plus-tier models such as GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1
+  Terra. OpenAI's [plan availability](https://learn.chatgpt.com/docs/pricing) gives
+  Free and Go the same Codex models, "GPT-6 Luna at Standard speed in the desktop app,
+  subject to rollout", and the [Codex models page](https://learn.chatgpt.com/docs/models)
+  names GPT-6 Luna as the GPT-5.5 replacement on both plans. The registered models and
+  their capabilities both follow the new section. A `plan_type` in the credential file
+  still overrides the ID token's plan: an operator who sets `"plan_type": "team"` on a
+  Go login gets the Team section. Excluded models, aliases, prefixes and Codex API keys
+  are unchanged.
+- Unknowns for Free and Go: the first-party bundled catalog lists `go`, but not
+  `free`, in `available_in_plans` for GPT-6.2 Sol, GPT-6.2 Astra and Codex Auto Review,
+  and lists both plans for every GPT-6, GPT-6.1 and GPT-5.6 model. The client treats
+  that list as a catalog, not an entitlement, and the plan page lists neither model nor
+  Auto-review for Go. No source read here records how Codex answers a Go login that
+  requests a Plus-tier model, or a Free login that requests Codex Auto Review, GPT-5.6
+  Terra or GPT-5.6 Luna. The `codex-free` section keeps those three entries, so Free
+  and Go stay identical, until a source shows a refusal.
+
+Codex client catalog (`codex_client_models.json`), served to Codex clients:
+
+- `gpt-6.1-terra` gets the first-party template from the same revision, with
+  `base_instructions` mirroring `model_messages.instructions_template` as for GPT-6.2.
+  Codex clients previously received a synthesized GPT-5.5 entry for Terra.
+- Template `priority` and `description` follow that catalog, so the picker lists
+  GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, GPT-6.1 Sol, GPT-6 Astra, GPT-6 Sol,
+  GPT-6 Luna, the GPT-5.6 models and GPT-5.5 in that order. Before, GPT-6.1 Sol shared
+  priority 1 with GPT-6.2 Sol and was described as the latest model.
+- Other template fields keep their values where the bundled catalog differs:
+  `default_service_tier`, `supports_experimental_context`,
+  `supports_reasoning_effort_updates`, GPT-6 Astra's `default_reasoning_level` and
+  GPT-5.5's `upgrade`. These came from Codex backend responses that this change did
+  not read again, because it sends no live traffic. For example, the bundled
+  `default_service_tier: "priority"` for GPT-6 Sol and GPT-6 Luna would make clients
+  default to the Fast tier. The hidden `gpt-reserve` template stays. The hidden
+  Daybreak templates are not added: they require Trusted Access for Cyber, and no
+  plan section lists them.
+- A synthesized entry, for a model without a template such as a Claude, Grok or Muse
+  model, now always carries `supported_in_api: true` and `visibility: "list"`. Image
+  and video models stay hidden. The default remote catalog marks the GPT-5.5 template
+  `supported_in_api: false`, and a Codex client signed in with an API key drops such
+  entries (`ModelPreset::filter_by_auth` at the contract pin), so every synthesized
+  model disappeared from its picker. Go CLIProxyAPI `c39b20d4` fixes the same gap.
+- A template's own `input_modalities` are narrowed to `text` and `image`, as registry
+  modalities already were, and `supports_image_detail_original` is dropped when no
+  image input remains. This is a conservative advertising policy: the client strips
+  audio from its history only for a model whose entry omits it, and Codex refused audio
+  for `gpt-6.2-sol` while the default remote catalog still listed it (CLIProxyAPI issue
+  #8036). Go CLIProxyAPI `5fec95cf` makes the same change.
+- An alias or prefixed ID of an image or video model stays hidden in the synthesized
+  entry, as the model's own ID is.
+- Go CLIProxyAPI `237cbdaa`, which keeps a configured display name for a synthesized
+  entry, is not ported. Here the listed model and the registry entry it is looked up
+  in are the same record, so no configured name is replaced.
+
+Muse (`meta`):
+
+- `muse-ember-1.1` (Muse Ember 1.1) now leads the section, and `muse-ember-1.0` stays.
+  Meta's [Muse Ember](https://dev.meta.ai/docs/muse-ember),
+  [models](https://dev.meta.ai/docs/models) and
+  [reasoning](https://dev.meta.ai/docs/reasoning) pages give a 1,048,576-token context,
+  524,288 output tokens, text, image, video, audio and PDF in, text out, `minimal` to
+  `max` effort, Standard mode only, and "recommended for new work". `created` is
+  2026-12-08, the day Meta for Developers announced the release; Go v8.1.19 uses
+  2026-12-09. PDF input is not listed, because the catalog's modality list carries
+  no document type, as for the other Muse models. Like Ember 1.0, the entry claims no
+  native web search. The Meta route sends the ID unchanged, with no new headers or
+  request rules.
+
 ## xAI OAuth expiry limits
 
 Unrepresentable xAI token lifetimes now leave the saved expiry unknown instead of
@@ -128,7 +235,7 @@ Issue #49 removed these built-in integrations and their maintenance: Kimi (`kimi
 - Claude Code start-up probe ([#232](https://github.com/zakstak/cliproxy-rs/issues/232)): `HEAD /api/hello` gets an empty 200 without asking for a client key, as api.anthropic.com answers it. Claude Code sends this request to `ANTHROPIC_BASE_URL` when it starts, to warm the connection, and ignores the answer. Go v8.0.35 answers it with NoRoute's bare 404. The probe is an ordinary answered request: it writes no forced error log, and with `request-log` on it writes a request log like any other request. `GET`, `POST` and other methods on `/api/hello` (except a CORS `OPTIONS` preflight, which every path answers), and `HEAD` on other unregistered paths, still get the bare 404.
 - `worker-threads` (top level of `config.yaml`): the number of request threads, by default the smaller of the CPU count and two; see [CONFIGURATION.md](CONFIGURATION.md#worker-threads). Go sizes its scheduler by the CPU count. The key is read once at start from the `-config` file (`./config.yaml` by default), before Home supplies a config; in the config Home supplies (the local `-config` file still applies) it has no effect, and those deployments set `TOKIO_WORKER_THREADS` instead. Go starts with the key present and keeps it through v0 Management API saves. Any v8 configuration write (PUT, PATCH or DELETE under `/v8/management/config`) turns it into a `# worker-threads: N` comment and logs `unrecognized configuration section "worker-threads" commented out during v8 migration`, and `PUT /v8/management/config.yaml` with the key answers `unknown v8 configuration section worker-threads`. When one config.yaml is shared with a Go server, set `TOKIO_WORKER_THREADS` instead.
 - GPT Image 2.6 on Codex, a forward port: `gpt-image-2.6-flare` (GPT Image 2.6 Flare) and `gpt-image-2.6-sunburst` (GPT Image 2.6 Sunburst) are Codex built-ins next to GPT Image 2.5. They follow the same registration and exclusion rules, are accepted on `/v1/images/generations` and `/v1/images/edits` through the direct Images endpoints, appear after `gpt-image-2.5` in the supported-model error, are refused on text routes such as Chat Completions and Responses as image-only models, and are hidden in the Codex client catalog. There is no bare `gpt-image-2.6`. Go v8.0.35 rejects both IDs on the image routes and does not list them. The change follows [CLIProxyAPI PR #7261](https://github.com/router-for-me/CLIProxyAPI/pull/7261) at `4d5658e43c5559c18a3b587a247c0f224512be00`, which was still open when ported. Local tests use mock upstreams only. The live generation reported in the PR is upstream evidence and was not reproduced with cliproxy-rs.
-- Retained model catalog additions ([#68](https://github.com/zakstak/cliproxy-rs/issues/68)): the embedded `models.json`, the catalog in effect until a remote catalog is read, gains three models that Go v8.0.35 lacks. Every existing entry stays, `gpt-5.5` included; Go v8.0.67 drops `gpt-5.5` from its static Codex tiers, and that removal is not ported. `claude-fable-5-2` (Claude Fable 5.2) follows `claude-fable-5-1`: 1,000,000-token context, 128,000 output tokens, text and image in, text out, thinking that cannot be turned off, and `low` to `max` effort, from Anthropic's models overview, Fable 5.2 page and effort page (retrieved 2026-11-12; released 2026-11-09), with the model ID also in the Claude Code 2.1.321 changelog. Its description is Anthropic's; Go v8.0.67 (`19a0a854`) reuses Fable 5.1's text, which states Fable 5's prices, while Fable 5.2 costs $8/$40 per million tokens where Fable 5 costs $10/$50. `gpt-6.1-terra` (GPT 6.1 Terra) follows `gpt-6.1-sol` in `codex-team`, `codex-plus` and `codex-pro` and follows `gpt-6-luna` in `codex-free`, from the first-party openai/codex `models-manager/models.json`, identical at the contract pin `44ccf394573c` and at `5c3ff1dabf64`: 500,000-token context, text and image in, native web search (`supports_search_tool`) and configuration updates (`supports_reasoning_effort_updates`; a Codex API key still turns them off, as for every Codex model), `low` to `max` effort, and that file's description. That file lists Terra for every plan these four tiers stand for; a static list is not proof that an account may use the model. It states no maximum output, so the entry has no `max_completion_tokens` where Go's has 128,000; the Claude-format model list therefore shows its 64,000 default for Terra. It also lists an `ultra` effort, which, as for the other GPT-6 entries, the catalog does not carry because cliproxy-rs has no `ultra` thinking level. `muse-ember-1.0` (Muse Ember 1.0) comes first in `meta`, from Meta's Muse Ember and reasoning pages at dev.meta.ai (retrieved 2026-11-12): 1,048,576-token context, 524,288 output tokens, text, image, video and audio in, text out, `minimal` to `max` effort, and no contributor variant. Unlike Go's entry it claims no native web search, which the Meta route does not read; Meta documents search grounding, not that a Responses `web_search` tool reaches Muse. One Go v8.0.67 candidate is left out: `gpt-6-chat-thinking`, which no first-party Codex source lists and which Go describes as a paid experiment. `grok-imagine-video-1.5-lite` is not a catalog entry here: X4 ([#87](https://github.com/zakstak/cliproxy-rs/issues/87)) adds it as an xAI built-in together with the video route that accepts it (see "Grok Imagine Video 1.5 Lite"). A remote catalog that is read, credential exclusions, aliases, prefixes and configured model lists still decide what is registered. Request handling for the new models is unchanged: Fable 5.2 gets no Fable 5.1-specific Claude gates (C1, [#69](https://github.com/zakstak/cliproxy-rs/issues/69)), and Muse Ember gets no new identity headers (M1).
+- Retained model catalog additions ([#68](https://github.com/zakstak/cliproxy-rs/issues/68)): the embedded `models.json`, the catalog in effect until a remote catalog is read, gains three models that Go v8.0.35 lacks (later changes: "Retained model catalog refresh"). Every existing entry stays, `gpt-5.5` included; Go v8.0.67 drops `gpt-5.5` from its static Codex tiers, and that removal is not ported. `claude-fable-5-2` (Claude Fable 5.2) follows `claude-fable-5-1`: 1,000,000-token context, 128,000 output tokens, text and image in, text out, thinking that cannot be turned off, and `low` to `max` effort, from Anthropic's models overview, Fable 5.2 page and effort page (retrieved 2026-11-12; released 2026-11-09), with the model ID also in the Claude Code 2.1.321 changelog. Its description is Anthropic's; Go v8.0.67 (`19a0a854`) reuses Fable 5.1's text, which states Fable 5's prices, while Fable 5.2 costs $8/$40 per million tokens where Fable 5 costs $10/$50. `gpt-6.1-terra` (GPT 6.1 Terra) follows `gpt-6.1-sol` in `codex-team`, `codex-plus` and `codex-pro` and follows `gpt-6-luna` in `codex-free`, from the first-party openai/codex `models-manager/models.json`, identical at the contract pin `44ccf394573c` and at `5c3ff1dabf64`: 500,000-token context, text and image in, native web search (`supports_search_tool`) and configuration updates (`supports_reasoning_effort_updates`; a Codex API key still turns them off, as for every Codex model), `low` to `max` effort, and that file's description. That file lists Terra for every plan these four tiers stand for; a static list is not proof that an account may use the model. It states no maximum output, so the entry has no `max_completion_tokens` where Go's has 128,000; the Claude-format model list therefore shows its 64,000 default for Terra. It also lists an `ultra` effort, which, as for the other GPT-6 entries, the catalog does not carry because cliproxy-rs has no `ultra` thinking level. `muse-ember-1.0` (Muse Ember 1.0) comes first in `meta`, from Meta's Muse Ember and reasoning pages at dev.meta.ai (retrieved 2026-11-12): 1,048,576-token context, 524,288 output tokens, text, image, video and audio in, text out, `minimal` to `max` effort, and no contributor variant. Unlike Go's entry it claims no native web search, which the Meta route does not read; Meta documents search grounding, not that a Responses `web_search` tool reaches Muse. One Go v8.0.67 candidate is left out: `gpt-6-chat-thinking`, which no first-party Codex source lists and which Go describes as a paid experiment. `grok-imagine-video-1.5-lite` is not a catalog entry here: X4 ([#87](https://github.com/zakstak/cliproxy-rs/issues/87)) adds it as an xAI built-in together with the video route that accepts it (see "Grok Imagine Video 1.5 Lite"). A remote catalog that is read, credential exclusions, aliases, prefixes and configured model lists still decide what is registered. Request handling for the new models is unchanged: Fable 5.2 gets no Fable 5.1-specific Claude gates (C1, [#69](https://github.com/zakstak/cliproxy-rs/issues/69)), and Muse Ember gets no new identity headers (M1).
 - On-demand model catalog refresh ([#98](https://github.com/zakstak/cliproxy-rs/issues/98)), a forward port of Go CLIProxyAPI `10417e5b` (after v8.0.35): `POST /v8/management/routing/model-definitions/refresh` and `POST /v8/management/models/refresh` (management key required) read models.json and the Codex client catalog from their current sources once, now, and publish them as the three-hourly read would. The sources are the ones the running updaters use, so `--local-model`, Home mode and `disabled` apply: a catalog whose source is `embed` or `disabled` is skipped and nothing is read. The answer is Go's: `ok`, `status`, `catalog`, `codex_catalog`, `sources`, `catalogs` (each with `source`, `refreshed`, `skipped`, `changed_providers` and `error`) and `changed_providers`, with 200 when every catalog was read or skipped, 502 when one failed and 400 for invalid sources. A failed catalog keeps its last valid data. `changed_providers` names the retained providers whose models.json section changed (`claude`, `codex`, `xai`, `meta`); the Codex client catalog reports none, as in Go. These parts differ from that Go commit:
   - Go's `devin_catalog` members, and the Devin catalog itself, are left out with the removed provider (issue #49).
   - Concurrent requests for the same source share one read, and the read runs on even if the request that started it goes away. Go starts one read per request.

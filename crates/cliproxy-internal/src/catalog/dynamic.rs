@@ -585,6 +585,31 @@ fn codex_channel(name: &str) -> Vec<Spec> {
     upsert(channel(name), codex_builtins(), |m| &m.id)
 }
 
+/// Codex models OpenAI retired for ChatGPT sign-in while API keys keep them
+/// (learn.chatgpt.com/docs/models, read 2026-12-09: GPT-5.5 on 2026-10-14). A Codex
+/// OAuth login never registers them, whatever its plan section or a remote catalog lists.
+// ponytail: an ID list here, because the catalog schema has one section for Pro logins
+// and API keys alike; move it into the catalog if the schema gains per-auth availability.
+const RETIRED_FOR_CHATGPT_SIGN_IN: [&str; 1] = ["gpt-5.5"];
+
+/// The `models.json` section a Codex OAuth login's `plan_type` selects. A `plan_type`
+/// in the credential file wins over the ID token's (`config::credentials`), so an
+/// operator can pick another section explicitly.
+///
+/// `go` selects the Free section: OpenAI's plan availability
+/// (learn.chatgpt.com/docs/pricing, read 2026-12-09) gives Free and Go the same Codex
+/// models, GPT-6 Luna only, and its GPT-5.5 retirement notice names one replacement
+/// for both. Go CLIProxyAPI (`sdk/cliproxy/service_models.go`) maps `go` to its Team
+/// section, which lists the Plus-tier models.
+pub fn codex_plan_section(plan_type: &str) -> &'static str {
+    match plan_type.trim().go_lower().as_str() {
+        "plus" => "codex-plus",
+        "team" | "business" => "codex-team",
+        "free" | "go" => "codex-free",
+        _ => "codex-pro",
+    }
+}
+
 /// Go `WithCodexBuiltins`' models.
 fn codex_builtins() -> Vec<Spec> {
     CODEX_BUILTIN_IMAGES
@@ -930,26 +955,47 @@ pub fn models_for(cfg: &Config, aliases: &HashMap<String, Vec<OAuthAlias>>, c: &
             }
         }
         "codex" => {
-            let plan = c
-                .attributes
-                .get("plan_type")
-                .map(|p| p.trim().go_lower())
-                .unwrap_or_default();
-            codex_channel(match plan.as_str() {
-                "plus" => "codex-plus",
-                "team" | "business" | "go" => "codex-team",
-                "free" => "codex-free",
-                _ => "codex-pro",
-            })
+            let plan = c.attributes.get("plan_type").map_or("", String::as_str);
+            let mut models = codex_channel(codex_plan_section(plan));
+            models.retain(|m| {
+                !RETIRED_FOR_CHATGPT_SIGN_IN
+                    .iter()
+                    .any(|id| m.id.trim().eq_ignore_ascii_case(id))
+            });
+            models
         }
         "xai" => with_config(with_xai_builtins(channel("xai")), "xai", "xai", "xai"),
         "meta" => with_config(channel("meta"), "meta", "meta", "meta"),
         _ => Vec::new(),
     };
+    #[cfg(any(test, feature = "test-support"))]
+    let models = fixture_models(c, &provider, models);
     let models = apply_excluded(models, &excluded);
     let models = apply_aliases(&oauth_aliases_for(aliases, c), models);
     // ponytail: oauth.settings max-context-length overrides are not applied yet.
     apply_prefix(models, credential_prefix(c), cfg.routing.force_model_prefix)
+}
+
+/// Test support: the static catalog models a fixture credential registers besides its
+/// own ([`crate::gateway::testing::fixture_models`]), so a historical fixture can keep
+/// naming a model its section no longer gives it.
+#[cfg(any(test, feature = "test-support"))]
+fn fixture_models(c: &Credential, provider: &str, mut models: Vec<Spec>) -> Vec<Spec> {
+    let Some(ids) = c.attributes.get(crate::gateway::testing::FIXTURE_MODELS) else {
+        return models;
+    };
+    let channel = static_channel(provider);
+    for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        if models.iter().any(|m| m.id == id) {
+            continue;
+        }
+        let spec = channel.iter().find(|m| m.id == id);
+        models.push(
+            spec.cloned()
+                .unwrap_or_else(|| panic!("fixture model {id} is not in the {provider} catalog")),
+        );
+    }
+    models
 }
 
 struct Registration {
@@ -1984,9 +2030,11 @@ mod tests {
     ///   page, retrieved 2026-11-12 (released 2026-11-09; 1M context, 128K output, text
     ///   and image in, adaptive thinking always on, low to max effort).
     /// - GPT-6.1 Terra: first-party openai/codex `codex-rs/models-manager/models.json`,
-    ///   identical at the contract pin 44ccf394573c and at 5c3ff1dabf64 (500000-token
-    ///   `context_window`, text and image input, `supports_search_tool`,
-    ///   `supports_reasoning_effort_updates`, low to max effort plus `ultra`).
+    ///   identical at the contract pin 44ccf394573c, at 5c3ff1dabf64 and at 5e9ddf4a6a1a
+    ///   (500000-token `context_window`, text and image input, `supports_search_tool`,
+    ///   `supports_reasoning_effort_updates`, low to max effort plus `ultra`, and its
+    ///   description). Paid tiers only: learn.chatgpt.com/docs/pricing, read 2026-12-09,
+    ///   lists Terra for Plus, Pro, Business, Enterprise and Edu (#235).
     /// - Muse Ember 1.0: dev.meta.ai/docs/muse-ember and /docs/reasoning, retrieved
     ///   2026-11-12 (1,048,576 context, 524,288 output, text/image/video/audio in,
     ///   minimal to max effort, no contributor variant).
@@ -2020,9 +2068,13 @@ mod tests {
         assert!(thinking.dynamic_allowed);
         assert_eq!(levels(&fable), five);
 
-        for tier in ["codex-free", "codex-team", "codex-plus", "codex-pro"] {
+        for tier in ["codex-team", "codex-plus", "codex-pro"] {
             let terra = find(tier, "gpt-6.1-terra");
             assert_eq!(terra.kind, "openai", "{tier}");
+            assert_eq!(
+                terra.raw["description"], "Efficient model that excels at visual understanding and computer use.",
+                "{tier}"
+            );
             assert_eq!(terra.raw["owned_by"], "openai", "{tier}");
             assert_eq!(terra.raw["context_length"], 500_000, "{tier}");
             assert_eq!(
@@ -2035,8 +2087,6 @@ mod tests {
             // No first-party source states a maximum output, so none is claimed.
             assert!(terra.raw.get("max_completion_tokens").is_none(), "{tier}");
             assert_eq!(levels(&terra), five, "{tier}");
-            // GPT-5.5 stays in every tier (Go v8.0.67 dropped it from its static list).
-            find(tier, "gpt-5.5");
         }
 
         let ember = find("meta", "muse-ember-1.0");
@@ -2098,7 +2148,8 @@ mod tests {
                 assert_eq!(info.native_web_search, Some(true), "{plan}: {id}");
                 assert!(info.support_configuration_update, "{plan}: {id}");
             }
-            assert_eq!(registry.providers("gpt-5.5"), ["codex"]);
+            // GPT-5.5 is retired for ChatGPT sign-in on every plan (#235).
+            assert!(registry.providers("gpt-5.5").is_empty(), "{plan}");
         }
         let key = config("codex", "key", serde_json::json!({}), &[("api_key", "sk-fake")]);
         let registry = Registry::build(&cfg, &[key]);
@@ -2134,10 +2185,10 @@ mod tests {
         let ember = r.info("muse-ember-1.0", Some("meta")).unwrap();
         assert_eq!(ember.max_completion_tokens, 524_288);
 
-        for plan in ["free", "plus", "team", "pro", ""] {
+        for plan in ["plus", "team", "pro", ""] {
             let codex = file("x.json", serde_json::json!({"type":"codex"}), &[("plan_type", plan)]);
             let r = Registry::build(&none, std::slice::from_ref(&codex));
-            for id in ["gpt-6.1-terra", "gpt-5.5", "gpt-6-luna"] {
+            for id in ["gpt-6.1-terra", "gpt-6-luna"] {
                 assert_eq!(r.providers(id), ["codex"], "plan {plan:?}: {id}");
             }
             let terra = r.info("gpt-6.1-terra", Some("codex")).unwrap();
@@ -2208,5 +2259,281 @@ mod tests {
             spec.thinking.as_ref().map(|t| t.levels.clone()).unwrap_or_default(),
             ["minimal", "low", "medium", "high", "xhigh", "max"]
         );
+    }
+
+    /// #235: the embedded Codex sections against current first-party descriptors.
+    /// Descriptions and default windows: openai/codex `codex-rs/models-manager/models.json`
+    /// at 5e9ddf4a6a1a (unchanged since 6c0cee502d21), read 2026-12-09. Plan membership:
+    /// learn.chatgpt.com/docs/pricing and /docs/models, read 2026-12-09. Free and Go list
+    /// only GPT-6 Luna; Terra is listed for Plus, Pro, Business, Enterprise and Edu; GPT-5.5
+    /// retired for ChatGPT sign-in on 2026-10-14, on every plan, while API keys keep it. Codex rejected
+    /// Terra on a Free login and GPT-5.5 on Free and paid logins with `model_not_found`
+    /// (CLIProxyAPI issues #8012 and #7035).
+    #[test]
+    fn codex_sections_follow_first_party_descriptors_and_plans() {
+        let catalog = crate::catalog::Catalog::parse(crate::catalog::MODELS_JSON).unwrap();
+        let ids = |tier: &str| catalog.channel(tier).iter().map(|m| m.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            ids("codex-free"),
+            ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"]
+        );
+        for tier in ["codex-team", "codex-plus"] {
+            assert!(!ids(tier).contains(&"gpt-5.5"), "{tier}");
+            assert!(ids(tier).contains(&"gpt-6.1-terra"), "{tier}");
+        }
+        assert!(ids("codex-pro").contains(&"gpt-5.5"));
+
+        let first_party: [(&str, i64, &str); 12] = [
+            (
+                "gpt-6.2-sol",
+                500_000,
+                "Fast, go-to model for coding and everyday work.",
+            ),
+            (
+                "gpt-6.2-astra",
+                272_000,
+                "Our most capable model for complex coding and professional work.",
+            ),
+            (
+                "gpt-6-astra",
+                272_000,
+                "Previous generation model for complex coding and professional work.",
+            ),
+            (
+                "gpt-6.1-sol",
+                500_000,
+                "Previous generation model for coding and everyday work.",
+            ),
+            (
+                "gpt-6.1-terra",
+                500_000,
+                "Efficient model that excels at visual understanding and computer use.",
+            ),
+            ("gpt-6-sol", 272_000, "Legacy model for coding and everyday work."),
+            ("gpt-6-luna", 272_000, "Fast and affordable model for easier tasks."),
+            ("gpt-5.6-sol", 272_000, "Legacy model for coding and everyday work."),
+            ("gpt-5.6-terra", 272_000, "Legacy balanced model for agentic coding."),
+            ("gpt-5.6-luna", 272_000, "Legacy fast model for simpler tasks."),
+            ("gpt-5.5", 272_000, "Legacy coding model."),
+            (
+                "codex-auto-review",
+                272_000,
+                "Automatic approval review model for Codex.",
+            ),
+        ];
+        for tier in ["codex-free", "codex-team", "codex-plus", "codex-pro"] {
+            for model in catalog.channel(tier) {
+                let (_, context, description) = first_party
+                    .iter()
+                    .find(|(id, _, _)| *id == model.id)
+                    .unwrap_or_else(|| panic!("{tier}: {} has no first-party descriptor", model.id));
+                assert_eq!(model.raw["context_length"], *context, "{tier}: {}", model.id);
+                assert_eq!(model.raw["description"], *description, "{tier}: {}", model.id);
+            }
+        }
+        let review = catalog
+            .channel("codex-pro")
+            .iter()
+            .find(|m| m.id == "codex-auto-review")
+            .unwrap();
+        assert_eq!(
+            review.thinking.as_ref().unwrap().levels,
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+
+        let cfg = Config::default();
+        for (plan, terra) in [
+            ("free", false),
+            ("go", false),
+            ("plus", true),
+            ("team", true),
+            ("business", true),
+            ("pro", true),
+            ("prolite", true),
+            ("enterprise", true),
+            ("", true),
+        ] {
+            let login = file("c.json", serde_json::json!({"type":"codex"}), &[("plan_type", plan)]);
+            let r = Registry::build(&cfg, std::slice::from_ref(&login));
+            assert_eq!(!r.providers("gpt-6.1-terra").is_empty(), terra, "{plan}");
+            assert!(r.providers("gpt-5.5").is_empty(), "{plan}");
+            assert_eq!(r.providers("gpt-6-luna"), ["codex"], "{plan}");
+        }
+        // Codex API keys keep GPT-5.5, from the catalog or a configured model list.
+        let key = config("codex", "k", serde_json::json!({}), &[("api_key", "sk-fake")]);
+        assert_eq!(Registry::build(&cfg, &[key]).providers("gpt-5.5"), ["codex"]);
+        let listed = config(
+            "codex",
+            "kl",
+            serde_json::json!({"models":[{"name":"gpt-5.5","alias":"legacy-coder"}]}),
+            &[("api_key", "sk-fake")],
+        );
+        let r = Registry::build(&cfg, &[listed]);
+        assert_eq!(r.providers("legacy-coder"), ["codex"]);
+        // A login alias for a retained model keeps working on a paid plan.
+        let aliased =
+            Config::parse("oauth:\n  model-alias:\n    codex:\n      - {name: gpt-6.1-terra, alias: terra}\n").unwrap();
+        let plus = file("p.json", serde_json::json!({"type":"codex"}), &[("plan_type", "plus")]);
+        let r = Registry::build(&aliased, std::slice::from_ref(&plus));
+        let ids: Vec<&str> = r.ids().collect();
+        assert!(ids.contains(&"terra") && !ids.contains(&"gpt-6.1-terra"), "{ids:?}");
+        let (models, _) = execution_models(&global_aliases(&aliased), &plus, "terra(high)");
+        assert_eq!(models, ["gpt-6.1-terra(high)"]);
+
+        // Test support only: a fixture credential can still register the historical model.
+        let fixture = Arc::new(crate::gateway::testing::fixture_models((*plus).clone(), &["gpt-5.5"]));
+        let r = Registry::build(&cfg, std::slice::from_ref(&fixture));
+        assert_eq!(r.providers("gpt-5.5"), ["codex"]);
+        assert_eq!(r.providers("gpt-6.1-terra"), ["codex"]);
+    }
+
+    /// #235: a ChatGPT Go login registers the Free section. learn.chatgpt.com/docs/pricing
+    /// (read 2026-12-09) lists the same Codex models for Free and Go, "GPT-6 Luna at
+    /// Standard speed in the desktop app", and /docs/models names GPT-6 Luna as the
+    /// GPT-5.5 replacement for both. The Team section it used before lists Plus-tier
+    /// models. A `plan_type` in the credential file still wins over the ID token's.
+    #[test]
+    fn go_plan_logins_register_the_free_section() {
+        use base64::Engine as _;
+        let cfg = Config::default();
+        let registered = |c: &Arc<Credential>| {
+            let mut ids: Vec<String> = Registry::build(&cfg, std::slice::from_ref(c))
+                .ids()
+                .map(str::to_owned)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let free = registered(&file(
+            "f.json",
+            serde_json::json!({"type":"codex"}),
+            &[("plan_type", "free")],
+        ));
+        assert!(free.iter().any(|id| id == "gpt-6-luna"), "{free:?}");
+        for plan in ["go", "Go", " GO "] {
+            let login = file("g.json", serde_json::json!({"type":"codex"}), &[("plan_type", plan)]);
+            let ids = registered(&login);
+            assert_eq!(ids, free, "{plan:?}");
+            for id in [
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6-sol",
+                "gpt-6-astra",
+                "gpt-5.5",
+            ] {
+                assert!(!ids.iter().any(|m| m == id), "{plan:?}: {id}");
+            }
+        }
+
+        // The plan from a Go login's ID token, then an operator's explicit `plan_type`.
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"https://api.openai.com/auth":{"chatgpt_plan_type":"go"}}"#);
+        let id_token = format!("e30.{payload}.sig");
+        // Loaded as an auth file, where the plan is read.
+        let load = |name: &str, meta: Value| {
+            let path = Path::new("/a").join(name);
+            let bytes = serde_json::to_vec(&meta).unwrap();
+            Arc::new(
+                crate::config::credentials::from_file(&cfg, Path::new("/a"), &path, &bytes)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let token_only = load("t.json", serde_json::json!({"type":"codex","id_token":id_token}));
+        assert_eq!(token_only.attributes["plan_type"], "go");
+        assert_eq!(registered(&token_only), free);
+        let overridden = load(
+            "o.json",
+            serde_json::json!({"type":"codex","id_token":id_token,"plan_type":"team"}),
+        );
+        assert_eq!(overridden.attributes["plan_type"], "team");
+        assert!(registered(&overridden).iter().any(|id| id == "gpt-6.2-sol"));
+        let team = registered(&file(
+            "tm.json",
+            serde_json::json!({"type":"codex"}),
+            &[("plan_type", "team")],
+        ));
+        assert_eq!(registered(&overridden), team);
+        for plan in ["team", "business"] {
+            assert_eq!(codex_plan_section(plan), "codex-team");
+        }
+    }
+
+    /// #236: Muse Ember 1.1 from dev.meta.ai/docs/muse-ember, /docs/models and
+    /// /docs/reasoning, read 2026-12-09 (1,048,576-token context, 524,288 output tokens,
+    /// text, image, video and audio in, text out, `minimal` to `max` effort, Standard
+    /// mode only), released 2026-12-08 (Meta for Developers announcement). Meta
+    /// recommends it for new work, so it leads the section; Ember 1.0 stays.
+    #[test]
+    fn muse_ember_1_1_is_sourced_and_follows_operator_rules() {
+        let catalog = crate::catalog::Catalog::parse(crate::catalog::MODELS_JSON).unwrap();
+        let meta = catalog.channel("meta");
+        assert_eq!(meta[0].id, "muse-ember-1.1");
+        assert_eq!(meta[1].id, "muse-ember-1.0");
+        let ember = &meta[0];
+        assert_eq!(ember.kind, "meta");
+        assert_eq!(ember.raw["owned_by"], "meta");
+        assert_eq!(ember.raw["display_name"], "Muse Ember 1.1");
+        assert_eq!(ember.raw["created"], 1_796_688_000);
+        assert_eq!(ember.raw["context_length"], 1_048_576);
+        assert_eq!(ember.raw["max_completion_tokens"], 524_288);
+        assert_eq!(
+            ember.raw["supportedInputModalities"],
+            serde_json::json!(["text", "image", "video", "audio"])
+        );
+        assert_eq!(ember.raw["supportedOutputModalities"], serde_json::json!(["text"]));
+        assert_eq!(
+            ember.thinking.as_ref().unwrap().levels,
+            ["minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        // The Meta route reads no Responses web search tool (see Ember 1.0).
+        assert!(ember.raw.get("native_capabilities").is_none());
+        assert!(catalog.lookup("muse-ember-1.1-contributor").is_none());
+
+        let none = Config::default();
+        let login = file("m.json", serde_json::json!({"type":"meta"}), &[]);
+        let r = Registry::build(&none, std::slice::from_ref(&login));
+        assert_eq!(r.providers("muse-ember-1.1"), ["meta"]);
+        assert_eq!(r.providers("muse-ember-1.0"), ["meta"]);
+        assert_eq!(
+            r.info("muse-ember-1.1", Some("meta")).unwrap().max_completion_tokens,
+            524_288
+        );
+
+        let excluded = file(
+            "e.json",
+            serde_json::json!({"type":"meta"}),
+            &[("excluded_models", "muse-ember-1.1")],
+        );
+        let r = Registry::build(&none, std::slice::from_ref(&excluded));
+        assert!(r.providers("muse-ember-1.1").is_empty());
+        assert_eq!(r.providers("muse-ember-1.0"), ["meta"]);
+
+        let named = config(
+            "meta",
+            "mn",
+            serde_json::json!({"models":[{"name":"muse-ember-1.1","alias":"ember"}]}),
+            &[("api_key", "fake")],
+        );
+        let r = Registry::build(&none, std::slice::from_ref(&named));
+        assert!(r.providers("muse-ember-1.0").is_empty(), "configured models win");
+        let spec = r.client_model("mn", "ember").unwrap();
+        assert_eq!(
+            spec.thinking.as_ref().map(|t| t.levels.clone()).unwrap_or_default(),
+            ["minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let aliased =
+            Config::parse("oauth:\n  model-alias:\n    meta:\n      - {name: muse-ember-1.1, alias: ember-next}\n")
+                .unwrap();
+        let r = Registry::build(&aliased, std::slice::from_ref(&login));
+        let ids: Vec<&str> = r.ids().collect();
+        assert!(
+            ids.contains(&"ember-next") && !ids.contains(&"muse-ember-1.1"),
+            "{ids:?}"
+        );
+        let (models, _) = execution_models(&global_aliases(&aliased), &login, "ember-next(minimal)");
+        assert_eq!(models, ["muse-ember-1.1(minimal)"]);
     }
 }

@@ -196,29 +196,34 @@ fn templates() -> Option<Arc<Templates>> {
     {
         return templates.clone();
     }
-    let parsed = GoValue::parse_f64(&raw).and_then(|root| {
-        let mut root = root.into_object().ok()?;
-        let models = root.remove("models")?.into_array().ok()?;
-        let mut by_slug = HashMap::new();
-        let mut default = None;
-        for model in models {
-            let Ok(model) = model.into_object() else {
-                continue;
-            };
-            let slug = string(&model, "slug");
-            if !slug.is_empty() {
-                // `gpt-5.5`, else the catalog's first model.
-                if default.is_none() || slug == "gpt-5.5" {
-                    default = Some(model.clone());
-                }
-                by_slug.insert(slug, model);
-            }
-        }
-        let default = default?;
-        Some(Arc::new(Templates { by_slug, default }))
-    });
+    let parsed = parse_templates(&raw).map(Arc::new);
     *cache = Some((revision, parsed.clone()));
     parsed
+}
+
+/// The templates of one catalog: each model by slug, and the synthesis template
+/// (`gpt-5.5`, else the catalog's first model).
+fn parse_templates(raw: &[u8]) -> Option<Templates> {
+    let mut root = GoValue::parse_f64(raw)?.into_object().ok()?;
+    let models = root.remove("models")?.into_array().ok()?;
+    let mut by_slug = HashMap::new();
+    let mut default = None;
+    for model in models {
+        let Ok(model) = model.into_object() else {
+            continue;
+        };
+        let slug = string(&model, "slug");
+        if !slug.is_empty() {
+            if default.is_none() || slug == "gpt-5.5" {
+                default = Some(model.clone());
+            }
+            by_slug.insert(slug, model);
+        }
+    }
+    Some(Templates {
+        by_slug,
+        default: default?,
+    })
 }
 
 // ------------------------------------------------------------------------ the builder
@@ -261,17 +266,21 @@ pub fn build_response(
     optimize_multi_agent_v2: bool,
     client_version: &str,
 ) -> GoValue {
-    let models = build_models(
-        available,
-        registry,
-        apply_patch,
-        tool_search,
-        optimize_multi_agent_v2,
-        client_version,
-    )
-    .map_or(GoValue::Null, |models| {
-        GoValue::Array(models.into_iter().map(GoValue::Object).collect())
-    });
+    let models = templates()
+        .and_then(|templates| {
+            build_models(
+                &templates,
+                available,
+                registry,
+                apply_patch,
+                tool_search,
+                optimize_multi_agent_v2,
+                client_version,
+            )
+        })
+        .map_or(GoValue::Null, |models| {
+            GoValue::Array(models.into_iter().map(GoValue::Object).collect())
+        });
     GoValue::Object(BTreeMap::from([("models".to_owned(), models)]))
 }
 
@@ -281,6 +290,7 @@ pub fn marshal_compact(payload: &GoValue) -> Vec<u8> {
 }
 
 fn build_models(
+    templates: &Templates,
     available: &[Map],
     registry: &dyn Registry,
     apply_patch: Option<&dyn Fn(&str) -> bool>,
@@ -288,7 +298,6 @@ fn build_models(
     optimize: bool,
     version: &str,
 ) -> Option<Vec<Map>> {
-    let templates = templates()?;
     let mut result = Vec::with_capacity(available.len());
     for model in available {
         let id = string(model, "id");
@@ -299,6 +308,7 @@ fn build_models(
         if let Some(template) = templates.by_slug.get(&metadata_id) {
             let mut entry = template.clone();
             entry.insert("slug".into(), GoValue::String(id.clone()));
+            filter_inherited_modalities(&mut entry);
             let info = registry.lookup(&id, None);
             apply_capabilities(&mut entry, &id, &metadata_id, info.as_ref(), registry, version);
             for key in ["display_name", "description", "base_instructions"] {
@@ -330,17 +340,20 @@ fn build_models(
             continue;
         }
         let mut entry = templates.default.clone();
+        filter_inherited_modalities(&mut entry);
         apply_model_metadata(&mut entry, &id, model, optimize, version, registry);
         apply_max_tokens(&mut entry, model);
         apply_search_tool(&mut entry, &id, false, registry, tool_search);
         apply_web_search(&mut entry, &id, registry, version);
         sanitize_reasoning(&mut entry, version);
         apply_visibility(&mut entry, &id);
+        // An alias or prefixed ID of an image or video model stays hidden too.
+        apply_visibility(&mut entry, &metadata_id);
         apply_devin_display_name(&mut entry, &id, model, registry);
         apply_patch_capability(&mut entry, &id, apply_patch);
         result.push(entry);
     }
-    apply_non_template_priorities(&mut result, &templates, registry);
+    apply_non_template_priorities(&mut result, templates, registry);
     result.sort_by_key(priority);
     Some(result)
 }
@@ -415,6 +428,30 @@ fn hide(entry: &mut Map) {
     entry.insert("visibility".into(), GoValue::String("hide".into()));
     entry.remove("input_modalities");
     entry.remove("supports_image_detail_original");
+}
+
+/// A template's own `input_modalities`, narrowed to text and image as `filter_modalities`
+/// already narrows registry modalities. This is a conservative advertising policy: the
+/// client strips audio from its history only for a model whose entry omits it
+/// (openai/codex `strip_audio_when_unsupported`), and the backend has refused audio for a
+/// model a catalog still advertised it for (CLIProxyAPI issue #8036). Removes
+/// `supports_image_detail_original` when no image input remains.
+fn filter_inherited_modalities(entry: &mut Map) {
+    let Some(GoValue::Array(inherited)) = entry.get("input_modalities") else {
+        return;
+    };
+    let inherited: Vec<String> = inherited
+        .iter()
+        .filter_map(|m| match m {
+            GoValue::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let filtered = filter_modalities(&inherited);
+    if !filtered.iter().any(|m| matches!(m, GoValue::String(s) if s == "image")) {
+        entry.remove("supports_image_detail_original");
+    }
+    entry.insert("input_modalities".into(), GoValue::Array(filtered));
 }
 
 fn set_modalities(entry: &mut Map, modalities: Vec<GoValue>) {
@@ -638,6 +675,14 @@ fn apply_model_metadata(
     registry: &dyn Registry,
 ) {
     let info = registry.lookup(id, None);
+    if !info.as_ref().is_some_and(|i| i.kind == IMAGE_MODEL_TYPE) {
+        // This proxy serves the model, so the synthesis template's own restrictions do
+        // not apply: an API-key client drops `supported_in_api: false` models
+        // (openai/codex `ModelPreset::filter_by_auth`). Image and video models, by their
+        // own or upstream ID, are hidden by `apply_visibility` afterwards.
+        entry.insert("supported_in_api".into(), GoValue::Bool(true));
+        entry.insert("visibility".into(), GoValue::String("list".into()));
+    }
     let mut display_name = string(model, "display_name");
     let mut description = string(model, "description");
     let mut context = int(model, "context_length");

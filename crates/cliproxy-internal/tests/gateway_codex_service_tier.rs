@@ -72,6 +72,9 @@ fn credential(siwc: bool, base_url: &str) -> Credential {
     for (key, value) in [("base_url", base_url), ("plan_type", "plus")] {
         credential.attributes.insert(key.into(), value.into());
     }
+    // The historical first-party fixtures name GPT-5.5, which a ChatGPT login no longer
+    // registers (#235).
+    credential = cliproxy_internal::gateway::testing::fixture_models(credential, &["gpt-5.5"]);
     credential
 }
 
