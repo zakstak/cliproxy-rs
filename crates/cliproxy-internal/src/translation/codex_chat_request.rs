@@ -169,8 +169,8 @@ enum Unanswerable {
 /// client gave an ID stays answerable across later user, system and assistant messages
 /// until a tool message names it, and the output stays where the client put it. A tool
 /// message without an ID, and an ID that one assistant message gives two calls, can only
-/// be resolved among the calls of the latest assistant message (its batch). An ID that
-/// two unanswered calls share is ambiguous outside the batch that declared it.
+/// be resolved among the calls of the latest assistant message (its batch). Outside its
+/// batch, an ID answers a call only while exactly one unanswered call has it.
 #[derive(Default)]
 struct HistoryCalls {
     calls: Vec<PendingCall>,
@@ -181,11 +181,10 @@ struct HistoryCalls {
     /// The first entry of `batch` that may still be unanswered.
     batch_next: usize,
     batch_ambiguous: HashSet<Vec<u8>>,
-    /// Unanswered calls with a client ID, by that ID and by the sent ID.
-    by_source: HashMap<Vec<u8>, usize>,
-    by_call: HashMap<Vec<u8>, usize>,
-    /// IDs that an unanswered call shared with another call of a different batch.
-    ambiguous: HashSet<Vec<u8>>,
+    /// Unanswered calls with a client ID, by that ID and by the sent ID. `None` stands
+    /// for a call that one assistant message declared twice and that was not sent: it
+    /// is never answered, so its ID stays ambiguous.
+    unanswered: HashMap<Vec<u8>, HashSet<Option<usize>>>,
 }
 
 impl HistoryCalls {
@@ -197,12 +196,10 @@ impl HistoryCalls {
         self.batch_ambiguous.clear();
     }
 
-    /// The assistant message's call IDs that more than one of its calls share. A pending
-    /// call of an earlier batch with such an ID is no longer answerable by that ID.
+    /// An ID that more than one call of the assistant message shares. Those calls are not
+    /// sent, and the ID no longer tells an earlier unanswered call apart from them.
     fn duplicated_in_batch(&mut self, id: Vec<u8>) {
-        if self.by_source.contains_key(&id) || self.by_call.contains_key(&id) {
-            self.mark_ambiguous(&id, &id);
-        }
+        self.unanswered.entry(id.clone()).or_default().insert(None);
         self.batch_ambiguous.insert(id);
     }
 
@@ -218,77 +215,41 @@ impl HistoryCalls {
         self.batch.push(index);
         if !source.is_empty() {
             self.batch_ids.entry(source.clone()).or_insert(index);
+            self.unanswered.entry(source).or_default().insert(Some(index));
+            self.unanswered.entry(sent.clone()).or_default().insert(Some(index));
         }
-        self.batch_ids.entry(sent.clone()).or_insert(index);
-        if source.is_empty() {
-            return;
-        }
-        if self.ambiguous.contains(&source)
-            || self.ambiguous.contains(&sent)
-            || self.by_source.contains_key(&source)
-            || self.by_call.contains_key(&sent)
-        {
-            self.mark_ambiguous(&source, &sent);
-        } else {
-            self.by_source.insert(source, index);
-            self.by_call.insert(sent, index);
-        }
-    }
-
-    /// Stops answering `source` and `sent` outside their batch, together with the IDs of
-    /// the pending call they name.
-    fn mark_ambiguous(&mut self, source: &[u8], sent: &[u8]) {
-        if let Some(&previous) = self.by_source.get(source) {
-            self.ambiguous.insert(self.calls[previous].call_id.clone());
-            self.forget(previous);
-        }
-        self.ambiguous.insert(source.to_vec());
-        if let Some(&previous) = self.by_call.get(sent) {
-            self.ambiguous.insert(self.calls[previous].source_id.clone());
-            self.forget(previous);
-        }
-        self.ambiguous.insert(sent.to_vec());
-    }
-
-    fn forget(&mut self, index: usize) {
-        let call = &self.calls[index];
-        if self.by_source.get(&call.source_id) == Some(&index) {
-            self.by_source.remove(&call.source_id);
-        }
-        if self.by_call.get(&call.call_id) == Some(&index) {
-            self.by_call.remove(&call.call_id);
-        }
+        self.batch_ids.entry(sent).or_insert(index);
     }
 
     /// The call a tool message with `tool_call_id` answers, now marked answered. A message
     /// without an ID answers the batch's first unanswered call; one with an ID answers
-    /// the batch's call of that ID, else an unambiguous unanswered call of an earlier
-    /// batch.
+    /// the batch's call of that ID, else the one unanswered call of an earlier batch that
+    /// has it.
     fn answer(&mut self, id: &[u8]) -> Result<&PendingCall, Unanswerable> {
-        let found = if id.is_empty() {
+        let index = if id.is_empty() {
             while self.batch_next < self.batch.len() && self.calls[self.batch[self.batch_next]].consumed {
                 self.batch_next += 1;
             }
-            self.batch.get(self.batch_next).copied()
+            *self.batch.get(self.batch_next).ok_or(Unanswerable::Missing)?
         } else if self.batch_ambiguous.contains(id) {
             return Err(Unanswerable::Ambiguous);
+        } else if let Some(&index) = self.batch_ids.get(id).filter(|&&c| !self.calls[c].consumed) {
+            index
         } else {
-            let in_batch = self.batch_ids.get(id).copied().filter(|&c| !self.calls[c].consumed);
-            let earlier = || {
-                if self.ambiguous.contains(id) {
-                    return None;
-                }
-                self.by_source.get(id).or_else(|| self.by_call.get(id)).copied()
-            };
-            match in_batch.or_else(earlier) {
-                Some(call) => Some(call),
-                None if self.ambiguous.contains(id) => return Err(Unanswerable::Ambiguous),
-                None => None,
+            let mut candidates = self.unanswered.get(id).into_iter().flatten();
+            match (candidates.next(), candidates.next()) {
+                (Some(&Some(index)), None) => index,
+                (Some(_), _) => return Err(Unanswerable::Ambiguous),
+                (None, _) => return Err(Unanswerable::Missing),
             }
         };
-        let index = found.ok_or(Unanswerable::Missing)?;
-        self.calls[index].consumed = true;
-        self.forget(index);
+        let call = &mut self.calls[index];
+        call.consumed = true;
+        for key in [&call.source_id, &call.call_id] {
+            if let Some(set) = self.unanswered.get_mut(key) {
+                set.remove(&Some(index));
+            }
+        }
         Ok(&self.calls[index])
     }
 }
@@ -402,6 +363,8 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
         // Every client call ID in the request is taken before any ID is synthesized or
         // shortened, so a made-up ID never matches a call a later message declares.
         let mut used: HashSet<Vec<u8>> = HashSet::new();
+        // The next `_N` to try when shortening each long client ID.
+        let mut next_attempt: HashMap<Vec<u8>, usize> = HashMap::new();
         for m in &messages {
             let calls = m.get("tool_calls");
             if m.get("role").bytes().as_ref() != b"assistant" || !calls.is_array() {
@@ -592,15 +555,23 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
                 if shortened != call_id {
                     // Go shortens `call_id + "_N"` until the result is unused. Every candidate
                     // keeps the same first bytes, so `call_id` is hashed once and each attempt
-                    // only feeds its `_N`: linear however many candidates a client occupies.
+                    // only feeds its `_N`. A long ID that several messages repeat resumes at
+                    // its next untried `_N`, so the search stays linear in the request.
                     use sha2::Digest;
                     let prefix = sha2::Sha256::new_with_prefix(&call_id);
-                    let mut attempt = 1;
-                    while used.contains(&shortened) {
-                        let sum = prefix.clone().chain_update(format!("_{attempt}")).finalize();
-                        shortened = with_hash_suffix(&call_id, &sum);
+                    let next = next_attempt.entry(call_id.clone()).or_insert(0);
+                    let mut attempt = *next;
+                    loop {
+                        if attempt > 0 {
+                            let sum = prefix.clone().chain_update(format!("_{attempt}")).finalize();
+                            shortened = with_hash_suffix(&call_id, &sum);
+                        }
+                        if !used.contains(&shortened) {
+                            break;
+                        }
                         attempt += 1;
                     }
+                    *next = attempt + 1;
                     used.insert(shortened.clone());
                     call_id = shortened;
                 }
@@ -1233,17 +1204,27 @@ mod call_pairing_tests {
             );
         }
 
-        // Inside the batch that reused it, the ID names that batch's call.
+        // Inside the batch that reused it, the ID names that batch's call. Once that one
+        // is answered, the ID names the one call left without a result.
         let mut answered_in_batch = reused[..4].to_vec();
         answered_in_batch.push(tool("call_x", "second done"));
-        let items = run(answered_in_batch, false).unwrap();
-        assert_eq!(
-            shape(&items)[3..],
-            [
-                "function_call:call_x",
-                "function_call_output:call_x output=\"second done\""
-            ]
-        );
+        answered_in_batch.push(user("and the first?"));
+        answered_in_batch.push(tool("call_x", "first done"));
+        for strict in [false, true] {
+            let items = run(answered_in_batch.clone(), strict).unwrap();
+            assert_eq!(
+                shape(&items)[1..],
+                [
+                    "function_call:call_x",
+                    "user:again",
+                    "function_call:call_x",
+                    "function_call_output:call_x output=\"second done\"",
+                    "user:and the first?",
+                    "function_call_output:call_x output=\"first done\"",
+                ],
+                "strict={strict}"
+            );
+        }
     }
 
     #[test]
@@ -1297,5 +1278,34 @@ mod call_pairing_tests {
                 "function_call_output:call_missing_1_0 output=\"two\""
             ]
         );
+    }
+
+    #[test]
+    fn a_long_id_repeated_across_messages_gets_a_distinct_short_id_each_time() {
+        let long = "x".repeat(80);
+        let mut messages = vec![];
+        for n in 0..4 {
+            messages.push(user(&format!("turn {n}")));
+            messages.push(assistant(vec![call(Some(&long), "first")]));
+            messages.push(tool(&long, &format!("result {n}")));
+        }
+        let items = run(messages, false).unwrap();
+        let calls: Vec<&str> = items
+            .iter()
+            .filter(|v| v["type"] == "function_call")
+            .map(|v| v["call_id"].as_str().unwrap())
+            .collect();
+        let outputs: Vec<(&str, &str)> = items
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .map(|v| (v["call_id"].as_str().unwrap(), v["output"].as_str().unwrap()))
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.iter().collect::<HashSet<_>>().len(), 4, "{calls:?}");
+        assert!(calls.iter().all(|id| id.len() <= 64), "{calls:?}");
+        for (n, (call, (output_id, output))) in calls.iter().zip(&outputs).enumerate() {
+            assert_eq!(call, output_id);
+            assert_eq!(*output, format!("result {n}"));
+        }
     }
 }

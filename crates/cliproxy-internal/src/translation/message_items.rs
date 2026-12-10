@@ -17,6 +17,7 @@ use crate::protocol::json::{Kind, Res};
 
 #[derive(Default)]
 struct Message {
+    serial: u64,
     id: Vec<u8>,
     output_index: Option<i64>,
     streamed: bool,
@@ -32,6 +33,8 @@ impl Message {
 #[derive(Default)]
 pub(crate) struct MessageItems {
     open: Vec<Message>,
+    /// Messages seen so far; each message's `serial` is its rank.
+    seen: u64,
     /// Text streamed by a delta that named no item while several messages were open.
     unattributed: bool,
 }
@@ -80,25 +83,33 @@ impl MessageItems {
         {
             self.open.remove(previous);
         }
+        self.seen += 1;
         self.open.push(Message {
+            serial: self.seen,
             id,
             output_index,
             streamed: false,
         });
     }
 
-    /// `response.output_text.delta` with text.
-    pub(crate) fn streamed(&mut self, event: &Res<'_>) {
+    /// `response.output_text.delta` with text: the message it belongs to, as a value
+    /// that differs between messages, or `None` when it cannot be told.
+    pub(crate) fn streamed(&mut self, event: &Res<'_>) -> Option<u64> {
         let (id, output_index) = keys(event, None);
         if id.is_empty() && output_index.is_none() {
-            match self.open.as_mut_slice() {
-                [only] => only.streamed = true,
+            return match self.open.as_mut_slice() {
+                [only] => {
+                    only.streamed = true;
+                    Some(only.serial)
+                }
                 // ponytail: with several messages open, a delta that names none could
                 // be any of them; the first done message without its own deltas takes
                 // it. Lift by holding unkeyed text until an item claims it.
-                _ => self.unattributed = true,
-            }
-            return;
+                _ => {
+                    self.unattributed = true;
+                    None
+                }
+            };
         }
         match self.find(&id, output_index) {
             Some(found) => {
@@ -108,13 +119,19 @@ impl MessageItems {
                 }
                 message.output_index = message.output_index.or(output_index);
                 message.streamed = true;
+                Some(message.serial)
             }
             // The text came before (or without) the item's output_item.added.
-            None => self.open.push(Message {
-                id,
-                output_index,
-                streamed: true,
-            }),
+            None => {
+                self.seen += 1;
+                self.open.push(Message {
+                    serial: self.seen,
+                    id,
+                    output_index,
+                    streamed: true,
+                });
+                Some(self.seen)
+            }
         }
     }
 
@@ -152,7 +169,9 @@ mod tests {
             let item = root.get("item");
             match root.get("type").bytes().as_ref() {
                 b"response.output_item.added" => items.added(&root, &item),
-                b"response.output_text.delta" => items.streamed(&root),
+                b"response.output_text.delta" => {
+                    items.streamed(&root);
+                }
                 b"response.output_item.done" => out.push(items.done(&root, &item)),
                 other => panic!("unexpected {}", String::from_utf8_lossy(other)),
             }

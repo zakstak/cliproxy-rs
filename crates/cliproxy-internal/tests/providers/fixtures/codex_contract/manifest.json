@@ -672,7 +672,7 @@
         "https://developers.openai.com/api/reference/resources/responses/streaming-events response.output_item.added and response.output_item.done carry the item and its output_index"
       ],
       "contract": "Text deltas belong to the output item they name: while two messages are open, the second message's deltas do not hide the first message's done-only text, and the second message's text is not repeated (#244).",
-      "notes": "Hand-authored probe of per-item attribution, read 2026-12-10. No source shows the ChatGPT backend opening two message items at once."
+      "notes": "Hand-authored probe of per-item attribution; documentation read 2026-12-10. Not first-party evidence: no source shows the ChatGPT backend opening two message items at once."
     }
   ]
 }
