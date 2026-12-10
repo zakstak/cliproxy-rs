@@ -1053,6 +1053,13 @@ pub fn v8_group_error(root: &Mapping) -> Option<String> {
                 .keys()
                 .map(|k| k.as_str().unwrap_or_default())
                 .find(|field| !["name", "base-url", "keys"].contains(field) && !SHARED.contains(field));
+            // Go v8.1 (a44702ef) accepts this one on a Codex group; say why it is refused (#247).
+            if let Some("disable-image-generation") = unsupported {
+                return Some(format!(
+                    "api-keys.{family}[{index}].disable-image-generation: {}",
+                    super::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED
+                ));
+            }
             if let Some(field) = unsupported {
                 return Some(format!("api-keys.{family}: unsupported group field {field}"));
             }

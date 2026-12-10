@@ -799,6 +799,15 @@ pub fn from_file(_cfg: &Config, auth_dir: &Path, path: &Path, data: &[u8]) -> Re
 /// null values. Unknown credential metadata remains supported.
 pub const QUOTA_PROBE_REMOVED: &str = "credential metadata quota_probe is removed; remove quota_probe and use POST /v8/management/requests/api-call with $TOKEN$ for provider usage requests; see docs/MIGRATING-FROM-GO.md#native-plugins";
 
+/// The credential attribute through which Go v8.1 (a44702ef) gives one Codex credential
+/// its own `multimedia.disable-image-generation` mode. cliproxy-rs has no per-credential
+/// mode (#247, docs/NOT-ADOPTED.md), so a credential carrying it is refused instead of
+/// served under the global mode the operator overrode.
+pub const CODEX_IMAGE_GENERATION_ATTRIBUTE: &str = "codex_disable_image_generation";
+
+/// Migration error for Go's per-credential image generation mode (#247).
+pub const PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED: &str = "per-credential disable-image-generation is not supported: cliproxy-rs applies only the global multimedia.disable-image-generation; remove the per-credential setting (see docs/NOT-ADOPTED.md)";
+
 /// Validate known retired credential settings before publishing or saving them.
 pub fn validate_metadata(meta: &Map<String, Json>) -> Result<(), &'static str> {
     if meta.contains_key("quota_probe") {

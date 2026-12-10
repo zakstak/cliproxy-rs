@@ -879,6 +879,7 @@ impl Config {
             derived: Derived::default(),
         };
         validate::codex_compat(&cfg)?;
+        validate::per_key_image_generation(&cfg)?;
         Ok(cfg)
     }
 

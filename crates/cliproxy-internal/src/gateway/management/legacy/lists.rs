@@ -295,8 +295,37 @@ fn cloak_mode(o: &Map<String, Value>) -> Option<String> {
     Some(text(cloak, "mode"))
 }
 
+/// Go v8.1's PUT keeps a key's `disable-image-generation` (a44702ef); the typed entry
+/// here would drop it without a word, so a non-null value is refused (#247). Go's JSON
+/// decoding matches field names without regard to case, and so does this check.
+fn per_key_image_generation(family: &str, body: &[u8]) -> Result<(), Fail> {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    let items = match &parsed {
+        Value::Object(o) => o.iter().find(|(k, _)| k.eq_ignore_ascii_case("items")).map(|(_, v)| v),
+        list => Some(list),
+    };
+    let entries = items.and_then(Value::as_array).into_iter().flatten();
+    for (i, entry) in entries.enumerate() {
+        let set = entry
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(k, v)| k.eq_ignore_ascii_case("disable-image-generation") && !v.is_null());
+        if set {
+            return Err(Fail::bad(format!(
+                "{family}[{i}].disable-image-generation: {}",
+                crate::config::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// PUT: the replacement list (before the sanitizer), or Go's 400.
 fn put(family: &str, old: &Value, body: &[u8]) -> Result<Value, Fail> {
+    per_key_image_generation(family, body)?;
     let Some(list) = decode::put_collection(view::field(family), body, true) else {
         return Err(Fail::bad("invalid body"));
     };

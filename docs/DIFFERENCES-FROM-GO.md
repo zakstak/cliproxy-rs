@@ -200,6 +200,28 @@ These differences from Go v8.1.19 remain:
 The evidence is in
 `crates/cliproxy-internal/tests/providers/reference/claude/plan.md`.
 
+## Per-credential image generation mode
+
+Go v8.1 (`a44702ef`) accepts `disable-image-generation` on a `codex-api-key` entry and
+on a v8 `api-keys.codex` group or key, and reads the `codex_disable_image_generation`
+attribute on a credential that Home dispatches. Each one overrides
+`multimedia.disable-image-generation` for that credential. cliproxy-rs has only the global
+setting ([#247](https://github.com/zakstak/cliproxy-rs/issues/247)). A non-null
+per-credential value stops the config from loading, a reload with one keeps the running
+config, and a Management API write with one is refused. The message names the key and
+the setting. A Codex credential that Home dispatches with a non-blank attribute fails
+with `502 invalid_auth`. A null value loads, because Go reads it as no override. The
+setting is refused on a Claude, xAI or Meta key too; Go v8.1 refuses it there in the v8
+layout. Go v8.0.35 has no per-credential mode: it ignores the key, and its v8 layout
+refuses it on a group as an unsupported group field.
+
+Go added the override so that a key behind an Azure OpenAI endpoint could stop Go from
+adding an `image_generation` tool that the endpoint rejects. cliproxy-rs adds no tool to
+a Codex request, so remove the setting. To keep image-capable and image-incapable
+credentials apart, give them different model names with `prefix`, `models` aliases or
+`excluded-models`. [NOT-ADOPTED.md](NOT-ADOPTED.md#per-credential-codex-image-generation-mode-247)
+gives the reasons and when the decision would be reconsidered.
+
 ## Responses tool choice on Claude
 
 A Responses request with `tool_choice: "none"` now reaches Claude with
