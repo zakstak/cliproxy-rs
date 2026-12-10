@@ -6,6 +6,7 @@ use crate::text::GoStr;
 use crate::translation::{
     Error, Registered, RequestCtx, claude_chat_response,
     claude_property_keys::PropertyKeys,
+    claude_schema::{self, ToolSchema},
     common::{self, UserTurnDrops, trim_space},
     media::{ClaudeDocument, claude_document},
     thinking,
@@ -251,7 +252,7 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
     }
     gj::set_items(&mut out, "messages", &message_blocks);
 
-    tools(&mut out, &root, &property_keys);
+    tools(&mut out, &root, &property_keys)?;
     if root.get("parallel_tool_calls").kind == Kind::False {
         if gj::get(&out, "tool_choice").exists() {
             if gj::get(&out, "tool_choice.type").str() != "none" {
@@ -275,11 +276,11 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
 }
 
 /// The Claude input schema of a Chat function declaration, before property-key renames.
-fn function_schema(function: &Res<'_>) -> Vec<u8> {
+fn function_schema(function: &Res<'_>) -> ToolSchema {
     let parameters = [function.get("parameters"), function.get("parametersJsonSchema")]
         .into_iter()
         .find(Res::exists);
-    common::normalize_claude_tool_input_schema(parameters.as_ref().map(|p| &*p.raw))
+    claude_schema::tool_input_schema(parameters.as_ref().map(|p| &*p.raw))
 }
 
 /// The property-key renames each declared function needs on Claude, by its Claude name
@@ -294,7 +295,7 @@ pub(crate) fn property_keys(root: &Res<'_>) -> HashMap<Vec<u8>, PropertyKeys> {
         let function = tool.get("function");
         let name = common::sanitize_claude_function_name(&function.get("name").bytes());
         if seen.insert(name.clone())
-            && let Some(keys) = PropertyKeys::of(&function_schema(&function))
+            && let Some(keys) = PropertyKeys::of(&function_schema(&function).schema)
         {
             out.insert(name, keys);
         }
@@ -328,7 +329,7 @@ fn tool_use(call: &Res<'_>, property_keys: &HashMap<Vec<u8>, PropertyKeys>) -> V
     part
 }
 
-fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, PropertyKeys>) {
+fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, PropertyKeys>) -> Result<(), Error> {
     let mut allowed_names: HashSet<Vec<u8>> = HashSet::new();
     let mut allowed = false;
     let mut mode = "auto".to_owned();
@@ -358,6 +359,7 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
         }
     }
     let mut converted: Vec<Vec<u8>> = vec![];
+    let mut refused = None;
     let list = root.get("tools");
     if list.is_array() && !list.array().is_empty() {
         list.each(|_, tool| {
@@ -370,10 +372,23 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
             if allowed && !allowed_names.contains(&name) && !allowed_names.contains(&sanitized) {
                 return true;
             }
+            let mut strict = function.get("strict");
+            if !strict.exists() {
+                strict = tool.get("strict");
+            }
+            let ToolSchema { mut schema, widened } = function_schema(&function);
+            // Claude would enforce the folded schema, which accepts arguments the
+            // client's does not (#260).
+            if let (Kind::True, Some(keyword)) = (strict.kind, widened) {
+                refused = Some(Error(format!(
+                    "tool `{}` is strict, but Claude cannot take its root `{keyword}`: an input schema there must be one object, and folding the branches into one would accept arguments the schema rejects; send it without `strict: true` or as one object schema",
+                    String::from_utf8_lossy(&name)
+                )));
+                return false;
+            }
             let mut t = br#"{"name":"","description":""}"#.to_vec();
             gj::set_str(&mut t, "name", &sanitized);
             gj::set_str(&mut t, "description", function.get("description").bytes());
-            let mut schema = function_schema(&function);
             if let Some(keys) = property_keys.get(&sanitized) {
                 schema = keys.schema(&schema);
             }
@@ -382,16 +397,15 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
             if !gj::get(&t, "cache_control").exists() {
                 t = common::attach_cache_control(t, &function);
             }
-            let mut strict = function.get("strict");
-            if !strict.exists() {
-                strict = tool.get("strict");
-            }
             if strict.is_bool() {
                 gj::set_bool(&mut t, "strict", strict.kind == Kind::True);
             }
             converted.push(t);
             true
         });
+        if let Some(error) = refused {
+            return Err(error);
+        }
         if converted.is_empty() {
             gj::delete(out, "tools");
         } else {
@@ -407,15 +421,15 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
             r#"{"type":"auto"}"#
         };
         gj::set_raw(out, "tool_choice", choice);
-        return;
+        return Ok(());
     }
     if !choice.exists() || choice.kind == Kind::Null {
-        return;
+        return Ok(());
     }
     let kind = match choice.kind {
         Kind::String => choice.str().into_owned(),
         Kind::Json => choice.get("type").str().into_owned(),
-        _ => return,
+        _ => return Ok(()),
     };
     match (choice.kind, kind.as_str()) {
         (_, "none") => {
@@ -442,6 +456,7 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// convertOpenAIContentPartToClaudePartRaw. A `file` becomes a document Anthropic
