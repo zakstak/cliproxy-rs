@@ -63,7 +63,7 @@ fn chat_messages(instructions: bool) -> Vec<Value> {
 fn public_and_registered_converters_keep_developer_roles_in_place() {
     for instructions in [false, true] {
         let raw = serde_json::to_vec(&responses_body(instructions)).unwrap();
-        let public = parse(&responses_to_chat_completions_body("grok-4.7", &raw, false));
+        let public = parse(&responses_to_chat_completions_body("grok-4.7", &raw, false).unwrap());
         let registered = parse(&translate_request(Format::OpenAIResponse, Format::OpenAI, &CTX, &raw).unwrap());
         for (name, chat) in [("public", public), ("registered", registered)] {
             assert_eq!(
@@ -99,7 +99,7 @@ fn a_developer_turn_is_never_refused_as_an_emptied_user_turn() {
     assert!(refused.0.contains("input_file"), "{}", refused.0);
     // The Chat Completions route ignores the refusal like Go and still sends the body,
     // now with the developer role.
-    let chat = parse(&responses_to_chat_completions_body("grok-4.7", &raw, false));
+    let chat = parse(&responses_to_chat_completions_body("grok-4.7", &raw, false).unwrap());
     assert_eq!(
         chat["messages"],
         json!([
@@ -148,7 +148,7 @@ fn expected_input(instructions: bool) -> Vec<(String, String)> {
 fn grok_muse_and_codex_conversions_keep_the_developer_roles() {
     for instructions in [false, true] {
         let raw = serde_json::to_vec(&responses_body(instructions)).unwrap();
-        let chat = responses_to_chat_completions_body("grok-4.7", &raw, false);
+        let chat = responses_to_chat_completions_body("grok-4.7", &raw, false).unwrap();
         // The registered pair the Grok and Muse executors share.
         let registered = parse(&translate_request(Format::OpenAI, Format::Codex, &CTX, &chat).unwrap());
         // The Codex translated route's strict conversion.
@@ -169,7 +169,7 @@ fn grok_muse_and_codex_conversions_keep_the_developer_roles() {
 #[test]
 fn claude_receives_developer_text_as_system_instructions() {
     let raw = serde_json::to_vec(&responses_body(true)).unwrap();
-    let chat = responses_to_chat_completions_body("claude-sonnet-4-5", &raw, false);
+    let chat = responses_to_chat_completions_body("claude-sonnet-4-5", &raw, false).unwrap();
     let ctx = RequestCtx {
         registry: None,
         model: "claude-sonnet-4-5",

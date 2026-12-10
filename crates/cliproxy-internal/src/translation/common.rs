@@ -1312,6 +1312,8 @@ pub struct UserTurnDrops {
     first: Option<String>,
     /// The first part dropped anywhere, for [`Self::strict_result`].
     any: Option<String>,
+    /// The first part refused outright ([`Self::refuse_part`]).
+    refused: Option<String>,
 }
 
 impl UserTurnDrops {
@@ -1321,6 +1323,28 @@ impl UserTurnDrops {
         }
         if self.any.is_none() {
             self.any = Some(part_type.to_owned());
+        }
+    }
+
+    /// A recognised document or media part that the destination cannot express in a
+    /// documented shape refuses the request whatever else its turn holds: sending the
+    /// rest would silently change what the caller sent (#243). Use it where no Go
+    /// behaviour a client relies on drops the part instead.
+    pub fn refuse_part(&mut self, what: &str) {
+        if self.refused.is_none() {
+            self.refused = Some(what.to_owned());
+        }
+        if self.any.is_none() {
+            self.any = Some(what.to_owned());
+        }
+    }
+
+    /// Only the [`Self::refuse_part`] refusals, for a caller that forwards an emptied
+    /// turn as Go does.
+    pub fn refused(&self) -> Result<(), crate::translation::Error> {
+        match &self.refused {
+            None => Ok(()),
+            Some(t) => Err(crate::translation::Error(format!("unsupported content part: {t}"))),
         }
     }
 
@@ -1348,6 +1372,7 @@ impl UserTurnDrops {
     }
 
     pub fn result(&self) -> Result<(), crate::translation::Error> {
+        self.refused()?;
         match &self.first {
             None => Ok(()),
             Some(t) if t.is_empty() => Err(crate::translation::Error("unsupported content part".into())),
