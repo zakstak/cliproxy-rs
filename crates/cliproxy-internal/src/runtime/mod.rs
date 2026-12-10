@@ -1299,6 +1299,7 @@ pub enum AcquireError {
     Bound {
         id: String,
         retry_after: Option<Duration>,
+        rule: crate::runtime::scheduler::NeverRule,
     },
 }
 
@@ -2195,7 +2196,8 @@ impl CredentialStore {
                         .iter()
                         .find(|(c, _)| c.id == id)
                         .and_then(|(c, m)| scheduler.wait(c, m, now));
-                    return Err(AcquireError::Bound { id, retry_after });
+                    let rule = policy.session_affinity_rebind.rule();
+                    return Err(AcquireError::Bound { id, retry_after, rule });
                 }
             };
             let (c, m) = eligible.iter().find(|(c, _)| c.id == picked.id).unwrap();
