@@ -113,11 +113,11 @@ fn every_request_context_carries_a_fresh_user_turn_and_tool_schema() {
                 .find(|r| r["pair"] == pair_name && r["name"] == case["name"]);
             if invalid_control || named_refusal.is_some() {
                 let error = original_result.expect_err(&format!("{}: explicit schema refusal", case["name"]));
-                assert!(error.0.contains(if invalid_control {
-                    "invalid request:"
-                } else {
-                    "unsupported content part:"
-                }));
+                let contract = match named_refusal {
+                    Some(refusal) if !invalid_control => refusal["contract"].as_str().unwrap(),
+                    _ => "invalid request:",
+                };
+                assert!(error.0.contains(contract), "{}: {error}", case["name"]);
                 continue;
             }
             original_result.unwrap_or_else(|error| {

@@ -1,5 +1,5 @@
 {
-  "provenance": "Explicit schema-boundary cases independently reviewed from their inputs. These are unsupported attachments that empty a user turn, covered directly by request_pair_contract. No recorded Go error or output is consumed. Entries with a `reason` are tool results and files the destination cannot read in a documented shape (#243): such a part refuses the request whatever its turn holds. Removed: a Responses `input_file` with an http(s) `file_url`, which reaches Claude as a URL document source.",
+  "provenance": "Explicit schema-boundary cases independently reviewed from their inputs. These are unsupported attachments that empty a user turn, covered directly by request_pair_contract. No recorded Go error or output is consumed. Entries with a `reason` are tool results and files the destination cannot read in a documented shape (#243): such a part refuses the request whatever its turn holds. Removed: a Responses `input_file` with an http(s) `file_url`, which reaches Claude as a URL document source. The strict Chat tool of `openai-claude` `tools/2` and `compat/tools/2` declares root `anyOf`, `oneOf` and `allOf` unions that Claude cannot take, and folding them into one object would let Claude enforce a wider schema than the client's (#260).",
   "cases": [
     {
       "pair": "claude-codex",
@@ -330,6 +330,18 @@
       "name": "TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_PreservesCustomToolOutputFallbacks:238#3",
       "contract": "unsupported content part:",
       "reason": "a tool output input_image without an image_url, which Chat cannot carry"
+    },
+    {
+      "pair": "openai-claude",
+      "name": "tools/2",
+      "contract": "is strict, but Claude cannot take its root `anyOf`",
+      "reason": "A `strict: true` tool whose root `anyOf` has an object branch: Claude takes one object schema, and the folded union accepts arguments the client's schema rejects (#260)."
+    },
+    {
+      "pair": "openai-claude",
+      "name": "compat/tools/2",
+      "contract": "is strict, but Claude cannot take its root `anyOf`",
+      "reason": "A `strict: true` tool whose root `anyOf` has an object branch: Claude takes one object schema, and the folded union accepts arguments the client's schema rejects (#260)."
     }
   ]
 }
