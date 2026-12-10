@@ -73,6 +73,7 @@ mod codex_claude_response;
 mod codex_responses;
 mod codex_strict;
 mod common;
+mod media;
 mod openai;
 mod openai_claude;
 mod openai_claude_response;
@@ -105,8 +106,11 @@ pub fn map_sanitized_function_name(map: &std::collections::HashMap<Vec<u8>, Vec<
 
 /// ConvertOpenAIResponsesRequestToOpenAIChatCompletions as Go's Chat Completions handler
 /// calls it: the converted body, even when the conversion would refuse an emptied turn.
-pub fn responses_to_chat_completions_body(model: &str, body: &[u8], stream: bool) -> Vec<u8> {
-    openai_responses::convert_with_refusal(model, body, stream).0
+/// A tool output the Chat body cannot carry (audio, video, an unreadable file) is
+/// refused (#243).
+pub fn responses_to_chat_completions_body(model: &str, body: &[u8], stream: bool) -> Result<Vec<u8>, Error> {
+    let (out, drops) = openai_responses::convert_with_refusal(model, body, stream);
+    drops.refused().map(|()| out)
 }
 
 /// ConvertOpenAIRequestToClaudeWithCompat.

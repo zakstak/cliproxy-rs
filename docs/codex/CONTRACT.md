@@ -1301,7 +1301,8 @@ The strict mode is the Codex route's alone.
 | A tool call and its result keep the caller's call ID, however long, and the tool name | All | Responses `call_id` pairing |
 | A tool name over 64 bytes is shortened, and the response maps the short name back | Claude, Chat, Gemini, Interactions | OpenAI function names allow at most 64 characters |
 | A Chat custom tool in its documented nested form, `{"type":"custom","custom":{"name","description","format"}}`, becomes the Responses custom tool `{"type":"custom","name","description","format"}`; a grammar format `{"type":"grammar","grammar":{"syntax","definition"}}` becomes `{"type":"grammar","syntax","definition"}`. A nested custom `tool_choice` becomes `{"type":"custom","name"}`. The nested name takes part in shortening like any declared name, so the declaration, the `tool_choice`, a history `custom` call and the response's name map agree. The flat Responses form is accepted as before (#170) | Chat | OpenAI Chat Completions custom tools and custom tool calls are nested under `custom`; Responses custom tools and `tool_choice` are flat |
-| Claude `tool_result` content becomes `function_call_output` text or input parts (text, images in any representable source, inline PDFs) | Claude | Responses `function_call_output.output` |
+| Claude `tool_result` content becomes `function_call_output` text or input parts (text, images in any representable source, and documents as Claude documents convert below) | Claude | Responses `function_call_output.output` |
+| A Chat tool message's string content is the call's `output` as sent, a JSON-shaped string included (#242) | Chat | Responses `function_call_output.output` takes a string |
 | Generation controls map to their Responses fields: `max_tokens`, `max_completion_tokens`, `maxOutputTokens` and `max_output_tokens` become `max_output_tokens`; `temperature`, `top_p`/`topP`, Chat `user`, `safety_identifier`, `metadata`, `prompt_cache_key`, `prompt_cache_retention` and `verbosity` map unchanged | All | The Responses fields of the same name and meaning. The ChatGPT backend's acceptance of each is the upstream's to judge |
 | A control at its API default needs nothing: an empty `stop`/`stop_sequences`/`stopSequences`, zero penalties, `n` or `candidateCount` of 1, `logprobs: false`, text-only modalities, `store: false`, Gemini `responseMimeType: text/plain` | All | The default means the same in both APIs |
 | Claude `metadata` (an end-user identifier for abuse detection) and Chat `stream_options` are not sent | Claude, Chat | Neither changes the generation. The ChatGPT backend takes no `safety_identifier` (Go removes it from every Codex request), and Responses always reports usage |
@@ -1312,7 +1313,9 @@ The strict mode is the Codex route's alone.
 | `tool_choice`: Claude `auto`, `any` (`required`), `none` and a named tool; Chat choices as sent; Gemini `functionCallingConfig` in either spelling, where `NONE` and `AUTO` map directly and `ANY` becomes `required`, the single allowed function, or `{"type":"allowed_tools","mode":"required","tools":[...]}` for a proper subset of the declared functions | Claude, Chat, Gemini | Responses `tool_choice`, including the documented `allowed_tools` choice |
 | Service tiers: a Chat tier is sent as named (the same names in both APIs); Claude `auto` and Gemini `standard` are the default and need nothing; `fast` and `priority`, and Claude `speed: fast`, become `priority` | Claude, Chat, Gemini, Interactions | Responses `service_tier` |
 | Chat `response_format`: `text`, `json_schema` (to `text.format` with its schema) and `json_object` (to `text.format: {"type":"json_object"}`) | Chat | Responses `text.format` |
-| Images become `input_image` (a data URL, an http(s) URL or a file ID), a PDF becomes `input_file`, and Chat audio becomes `input_audio` | Claude, Chat, Gemini | Responses input parts |
+| Images become `input_image` (a data URL, an http(s) URL or a file ID), and a Chat `file` becomes `input_file` | Claude, Chat, Gemini | Responses input parts |
+| A Claude document becomes input parts by its source (#243): an inline PDF (`base64`) an `input_file` with `file_data`, a PDF `url` an `input_file` with `file_url`, a `text` document its text, and a `content` document its text and images. Its `title` and `context` lead as text | Claude | Anthropic document sources and their `title` and `context`; Responses `input_file` takes `file_data`, `file_id` and `file_url` (OpenAI API reference, `ResponseInputFile`) |
+| Chat `input_audio` becomes `{"type":"input_audio","audio_url":"data:audio/<type>;base64,<data>"}`, `wav` as `audio/wav` and `mp3` as `audio/mpeg` (#243). Another format is refused | Chat | The pinned client sends inline audio as an `input_audio` part with a data URL (`protocol/src/models.rs` `ContentItem::InputAudio`, `AudioReference::Inline`; `protocol/src/local_media.rs`). The Responses API reference lists no audio message part; Chat names `wav` and `mp3` |
 | A JSON-schema output format becomes `text.format`, named `cli_proxy_structured_output` when the source gives no name | Claude, Chat | Responses requires a name for `json_schema` |
 | The Claude Code billing line in system text (`x-anthropic-billing-header:`) is not sent | Claude | Anthropic billing metadata, not an instruction to the model |
 | Claude tool `cache_control` is not sent | Claude | An Anthropic-only caching hint; Responses caches automatically |
@@ -1348,7 +1351,10 @@ Content, including content nested in tool results and system prompts:
 - Claude `redacted_thinking`, server tool blocks and other unknown blocks;
 - a thinking block with reasoning text or a signature that is not Codex encrypted
   content, and a thinking block outside an assistant turn;
-- a document that is not an inline PDF, at the top level or in a `tool_result`;
+- a document Codex cannot read, at the top level or in a `tool_result`: a `file` source
+  (an Anthropic Files API ID), `base64` bytes other than a PDF, a `url` that is not
+  http(s), a `text` or `content` document with nothing in it, a `content` block other
+  than text or an image, or `citations` enabled, since Responses returns no citations;
 - any other block in a `tool_result`;
 - a `tool_result` with `is_error: true`: Responses `function_call_output` has no failure
   status, so the result is refused rather than sent as an ordinary result;
@@ -1358,6 +1364,8 @@ Content, including content nested in tool results and system prompts:
   `tool_removal` blocks, which are unknown blocks here. Anthropic does not document them
   and no retained client is known to send them, so they stay refused; revisit only if Anthropic
   documents them and Claude Code sends them (#170);
+- audio or video in a Chat tool message, and a tool message `file` with no file ID,
+  data or URL;
 - a Chat `refusal` part, an audio part without data, a tool result without its call, a
   duplicated call ID, or a call of an unknown type;
 - a Chat custom tool without a name, nested or flat, and a nested custom tool with members

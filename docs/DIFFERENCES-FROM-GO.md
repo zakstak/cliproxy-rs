@@ -76,6 +76,46 @@ preserves the caller's instruction to disable tool use and follows Anthropic's
 [Messages API tool choice](https://platform.claude.com/docs/en/api/messages/create).
 Chat Completions requests already use this mapping.
 
+## Tool outputs, documents and media in translation
+
+Translated requests keep tool output text, documents and media as the client sent
+them, or refuse them with a 400 that names the part (#242, #243). These rules apply
+to every retained conversion, including the xAI and Meta executors.
+
+- **Tool output strings.** A Responses `function_call_output` or
+  `custom_tool_call_output` string reaches the upstream as the tool's text. This
+  includes a call without its output and a Responses body sent to
+  `/v1/chat/completions`. A Chat tool message string sent to Codex is handled the
+  same way. Go v8.0.35 parses any JSON string and converts an array that contains an
+  image. A directory listing that names an image file can therefore become content
+  parts, and its other entries become JSON text. Only the legacy form still becomes
+  parts: a JSON array that contains only text and image parts, with at least one
+  http(s) or `data:image/` URL and a known `detail`. CLIProxyAPI 7e251896 uses the
+  same rule. A native output array that contains only text parts becomes text parts,
+  not the array's JSON text.
+- **Claude documents to Codex.** Codex receives text, `content` and http(s) URL
+  documents as text, images and `input_file.file_url`. Go v8.0.35 drops them and
+  refuses only a user turn that becomes empty. A document's `title` and `context` come
+  first as text. On the xAI and Meta pair, documents and images in a `tool_result`
+  convert as they do on the Codex translated route. A document or image that Codex
+  cannot read now refuses the request. Go drops it, and the raw block, including its
+  base64 data, can become the output text. On the translated route, a document with
+  `citations` enabled is refused.
+- **Chat audio to Codex.** `input_audio` becomes an `input_audio` part with an
+  `audio_url` data URL (`audio/wav` or `audio/mpeg`), the shape the first-party Codex
+  client sends. Another format is refused. Go v8.0.35 sends top-level `data` and
+  `format` fields, which no Codex or OpenAI source defines.
+- **Files to Claude.** A Chat `file` or Responses `input_file` becomes an inline PDF
+  or decoded plain text. A Responses `file_url` becomes a URL document. PDF data
+  must be base64. A generic
+  media type is inferred from the file name or the `%PDF` signature. Other file types
+  are refused before the upstream request. Go v8.0.35 sends any media type as a base64
+  document, which Anthropic rejects.
+- **Media in tool outputs.** Audio and video in a tool output or tool message are
+  refused for Codex and Claude upstreams and on `/v1/chat/completions`. Files that
+  the upstream cannot read are also refused. Go drops these parts or sends them as
+  JSON text.
+
 ## IPv4-mapped trusted proxy addresses
 
 A bare IPv4-mapped address in `server.trusted-proxies`, such as

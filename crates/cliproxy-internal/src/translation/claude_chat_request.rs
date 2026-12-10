@@ -6,7 +6,8 @@ use crate::text::GoStr;
 use crate::translation::{
     Error, Registered, RequestCtx, claude_chat_response,
     claude_property_keys::PropertyKeys,
-    common::{self, trim_space},
+    common::{self, UserTurnDrops, trim_space},
+    media::{ClaudeDocument, claude_document},
     thinking,
 };
 use std::collections::{HashMap, HashSet};
@@ -188,7 +189,7 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
                         blocks.push(text_part(&content.s));
                     } else if content.is_array() {
                         content.each(|_, part| {
-                            if let Some(p) = content_part(&part) {
+                            if let Some(p) = content_part(&part, &mut drops) {
                                 blocks.push(common::attach_cache_control(p, &part));
                             } else if role == b"user" && matches!(&*part.get("type").s, b"file" | b"input_audio") {
                                 drops.drop_part(&part.get("type").str());
@@ -223,7 +224,7 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
                     let mut msg =
                         br#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"","content":""}]}"#.to_vec();
                     gj::set_str(&mut msg, "content.0.tool_use_id", &id);
-                    match tool_result_content(&target.get("content")) {
+                    match tool_result_content(&target.get("content"), &mut drops) {
                         (value, true) => gj::set_raw(&mut msg, "content.0.content", value),
                         (value, false) => gj::set_str(&mut msg, "content.0.content", value),
                     };
@@ -443,26 +444,27 @@ fn tools(out: &mut Vec<u8>, root: &Res<'_>, property_keys: &HashMap<Vec<u8>, Pro
     }
 }
 
-/// convertOpenAIContentPartToClaudePartRaw.
-fn content_part(part: &Res<'_>) -> Option<Vec<u8>> {
+/// convertOpenAIContentPartToClaudePartRaw. A `file` becomes a document Anthropic
+/// documents ([`claude_document`]); one with bytes no document source takes is refused
+/// through `drops` (#243), where Go v8.0.35 sent any media type as a base64 document.
+/// `file.file_url` is not a Chat field: it is the Responses `input_file.file_url` a
+/// tool output carries on the Chat route, read as the Codex converter reads it.
+fn content_part(part: &Res<'_>, drops: &mut UserTurnDrops) -> Option<Vec<u8>> {
     match &*part.get("type").str() {
         "text" => Some(text_part(&part.get("text").bytes())),
         "image_url" => image_part(&part.get("image_url.url").bytes()),
-        "file" => {
-            let data = part.get("file.file_data").bytes();
-            if !data.starts_with(b"data:") {
-                return None;
+        "file" => match claude_document(
+            &part.get("file.file_data").bytes(),
+            &part.get("file.file_url").bytes(),
+            &part.get("file.filename").bytes(),
+        ) {
+            ClaudeDocument::Block(block) => Some(block),
+            ClaudeDocument::Missing => None,
+            ClaudeDocument::Unsupported(what) => {
+                drops.refuse_part(&what);
+                None
             }
-            let semicolon = data.iter().position(|&c| c == b';')?;
-            let comma = data.iter().position(|&c| c == b',')?;
-            if comma <= semicolon {
-                return None;
-            }
-            let mut doc = br#"{"type":"document","source":{"type":"base64","media_type":"","data":""}}"#.to_vec();
-            gj::set_str(&mut doc, "source.media_type", &data[5..semicolon]);
-            gj::set_str(&mut doc, "source.data", &data[comma + 1..]);
-            Some(doc)
-        }
+        },
         _ => None,
     }
 }
@@ -494,8 +496,10 @@ fn image_part(url: &[u8]) -> Option<Vec<u8>> {
     Some(part)
 }
 
-/// convertOpenAIToolResultContent: `(value, is_raw_json)`.
-fn tool_result_content(content: &Res<'_>) -> (Vec<u8>, bool) {
+/// convertOpenAIToolResultContent: `(value, is_raw_json)`. Claude has no audio or video
+/// block and cannot read an OpenAI file ID, so such a part in a tool message is refused
+/// through `drops` rather than dropped.
+fn tool_result_content(content: &Res<'_>, drops: &mut UserTurnDrops) -> (Vec<u8>, bool) {
     if !content.exists() {
         return (vec![], false);
     }
@@ -507,8 +511,16 @@ fn tool_result_content(content: &Res<'_>) -> (Vec<u8>, bool) {
         content.each(|_, part| {
             if part.kind == Kind::String {
                 parts.push(text_part(&part.s));
-            } else if let Some(p) = content_part(&part) {
+            } else if let Some(p) = content_part(&part, drops) {
                 parts.push(p);
+            } else if matches!(
+                &*part.get("type").s,
+                b"input_audio" | b"audio" | b"input_video" | b"video" | b"video_url"
+            ) {
+                drops.refuse_part(&format!("{} in a tool message", part.get("type").str()));
+            } else if &*part.get("type").s == b"file" {
+                // An OpenAI file ID Anthropic cannot read; refused bytes keep their name.
+                drops.refuse_part("file in a tool message without file_data or an http(s) file_url");
             }
             true
         });
@@ -518,7 +530,7 @@ fn tool_result_content(content: &Res<'_>) -> (Vec<u8>, bool) {
         return (content.raw.to_vec(), false);
     }
     if content.is_object()
-        && let Some(p) = content_part(content)
+        && let Some(p) = content_part(content, drops)
     {
         return (gj::join(&[p]), true);
     }

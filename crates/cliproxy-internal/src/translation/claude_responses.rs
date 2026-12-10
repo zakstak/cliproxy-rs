@@ -10,6 +10,7 @@ use crate::translation::{
     claude_chat_request::{apply_effort, text_part},
     claude_property_keys::PropertyKeys,
     common::{self, trim_space},
+    media::{ClaudeDocument, claude_document},
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,7 +132,7 @@ pub(crate) fn convert(
         }
         match kind.as_slice() {
             b"message" => {
-                let (role, parts, dropped) = message_parts(item);
+                let (role, parts, dropped) = message_parts(item, &mut drops);
                 if role == b"user" {
                     if let Some(dropped) = dropped {
                         drops.drop_part(dropped);
@@ -195,7 +196,7 @@ pub(crate) fn convert(
                 let output_item = last_result.get(&raw_id).unwrap_or(item);
                 let output = output_item.get("output");
                 if raw_id.is_empty() || !emitted_uses.contains(&raw_id) {
-                    pending.parts(b"user", standalone_tool_output(&output));
+                    pending.parts(b"user", standalone_tool_output(&output, &mut drops));
                     continue;
                 }
                 let mut result = br#"{"type":"tool_result","tool_use_id":"","content":""}"#.to_vec();
@@ -205,7 +206,7 @@ pub(crate) fn convert(
                 if trim_space(&output_item.get("status").bytes()).eq_ignore_ascii_case(b"incomplete") {
                     gj::set_bool(&mut result, "is_error", true);
                 }
-                pending.parts(b"user", vec![tool_result_content(result, &output)]);
+                pending.parts(b"user", vec![tool_result_content(result, &output, &mut drops)]);
             }
             b"tool_search_call" if tool_search => {
                 let Some((tool_use, raw_id)) = tool_search_call_to_claude(item, &names.claude_name(TOOL_SEARCH)) else {
@@ -623,30 +624,28 @@ fn image_part(part: &Res<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn file_part(part: &Res<'_>) -> Option<Vec<u8>> {
-    let file = part.get("file_data").bytes().into_owned();
-    if file.is_empty() {
-        return None;
-    }
-    let (mut media, mut data) = (b"application/octet-stream".to_vec(), file.clone());
-    if file.starts_with(b"data:") {
-        let trimmed = &file[5..];
-        if let Some(i) = trimmed.windows(8).position(|w| w == b";base64,") {
-            if i > 0 {
-                media = trimmed[..i].to_vec();
-            }
-            data = trimmed[i + 8..].to_vec();
+/// A Responses `input_file` as a Claude document ([`claude_document`]): `None` when it
+/// has nothing Anthropic can read (an OpenAI file ID only); bytes no document source
+/// takes are refused through `drops` (#243), where Go v8.0.35 sent any media type as a
+/// base64 document.
+fn file_part(part: &Res<'_>, drops: &mut common::UserTurnDrops) -> Option<Vec<u8>> {
+    match claude_document(
+        &part.get("file_data").bytes(),
+        &part.get("file_url").bytes(),
+        &part.get("filename").bytes(),
+    ) {
+        ClaudeDocument::Block(block) => Some(block),
+        ClaudeDocument::Missing => None,
+        ClaudeDocument::Unsupported(what) => {
+            drops.refuse_part(&what);
+            None
         }
     }
-    let mut out = br#"{"type":"document","source":{"type":"base64","media_type":"","data":""}}"#.to_vec();
-    gj::set_str(&mut out, "source.media_type", media);
-    gj::set_str(&mut out, "source.data", data);
-    Some(out)
 }
 
 /// One `message` item: its role, Claude content parts and the type of the first part
 /// Claude cannot receive (a file without data, audio).
-fn message_parts(item: &Res<'_>) -> (Vec<u8>, Vec<Vec<u8>>, Option<&'static str>) {
+fn message_parts(item: &Res<'_>, drops: &mut common::UserTurnDrops) -> (Vec<u8>, Vec<Vec<u8>>, Option<&'static str>) {
     let mut role: Vec<u8> = vec![];
     let mut parts = vec![];
     let mut dropped = None;
@@ -678,7 +677,7 @@ fn message_parts(item: &Res<'_>) -> (Vec<u8>, Vec<Vec<u8>>, Option<&'static str>
                     let built = if kind == b"input_image" {
                         image_part(&part)
                     } else {
-                        file_part(&part)
+                        file_part(&part, drops)
                     };
                     if let Some(p) = built {
                         parts.push(common::attach_cache_control(p, &part));
@@ -757,15 +756,45 @@ fn reasoning_parts_text(parts: &Res<'_>) -> Vec<u8> {
     out
 }
 
-fn content_part(part: &Res<'_>) -> Option<Vec<u8>> {
+fn content_part(part: &Res<'_>, drops: &mut common::UserTurnDrops) -> Option<Vec<u8>> {
     match &*part.get("type").bytes() {
         b"input_text" | b"output_text" => {
             let text = part.get("text");
             text.exists().then(|| text_part(&text.bytes()))
         }
         b"input_image" => image_part(part),
-        b"input_file" => file_part(part),
+        b"input_file" => file_part(part, drops),
         _ => None,
+    }
+}
+
+/// A part of a tool output array as a Claude block. A Claude `tool_result` takes text,
+/// images and documents; audio, video, and an image or file Anthropic cannot read are
+/// refused through `drops` (CLIProxyAPI f08cb931) rather than dropped, which could leave
+/// the raw array, base64 included, as the result's text.
+fn tool_output_part(part: &Res<'_>, drops: &mut common::UserTurnDrops) -> Option<Vec<u8>> {
+    let kind = part.get("type");
+    match &*kind.bytes() {
+        b"input_image" => {
+            let image = image_part(part);
+            if image.is_none() {
+                drops.refuse_part("input_image in a tool output without an image_url");
+            }
+            image
+        }
+        b"input_file" => {
+            let file = file_part(part, drops);
+            if file.is_none() {
+                // The first refusal is reported, so bytes file_part refused keep their name.
+                drops.refuse_part("input_file in a tool output without file_data or an http(s) file_url");
+            }
+            file
+        }
+        b"input_audio" | b"audio" | b"input_video" | b"video" | b"video_url" => {
+            drops.refuse_part(&format!("{} in a tool output", kind.str()));
+            None
+        }
+        _ => content_part(part, drops),
     }
 }
 
@@ -775,11 +804,11 @@ fn visible(part: &[u8]) -> bool {
 
 const EMPTY_RESULT: &[u8] = br#"{"type":"text","text":"Tool result was empty."}"#;
 
-fn standalone_tool_output(output: &Res<'_>) -> Vec<Vec<u8>> {
+fn standalone_tool_output(output: &Res<'_>, drops: &mut common::UserTurnDrops) -> Vec<Vec<u8>> {
     if output.is_array() {
         let mut parts = vec![];
         output.each(|_, part| {
-            if let Some(p) = content_part(&part).filter(|p| visible(p)) {
+            if let Some(p) = tool_output_part(&part, drops).filter(|p| visible(p)) {
                 parts.push(p);
             }
             true
@@ -795,7 +824,7 @@ fn standalone_tool_output(output: &Res<'_>) -> Vec<Vec<u8>> {
     vec![text_part(&text)]
 }
 
-fn tool_result_content(mut result: Vec<u8>, output: &Res<'_>) -> Vec<u8> {
+fn tool_result_content(mut result: Vec<u8>, output: &Res<'_>, drops: &mut common::UserTurnDrops) -> Vec<u8> {
     if !output.is_array() {
         gj::set_str(&mut result, "content", output.bytes());
         return result;
@@ -803,7 +832,7 @@ fn tool_result_content(mut result: Vec<u8>, output: &Res<'_>) -> Vec<u8> {
     let mut parts: Vec<Vec<u8>> = vec![];
     let mut media = false;
     output.each(|_, part| {
-        if let Some(p) = content_part(&part) {
+        if let Some(p) = tool_output_part(&part, drops) {
             media |= matches!(gj::get(&p, "type").str().as_ref(), "image" | "document");
             parts.push(p);
         }

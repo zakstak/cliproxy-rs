@@ -389,6 +389,32 @@ async fn unexpressible_content_is_refused_before_the_send() {
     }
 }
 
+/// #242 and #243 on the Chat Completions route: a Responses body's JSON-shaped tool
+/// output reaches Codex as the tool's text, and audio in a tool output, which neither
+/// Chat nor a Responses call output carries, is refused before any upstream request.
+#[tokio::test]
+async fn responses_tool_outputs_on_the_chat_route_keep_text_and_refuse_audio() {
+    let listing = r#"[{"type":"file","name":"a.png"},{"type":"input_image","image_url":"https://example.test/a.png"}]"#;
+    let body = |output: Value| {
+        json!({"model": "gpt-5.5", "input": [
+            {"type": "message", "role": "user", "content": "List the directory."},
+            {"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": output}
+        ], "tools": [{"type": "function", "name": "list_dir", "parameters": {"type": "object"}}]})
+    };
+    let served = proxy(vec![completed()], "").await;
+    let (status, answer) = post(&served.url, "/v1/chat/completions", &body(json!(listing))).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(items(&sent(&served), "function_call_output")[0]["output"], listing);
+
+    let served = proxy(vec![completed()], "").await;
+    let audio = json!([{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]);
+    let (status, answer) = post(&served.url, "/v1/chat/completions", &body(audio)).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer.contains("input_audio in a tool output"), "{answer}");
+    assert!(served.upstream.http().is_empty(), "nothing was sent");
+}
+
 fn chat_request(stream: bool) -> Value {
     json!({
         "model": "gpt-5.5",

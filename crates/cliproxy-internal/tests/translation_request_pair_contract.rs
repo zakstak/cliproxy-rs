@@ -252,7 +252,7 @@ fn attachment_conversion_keeps_bytes_metadata_and_neighboring_text() {
     );
     assert_eq!(
         content[2],
-        json!({"type":"input_audio","data":"c291bmQ=","format":"wav"})
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,c291bmQ="})
     );
     let claude = json!({"messages":[{"role":"user","content":[{"type":"text","text":"pdf"},
         {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"cGRm"}}

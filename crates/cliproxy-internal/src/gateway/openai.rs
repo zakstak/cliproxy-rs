@@ -145,12 +145,16 @@ pub async fn chat_completions(
     let mut stream = fields.get("stream") == Some(&Value::Bool(true));
     // Go converts Responses-shaped payloads sent to this route into Chat Completions.
     // Like Go, the handler ignores the conversion's refusal of an emptied user turn and
-    // sends the converted body.
+    // sends the converted body; a tool output the Chat body cannot carry is refused
+    // before any upstream request, as a translation refusal is on every route.
     if responses_shaped(&body) {
         let model = gojson::gjson_string(fields.get("model"));
-        body = Bytes::from(crate::translation::responses_to_chat_completions_body(
-            &model, &body, stream,
-        ));
+        body = match crate::translation::responses_to_chat_completions_body(&model, &body, stream) {
+            Ok(converted) => Bytes::from(converted),
+            Err(refused) => {
+                return respond::json(400, "application/json", errors::openai_body(400, &refused.0));
+            }
+        };
         stream = peek(&body)
             .get("stream")
             .is_some_and(|v| v.as_bool() == Some(true) || truthy(v));
