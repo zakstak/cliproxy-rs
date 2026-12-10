@@ -108,7 +108,7 @@ fn cache_hints_attach_to_the_intended_block_without_changing_content() {
 
 #[test]
 fn schema_normalization_preserves_constraints_and_merges_object_branches() {
-    use crate::translation::common::normalize_claude_tool_input_schema as normalize;
+    use crate::translation::claude_schema::normalize_tool_input_schema as normalize;
     assert_eq!(value(&normalize(None)), json!({"type":"object","properties":{}}));
     let schema = br#"{"title":"input","properties":{"fixed":{"type":"string"}},"allOf":[{"type":"object","properties":{"added":{"type":"integer"}},"required":["added"]}],"required":["fixed"],"additionalProperties":false}"#;
     assert_eq!(

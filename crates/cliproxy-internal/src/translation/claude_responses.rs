@@ -1499,7 +1499,7 @@ fn tool_parameters<'a>(tool: &Res<'a>) -> Option<Res<'a>> {
 /// The Claude input schema of a function declaration, before property-key renames.
 fn function_schema(tool: &Res<'_>) -> Vec<u8> {
     let params = tool_parameters(tool);
-    common::normalize_claude_tool_input_schema(Some(params.as_ref().map_or(&b""[..], |p| &p.raw)))
+    crate::translation::claude_schema::normalize_tool_input_schema(Some(params.as_ref().map_or(&b""[..], |p| &p.raw)))
 }
 
 /// The property-key renames a function declaration needs on Claude (#77).
@@ -1998,7 +1998,7 @@ fn is_client_tool_search(tool: &Res<'_>) -> bool {
 fn tool_search_tool_to_claude(tool: &Res<'_>, claude_name: &[u8]) -> Vec<u8> {
     let parameters = tool.get("parameters");
     let mut schema = if parameters.is_object() {
-        common::normalize_claude_tool_input_schema(Some(&parameters.raw))
+        crate::translation::claude_schema::normalize_tool_input_schema(Some(&parameters.raw))
     } else {
         TOOL_SEARCH_SCHEMA.to_vec()
     };
