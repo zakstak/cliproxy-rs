@@ -11,6 +11,7 @@ use crate::protocol::json::{self as gj, Kind, Res};
 
 use crate::translation::codex_claude::{short_to_original, shorten_call_id};
 use crate::translation::common::{sanitize_claude_tool_id, sse_event, trim_space};
+use crate::translation::message_items::MessageItems;
 use crate::translation::stream::GoStream;
 use crate::translation::{Error, ResponseCtx};
 
@@ -38,8 +39,10 @@ struct State {
     short_to_original: HashMap<Vec<u8>, Vec<u8>>,
     has_emitted_tool_use: bool,
     block_index: i64,
-    has_text_delta: bool,
+    messages: MessageItems,
     text_open: bool,
+    /// The message whose deltas the open text block shows, once one is known.
+    text_owner: Option<u64>,
     thinking_open: bool,
     thinking_signature: Vec<u8>,
     /// The current reasoning item streamed thinking text.
@@ -173,8 +176,16 @@ impl State {
         }
         let payload = indexed(br#"{"type":"content_block_stop","index":0}"#, self.block_index);
         self.text_open = false;
+        self.text_owner = None;
         self.block_index += 1;
         event(out, "content_block_stop", &payload);
+    }
+
+    /// Closes the open text block unless it shows another message's text than `owner`'s.
+    fn stop_text_of(&mut self, owner: Option<u64>, out: &mut Vec<u8>) {
+        if owner.is_none() || self.text_owner.is_none() || owner == self.text_owner {
+            self.stop_text(out);
+        }
     }
 
     fn start_thinking(&mut self, out: &mut Vec<u8>) {
@@ -600,14 +611,26 @@ impl State {
                 }
             }
             b"response.output_text.delta" => {
-                self.has_text_delta = true;
+                let owner = if root.get("delta").bytes().is_empty() {
+                    None
+                } else {
+                    self.messages.streamed(&root)
+                };
                 self.finalize_thinking(&mut out);
+                // Text of another message is a block of its own, in arrival order.
+                if owner.is_some() && self.text_owner.is_some() && owner != self.text_owner {
+                    self.stop_text(&mut out);
+                }
                 self.start_text(&mut out);
+                if owner.is_some() {
+                    self.text_owner = owner;
+                }
                 self.text_delta(&root.get("delta").bytes(), &mut out);
             }
             b"response.content_part.done" => {
                 if root.get("part.type").bytes().as_ref() == b"output_text" {
-                    self.stop_text(&mut out);
+                    let owner = self.messages.owner(&root, None);
+                    self.stop_text_of(owner, &mut out);
                 }
             }
             b"response.completed" | b"response.incomplete" => {
@@ -642,6 +665,7 @@ impl State {
                         }
                         self.run_queue(&mut out);
                     }
+                    b"message" => self.messages.added(&root, &item),
                     b"reasoning" => {
                         self.stop_text(&mut out);
                         // An earlier reasoning item without output_item.done must not leak
@@ -659,28 +683,34 @@ impl State {
                 let item = root.get("item");
                 match item.get("type").bytes().as_ref() {
                     b"message" => {
-                        if self.has_text_delta {
-                            return vec![out];
-                        }
+                        // A message's text ends with its item, so the next message's
+                        // text is a block of its own.
+                        let owner = self.messages.owner(&root, Some(&item));
                         let content = item.get("content");
-                        if !content.is_array() {
-                            return vec![out];
+                        let parts = if self.messages.done(&root, &item) || !content.is_array() {
+                            vec![]
+                        } else {
+                            content.array()
+                        };
+                        // Text that did not stream: each output_text part as a block of
+                        // its own, as a buffered answer shows it.
+                        let texts: Vec<_> = parts
+                            .iter()
+                            .filter(|part| part.get("type").bytes().as_ref() == b"output_text")
+                            .map(|part| part.get("text").bytes())
+                            .filter(|text| !text.is_empty())
+                            .collect();
+                        if texts.is_empty() {
+                            self.stop_text_of(owner, &mut out);
+                        } else {
+                            self.stop_text(&mut out);
                         }
-                        let mut text = vec![];
-                        content.each(|_, part| {
-                            if part.get("type").bytes().as_ref() == b"output_text" {
-                                text.extend_from_slice(&part.get("text").bytes());
-                            }
-                            true
-                        });
-                        if text.is_empty() {
-                            return vec![out];
+                        for text in texts {
+                            self.finalize_thinking(&mut out);
+                            self.start_text(&mut out);
+                            self.text_delta(&text, &mut out);
+                            self.stop_text(&mut out);
                         }
-                        self.finalize_thinking(&mut out);
-                        self.start_text(&mut out);
-                        self.text_delta(&text, &mut out);
-                        self.stop_text(&mut out);
-                        self.has_text_delta = true;
                     }
                     b"function_call" => {
                         self.finalize_thinking(&mut out);
@@ -1062,4 +1092,83 @@ fn reasoning_item_text(item: &Res<'_>) -> Vec<u8> {
         thinking.clear();
     }
     thinking
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Each streamed Claude text block's text, in order.
+    fn text_blocks(events: &[Value]) -> Vec<String> {
+        let ctx = ResponseCtx {
+            model: "gpt-test",
+            original_request: b"{}",
+            translated_request: b"",
+            tool_search: false,
+        };
+        let mut stream = go_stream(&ctx);
+        let mut blocks: Vec<String> = vec![];
+        for event in events {
+            let line = format!("data: {event}");
+            for chunk in stream.line(line.as_bytes()).unwrap() {
+                for data in String::from_utf8(chunk)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                {
+                    let e: Value = serde_json::from_str(data).unwrap();
+                    match e["type"].as_str() {
+                        Some("content_block_start") if e["content_block"]["type"] == "text" => {
+                            blocks.push(String::new())
+                        }
+                        Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
+                            blocks
+                                .last_mut()
+                                .unwrap()
+                                .push_str(e["delta"]["text"].as_str().unwrap());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        blocks
+    }
+
+    /// #244: two open messages whose deltas interleave never share a text block; each
+    /// run of one message's text is a block of its own, in arrival order.
+    #[test]
+    fn interleaved_messages_keep_their_text_apart() {
+        let added = |i: u64, id: &str| json!({"type":"response.output_item.added","output_index":i,"item":{"type":"message","id":id,"role":"assistant","content":[]}});
+        let delta = |i: u64, id: &str, text: &str| json!({"type":"response.output_text.delta","output_index":i,"item_id":id,"content_index":0,"delta":text});
+        let done = |i: u64, id: &str, text: &str| json!({"type":"response.output_item.done","output_index":i,"item":{"type":"message","id":id,"role":"assistant","content":[{"type":"output_text","text":text}]}});
+        let events = [
+            added(0, "msg_a"),
+            added(1, "msg_b"),
+            delta(0, "msg_a", "A1"),
+            delta(0, "msg_a", "A2"),
+            delta(1, "msg_b", "B1"),
+            delta(0, "msg_a", "A3"),
+            done(0, "msg_a", "A1A2A3"),
+            done(1, "msg_b", "B1"),
+        ];
+        assert_eq!(text_blocks(&events), ["A1A2", "B1", "A3"]);
+
+        // A message that ends, by its part or its item, does not close the block of
+        // another message that is still streaming.
+        let part_done = |i: u64, id: &str| json!({"type":"response.content_part.done","output_index":i,"item_id":id,"content_index":0,"part":{"type":"output_text","text":""}});
+        let events = [
+            added(0, "msg_a"),
+            added(1, "msg_b"),
+            delta(0, "msg_a", "A1"),
+            delta(1, "msg_b", "B1"),
+            part_done(0, "msg_a"),
+            done(0, "msg_a", "A1"),
+            delta(1, "msg_b", "B2"),
+            part_done(1, "msg_b"),
+            done(1, "msg_b", "B1B2"),
+        ];
+        assert_eq!(text_blocks(&events), ["A1", "B1B2"]);
+    }
 }

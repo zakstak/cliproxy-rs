@@ -1377,6 +1377,7 @@ The strict mode is the Codex route's alone.
 | A system prompt becomes a leading `developer` message (Claude `system` text blocks, a Chat `system` message, Gemini `systemInstruction` text parts); an Interactions system instruction becomes `instructions` | All | First-party base instructions as a developer message (`core/src/client.rs:1214-1224`); Responses `instructions` |
 | A tool declaration becomes `{"type":"function","name","description","parameters","strict"}` from Claude `input_schema`, Chat `function.parameters`, Gemini `parameters` or `parametersJsonSchema`, or an Interactions declaration. The schema is the caller's, as sent: `$schema`, `pattern`, `patternProperties`, literal data and unknown keywords stay. In a Gemini `parameters` schema only, an upper-case `type` name becomes the JSON Schema name, and only at schema positions (the schema itself, `properties` values, `items`, `anyOf` entries). `parametersJsonSchema` is JSON Schema already and is not changed | All | Responses function tools; first-party `tools/src/responses_api.rs:33-45` (`strict: false` when the caller sets none); Gemini `Type` enum against JSON Schema `type` |
 | A tool call and its result keep the caller's call ID, however long, and the tool name | All | Responses `call_id` pairing |
+| A Chat tool message answers the call its `tool_call_id` names, also after later user, system or assistant messages, and its output stays where the client put it. A tool message without an ID answers only the calls of the latest assistant message (#244) | Chat | Responses pairs an output with its call by `call_id` anywhere after the call: first-party Codex collects outputs across the whole history and adds one only for a call that has none (`core/src/context_manager/normalize.rs:21-60` `ensure_call_outputs_present`, `:171-230` `remove_orphan_outputs`) |
 | A tool name over 64 bytes is shortened, and the response maps the short name back | Claude, Chat, Gemini, Interactions | OpenAI function names allow at most 64 characters |
 | A Chat custom tool in its documented nested form, `{"type":"custom","custom":{"name","description","format"}}`, becomes the Responses custom tool `{"type":"custom","name","description","format"}`; a grammar format `{"type":"grammar","grammar":{"syntax","definition"}}` becomes `{"type":"grammar","syntax","definition"}`. A nested custom `tool_choice` becomes `{"type":"custom","name"}`. The nested name takes part in shortening like any declared name, so the declaration, the `tool_choice`, a history `custom` call and the response's name map agree. The flat Responses form is accepted as before (#170) | Chat | OpenAI Chat Completions custom tools and custom tool calls are nested under `custom`; Responses custom tools and `tool_choice` are flat |
 | Claude `tool_result` content becomes `function_call_output` text or input parts (text, images in any representable source, and documents as Claude documents convert below) | Claude | Responses `function_call_output.output` |
@@ -1444,8 +1445,10 @@ Content, including content nested in tool results and system prompts:
   documents them and Claude Code sends them (#170);
 - audio or video in a Chat tool message, and a tool message `file` with no file ID,
   data or URL;
-- a Chat `refusal` part, an audio part without data, a tool result without its call, a
-  duplicated call ID, or a call of an unknown type;
+- a Chat `refusal` part, an audio part without data, a tool result without its call (an
+  ID-less result after a later message included), a duplicated call ID, a result whose
+  ID two unanswered calls of different assistant messages share, once the batch that
+  declared the second has ended (#244), or a call of an unknown type;
 - a Chat custom tool without a name, nested or flat, and a nested custom tool with members
   beside `type` and `custom`;
 - Gemini `executableCode` and other parts it cannot convert, a thought with text, a
@@ -1476,6 +1479,22 @@ gets a signature-only block, which the client sends back as the opaque `reasonin
 item; an unsigned blank block would be refused on that replay, because Codex cannot
 carry reasoning text without its encrypted content (#168). Test: `codex_translated.rs`
 `reasoning_summaries_read_the_same_streamed_and_buffered`.
+
+Each assistant `message` item reaches the client once, in the order the upstream sends
+it (#244). Its text streams as its `output_text.delta` events. A message whose text
+arrives only on its `output_item.done`, a stream first-party Codex reads
+(`codex-api/src/sse/responses.rs:821-888`), is shown from that item. A delta counts for
+the item it names by `item_id` or `output_index` (OpenAI's
+[streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events)),
+and a delta that names neither counts for the only open message, as the first-party
+reader takes it (`:394-398`, `:780-820`). So one message's deltas neither hide another
+message's done-only text nor let their own text repeat. A Claude client gets each
+message as its own text blocks. A Chat client gets the texts in order with nothing
+between them, as a buffered answer joins them and as OpenAI's `Response.output_text`
+does. A stream keeps arrival order: when two messages overlap, a done-only text follows
+the text that already streamed. Fixtures `sse-messages-done-only`,
+`sse-message-deltas-then-done-only` and `sse-overlapping-messages`. Test:
+`gateway_codex_translated.rs` `each_answer_message_reaches_the_client_once_in_order`.
 
 An assistant message's `phase` (#112) is not translated. `commentary` is visible mid-turn
 text that tool calls may follow, and `final_answer` the turn's answer
