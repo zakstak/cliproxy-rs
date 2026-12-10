@@ -1402,6 +1402,13 @@ impl<'a> Ctx<'a> {
         if cpa_owns_cache {
             body = cloak::ensure_cache_control(cloak::materialize_top_level_cache(body));
         }
+        // The caller's TTL choices, read before the four-marker limit can drop an early
+        // breakpoint that carried one (Go bb282dba).
+        let (caller_5m, caller_1h) = if cpa_owns_cache {
+            cloak::explicit_ttls(&body)
+        } else {
+            (false, false)
+        };
         body = cloak::enforce_cache_limit(body, 4);
         if top_1h {
             body = cloak::upgrade_ttl(body, "1h");
@@ -1409,10 +1416,21 @@ impl<'a> Ctx<'a> {
         body = cloak::strip_prompt_cache_options(body);
         let subagent = signals::subagent(&req.headers, &body);
         let subagent_1h = subagent && signals::subagent_requests_1h(&req.headers, &body);
-        if cpa_owns_cache && self.cli_profile && (!subagent || subagent_1h) && !probe {
-            body = cloak::upgrade_ttl(body, "1h");
-        } else if (probe || (subagent && !subagent_1h)) && !explicit {
-            body = cloak::strip_ttl(body);
+        // `applyClaudeCacheControlTTLPolicy` (Go bb282dba). A caller marker's `ttl` is
+        // never rewritten here. When the caller chose 5m and nowhere 1h, CPA's markers
+        // stay 5m too: a 1h marker before theirs would bill their prefix at the 1h rate.
+        if probe || (subagent && !subagent_1h) {
+            if !explicit {
+                body = cloak::strip_ttl(body);
+            }
+        } else if cpa_owns_cache {
+            let (has_5m, has_1h) = cloak::explicit_ttls(&body);
+            let caller_5m_only = (has_5m || caller_5m) && !has_1h && !caller_1h;
+            if self.cli_profile && !caller_5m_only {
+                body = cloak::upgrade_ttl(body, "1h");
+            } else if has_1h {
+                body = cloak::upgrade_ttl_before_last_1h(body);
+            }
         }
         if !explicit {
             body = cloak::normalize_ttl(body);

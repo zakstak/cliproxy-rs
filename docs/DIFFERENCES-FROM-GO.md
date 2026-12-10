@@ -67,6 +67,41 @@ malformed or extreme values can no longer wrap into immediate expiry or overflow
 the local deadline. The device flow still observes cancellation and the provider's
 pending, slowdown, denial and expiry outcomes.
 
+## Claude caller cache TTLs
+
+On a cloaked Claude request, a `cache_control` breakpoint that the caller sets keeps
+its `ttl` and `scope`. This applies to system blocks that cloaking moves into the
+conversation and to the first user text block. Go v8.0.35 replaces these markers
+with its default marker and then upgrades them to 1h on Claude Code logins.
+Go adopts the new behavior in
+[`bb282dba`](https://github.com/router-for-me/CLIProxyAPI/commit/bb282dba54e57ea01dcd7e7a66d1763aef27f53c).
+
+- If the caller's breakpoints name `"ttl": "5m"` and none names `"1h"`, the
+  proxy's default breakpoints also stay on the 5-minute cache. A 1h breakpoint
+  ahead of the caller's would bill that prefix at the 1-hour write rate.
+- If a moved system block names `1h` and the first user turn names `5m`, the
+  system text becomes a `<system-reminder>` block before the user text instead of
+  a `role: system` turn after it. Anthropic requires 1h breakpoints before 5m
+  ones, and the proxy otherwise drops the caller's `1h`.
+- On an API key without the Claude Code profile, default breakpoints ahead of a
+  caller's `1h` breakpoint also become 1h. Go v8.0.35 leaves them at 5m and
+  drops the caller's `1h`.
+
+Requests whose breakpoints name no `ttl`, and requests with
+`prompt_cache_options.mode: explicit`, keep their behavior. Go's newer
+`cloak.cache-ttl` setting and `cloak_cache_ttl` credential attribute are not read.
+
+For OpenAI Responses clients, a `cache_control` object on a `function_call_output`
+or `custom_tool_call_output` item, or on one of its output parts, now reaches
+Claude on the `tool_result` block. The last marked part takes precedence over the
+item. The nested `tool_result.content` carries no marker. An output with no
+matching call keeps each part's marker on the text it becomes, and a result that
+pairing repair turns into text keeps its marker. Go v8.0.35 drops these markers.
+Go adopts them in
+[`8cab158f`](https://github.com/router-for-me/CLIProxyAPI/commit/8cab158fe4322f0b725c007c1cb865e45fb4e4ed).
+Anthropic documents breakpoints on tool results in
+[prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+
 ## Responses tool choice on Claude
 
 A Responses request with `tool_choice: "none"` now reaches Claude with

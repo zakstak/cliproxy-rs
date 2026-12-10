@@ -195,7 +195,7 @@ pub(crate) fn convert(
                 let output_item = last_result.get(&raw_id).unwrap_or(item);
                 let output = output_item.get("output");
                 if raw_id.is_empty() || !emitted_uses.contains(&raw_id) {
-                    pending.parts(b"user", standalone_tool_output(&output));
+                    pending.parts(b"user", standalone_tool_output(output_item, &output));
                     continue;
                 }
                 let mut result = br#"{"type":"tool_result","tool_use_id":"","content":""}"#.to_vec();
@@ -205,7 +205,14 @@ pub(crate) fn convert(
                 if trim_space(&output_item.get("status").bytes()).eq_ignore_ascii_case(b"incomplete") {
                     gj::set_bool(&mut result, "is_error", true);
                 }
-                pending.parts(b"user", vec![tool_result_content(result, &output)]);
+                let (mut result, part_marker) = tool_result_content(result, &output);
+                // Anthropic documents breakpoints on tool_result blocks; the nested
+                // content stays unmarked. The last marked output part names the
+                // breakpoint, else the output item itself (Go 8cab158f).
+                if !part_marker.is_some_and(|part| attach_marker(&mut result, &part)) {
+                    attach_marker(&mut result, output_item);
+                }
+                pending.parts(b"user", vec![result]);
             }
             b"tool_search_call" if tool_search => {
                 let Some((tool_use, raw_id)) = tool_search_call_to_claude(item, &names.claude_name(TOOL_SEARCH)) else {
@@ -775,52 +782,101 @@ fn visible(part: &[u8]) -> bool {
 
 const EMPTY_RESULT: &[u8] = br#"{"type":"text","text":"Tool result was empty."}"#;
 
-fn standalone_tool_output(output: &Res<'_>) -> Vec<Vec<u8>> {
+/// `attachClaudeCacheControl`: `src`'s valid `cache_control` on `dst`, unless `dst` is a
+/// block that cannot hold a breakpoint (thinking, blank text). Whether it was attached.
+fn attach_marker(dst: &mut Vec<u8>, src: &Res<'_>) -> bool {
+    let cc = src.get("cache_control");
+    if !common::valid_cache_control(&cc) {
+        return false;
+    }
+    match &*gj::get(dst, "type").bytes() {
+        b"thinking" | b"redacted_thinking" => return false,
+        b"text" if trim_space(&gj::get(dst, "text").bytes()).is_empty() => return false,
+        _ => {}
+    }
+    gj::set_raw(dst, "cache_control", &cc.raw)
+}
+
+/// A tool output with no matching call, as user content. Each part keeps its own
+/// marker; a dropped blank part's marker moves to the part before it, and the output
+/// item's marker goes on the last part when that has none (Go 8cab158f).
+fn standalone_tool_output(item: &Res<'_>, output: &Res<'_>) -> Vec<Vec<u8>> {
+    let mut dropped_marker = None;
     if output.is_array() {
-        let mut parts = vec![];
+        let mut parts: Vec<Vec<u8>> = vec![];
         output.each(|_, part| {
-            if let Some(p) = content_part(&part).filter(|p| visible(p)) {
-                parts.push(p);
+            let Some(mut p) = content_part(&part) else {
+                return true;
+            };
+            if !visible(&p) {
+                match parts.last_mut() {
+                    Some(prev) if !gj::get(prev, "cache_control").exists() => {
+                        attach_marker(prev, &part);
+                    }
+                    Some(_) => {}
+                    None if common::valid_cache_control(&part.get("cache_control")) => {
+                        dropped_marker = Some(part);
+                    }
+                    None => {}
+                }
+                return true;
             }
+            attach_marker(&mut p, &part);
+            parts.push(p);
             true
         });
-        if !parts.is_empty() {
+        if let Some(last) = parts.last_mut() {
+            if !gj::get(last, "cache_control").exists() {
+                attach_marker(last, item);
+            }
             return parts;
         }
     }
     let text = output.bytes();
     if output.is_array() || trim_space(&text).is_empty() {
-        return vec![EMPTY_RESULT.to_vec()];
+        let mut empty = EMPTY_RESULT.to_vec();
+        if !dropped_marker.is_some_and(|part| attach_marker(&mut empty, &part)) {
+            attach_marker(&mut empty, item);
+        }
+        return vec![empty];
     }
-    vec![text_part(&text)]
+    let mut part = text_part(&text);
+    attach_marker(&mut part, item);
+    vec![part]
 }
 
-fn tool_result_content(mut result: Vec<u8>, output: &Res<'_>) -> Vec<u8> {
+/// The tool_result `content` for `output`, and the last output part with a valid
+/// `cache_control`, which belongs on the tool_result block itself.
+fn tool_result_content<'a>(mut result: Vec<u8>, output: &Res<'a>) -> (Vec<u8>, Option<Res<'a>>) {
     if !output.is_array() {
         gj::set_str(&mut result, "content", output.bytes());
-        return result;
+        return (result, None);
     }
     let mut parts: Vec<Vec<u8>> = vec![];
     let mut media = false;
+    let mut marker = None;
     output.each(|_, part| {
         if let Some(p) = content_part(&part) {
             media |= matches!(gj::get(&p, "type").str().as_ref(), "image" | "document");
             parts.push(p);
+            if common::valid_cache_control(&part.get("cache_control")) {
+                marker = Some(part);
+            }
         }
         true
     });
     if parts.is_empty() {
         gj::set_str(&mut result, "content", &output.raw);
-        return result;
+        return (result, marker);
     }
     if parts.len() == 1 && !media && gj::get(&parts[0], "type").str() == "text" {
         let text = gj::get(&parts[0], "text").bytes().into_owned();
         gj::set_str(&mut result, "content", text);
-        return result;
+        return (result, marker);
     }
     gj::delete(&mut result, "content");
     gj::set_raw(&mut result, "content", gj::join(&parts));
-    result
+    (result, marker)
 }
 
 fn strip_trailing_thinking(messages: &mut Vec<Vec<u8>>) {
@@ -949,12 +1005,17 @@ fn normalize_tool_result_message(msg: &[u8], answered: &HashSet<Vec<u8>>) -> Opt
             if !answered.contains(&*block.get("tool_use_id").bytes()) {
                 changed = true;
                 seen_other = true;
-                let text = tool_result_text_parts(&block);
+                let mut text = tool_result_text_parts(&block);
                 if text.is_empty() {
-                    others.push(EMPTY_RESULT.to_vec());
-                } else {
-                    others.extend(text);
+                    text.push(EMPTY_RESULT.to_vec());
                 }
+                // The orphan's breakpoint stays on the text it folds into (Go 8cab158f).
+                if let Some(last) = text.last_mut()
+                    && !gj::get(last, "cache_control").exists()
+                {
+                    attach_marker(last, &block);
+                }
+                others.extend(text);
                 return true;
             }
             results.push(block.raw.to_vec());
@@ -2074,4 +2135,201 @@ fn tool_search_output_content(
     let mut text = br#"{"text":""}"#.to_vec();
     gj::set_str(&mut text, "text", tool_search_output_text(item, names));
     gj::get(&text, "text").raw.to_vec()
+}
+
+#[cfg(test)]
+mod cache_marker_tests {
+    //! #239: a Responses tool output's `cache_control` reaches Claude where Anthropic
+    //! documents breakpoints (prompt caching: tool_result blocks and user content), with
+    //! the caller's `ttl`, and never inside `tool_result.content`.
+    use crate::translation::{Format, RequestCtx, translate_request};
+    use serde_json::{Value, json};
+
+    fn five() -> Value {
+        json!({"type":"ephemeral","ttl":"5m"})
+    }
+    fn hour() -> Value {
+        json!({"type":"ephemeral","ttl":"1h"})
+    }
+
+    fn convert(input: Value) -> Value {
+        let ctx = RequestCtx {
+            registry: None,
+            model: "claude-sonnet-4-6",
+            stream: false,
+            tool_search: false,
+            system_turns: false,
+        };
+        let body = json!({
+            "model":"claude-sonnet-4-6",
+            "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+            "input":input,
+        });
+        let out = translate_request(
+            Format::OpenAIResponse,
+            Format::Claude,
+            &ctx,
+            body.to_string().as_bytes(),
+        )
+        .unwrap();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
+    }
+    fn call(id: &str) -> Value {
+        json!({"type":"function_call","call_id":id,"name":"lookup","arguments":"{}"})
+    }
+    fn output(id: &str, output: Value, marker: Option<Value>) -> Value {
+        let mut item = json!({"type":"function_call_output","call_id":id,"output":output});
+        if let Some(marker) = marker {
+            item["cache_control"] = marker;
+        }
+        item
+    }
+    fn text(text: &str, marker: Option<Value>) -> Value {
+        let mut part = json!({"type":"input_text","text":text});
+        if let Some(marker) = marker {
+            part["cache_control"] = marker;
+        }
+        part
+    }
+
+    /// Every content block of every message, in order.
+    fn blocks(sent: &Value) -> Vec<Value> {
+        sent["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+            .collect()
+    }
+
+    fn tool_result(sent: &Value) -> Value {
+        let results: Vec<_> = blocks(sent)
+            .into_iter()
+            .filter(|b| b["type"] == "tool_result")
+            .collect();
+        assert_eq!(results.len(), 1, "{sent}");
+        results[0].clone()
+    }
+
+    #[test]
+    fn paired_tool_results_carry_the_callers_marker_on_the_outer_block() {
+        for (name, parts, item, want) in [
+            (
+                "part marker",
+                json!([text("alpha", Some(five())), text("beta", None)]),
+                None,
+                Some(five()),
+            ),
+            (
+                "last part marker wins over the item",
+                json!([text("alpha", Some(five())), text("beta", Some(hour()))]),
+                Some(json!({"type":"ephemeral"})),
+                Some(hour()),
+            ),
+            (
+                "item marker without part markers",
+                json!([text("alpha", None), text("beta", None)]),
+                Some(hour()),
+                Some(hour()),
+            ),
+            ("string output", json!("alpha"), Some(five()), Some(five())),
+            (
+                "invalid markers are not breakpoints",
+                json!([text("alpha", Some(json!({"type":"persistent"})))]),
+                Some(Value::Null),
+                None,
+            ),
+        ] {
+            let sent = convert(json!([user("q"), call("call_1"), output("call_1", parts, item)]));
+            let result = tool_result(&sent);
+            assert_eq!(result.get("cache_control").cloned(), want, "{name}: {sent}");
+            if let Some(content) = result["content"].as_array() {
+                assert!(
+                    content.iter().all(|p| p.get("cache_control").is_none()),
+                    "{name}: {sent}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_tool_outputs_keep_part_and_item_markers() {
+        for (name, out, item, want) in [
+            (
+                "each part keeps its own marker",
+                json!([text("alpha", Some(five())), text("beta", None)]),
+                Some(hour()),
+                vec![("alpha", Some(five())), ("beta", Some(hour()))],
+            ),
+            (
+                "a dropped blank part's marker moves to the part before it",
+                json!([text("alpha", None), text("  ", Some(hour()))]),
+                None,
+                vec![("alpha", Some(hour()))],
+            ),
+            (
+                "the earlier marker stays when the blank part follows a marked one",
+                json!([text("alpha", Some(five())), text("", Some(hour()))]),
+                None,
+                vec![("alpha", Some(five()))],
+            ),
+            (
+                "an empty output keeps a dropped part's marker before the item's",
+                json!([text("", Some(five()))]),
+                Some(hour()),
+                vec![("Tool result was empty.", Some(five()))],
+            ),
+            (
+                "an empty output falls back to the item marker",
+                json!([text(" ", None)]),
+                Some(hour()),
+                vec![("Tool result was empty.", Some(hour()))],
+            ),
+            (
+                "string output",
+                json!("alpha"),
+                Some(five()),
+                vec![("alpha", Some(five()))],
+            ),
+        ] {
+            let sent = convert(json!([user("q"), output("unmatched", out, item)]));
+            let all = blocks(&sent);
+            let got: Vec<_> = all[1..]
+                .iter()
+                .map(|b| (b["text"].as_str().unwrap().to_owned(), b.get("cache_control").cloned()))
+                .collect();
+            let want: Vec<_> = want.into_iter().map(|(t, m)| (t.to_owned(), m)).collect();
+            assert_eq!(got, want, "{name}: {sent}");
+            assert!(all.iter().all(|b| b["type"] != "tool_result"), "{name}: {sent}");
+        }
+    }
+
+    /// A result whose call is not in the turn before it folds to text during pairing
+    /// repair; the text keeps the result's breakpoint.
+    #[test]
+    fn orphan_results_folded_by_pairing_repair_keep_their_marker() {
+        for (name, out, want) in [
+            ("text", json!("late output"), ("late output", hour())),
+            ("empty", json!(""), ("Tool result was empty.", hour())),
+        ] {
+            let sent = convert(json!([
+                user("q"),
+                call("call_1"),
+                user("interrupting"),
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"noted"}]},
+                output("call_1", out, Some(hour())),
+            ]));
+            let last = sent["messages"].as_array().unwrap().last().unwrap().clone();
+            assert_eq!(last["role"], "user", "{name}: {sent}");
+            let content = last["content"].as_array().unwrap();
+            assert!(content.iter().all(|b| b["type"] != "tool_result"), "{name}: {sent}");
+            let folded = content.last().unwrap();
+            assert_eq!(folded["text"], want.0, "{name}: {sent}");
+            assert_eq!(folded["cache_control"], want.1, "{name}: {sent}");
+        }
+    }
 }

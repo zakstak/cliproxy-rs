@@ -476,8 +476,22 @@ async fn prepare_native_contract(
     cfg: &Config,
     count: bool,
 ) -> Result<Prepared, ExecError> {
+    prepare_contract(Format::Claude, body, headers, credential, cfg, count).await
+}
+
+/// [`prepare_native_contract`] for a client speaking `source`.
+async fn prepare_contract(
+    source: Format,
+    body: &str,
+    headers: http::HeaderMap,
+    credential: &Credential,
+    cfg: &Config,
+    count: bool,
+) -> Result<Prepared, ExecError> {
     let executor = ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
     let mut req = client_request(body.to_owned(), headers);
+    req.source_format = source;
+    req.response_format = source;
     req.operation = if count {
         Operation::CountTokens
     } else {
@@ -575,6 +589,181 @@ async fn cache_ownership_and_subagent_ttl_are_explicit() {
         }
         assert!(prepared.body.contains("Keep this prefix"));
     }
+}
+
+/// Every breakpoint in evaluation order (tools, system, messages): the text of its block
+/// (empty for a non-text block) and its marker.
+fn breakpoints(body: &str) -> Vec<(String, Value)> {
+    signals::blocks(body)
+        .into_iter()
+        .filter_map(|(_, block)| {
+            let block: Value = serde_json::from_str(&block).unwrap();
+            let marker = block.get("cache_control").cloned()?;
+            Some((block["text"].as_str().unwrap_or_default().to_owned(), marker))
+        })
+        .collect()
+}
+
+/// Anthropic's prompt caching rule: a 1h breakpoint must come before every 5m one.
+fn assert_ttl_order(body: &str, name: &str) {
+    let ttls: Vec<_> = breakpoints(body)
+        .into_iter()
+        .map(|(_, cc)| cc["ttl"].as_str().unwrap_or("5m").to_owned())
+        .collect();
+    let first_5m = ttls.iter().position(|t| t == "5m").unwrap_or(ttls.len());
+    assert!(ttls[first_5m..].iter().all(|t| t == "5m"), "{name}: {ttls:?}");
+    assert!(ttls.len() <= 4, "{name}: {ttls:?}");
+}
+
+/// #239: a caller's own `ttl` survives cloaking. When the caller picks 5m and never 1h,
+/// CPA's default breakpoints stay 5m as well: a 1h breakpoint ahead of the caller's
+/// would bill that prefix at the 1h write rate (Anthropic prompt caching, "Mixing
+/// different TTLs").
+#[tokio::test]
+async fn caller_cache_ttls_survive_cloaking() {
+    let cfg = Config::parse("").unwrap();
+    let credential = harness_credential();
+    let five = serde_json::json!({"type":"ephemeral","ttl":"5m"});
+    let hour = serde_json::json!({"type":"ephemeral","ttl":"1h"});
+    let tool = |name: &str, cc: Option<&Value>| {
+        let mut t = serde_json::json!({"name":name,"input_schema":{"type":"object"}});
+        if let Some(cc) = cc {
+            t["cache_control"] = cc.clone();
+        }
+        t
+    };
+    let text = |text: &str, cc: Option<&Value>| {
+        let mut t = serde_json::json!({"type":"text","text":text});
+        if let Some(cc) = cc {
+            t["cache_control"] = cc.clone();
+        }
+        t
+    };
+
+    // claude-sonnet-4-6 takes caller system text as reminders in the first user turn;
+    // claude-opus-5 takes it as `role: system` turns after the leading user run.
+    const MODELS: [&str; 2] = ["claude-sonnet-4-6", "claude-opus-5"];
+    let holding = |marks: &[(String, Value)], text: &str| {
+        marks
+            .iter()
+            .find(|(t, _)| t.contains(text))
+            .map(|(_, cc)| cc.clone())
+            .unwrap_or_else(|| panic!("{text}: {marks:?}"))
+    };
+
+    // 5m on the caller's system block and first user text: both kept, nothing 1h.
+    for model in MODELS {
+        let body = serde_json::json!({"model":model,"max_tokens":128,"tools":[tool("lookup", None)],"system":[text("House rules", Some(&five))],"messages":[{"role":"user","content":[text("Keep this prefix", Some(&five))]}]});
+        let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, false)
+            .await
+            .unwrap();
+        let marks = breakpoints(&prepared.body);
+        assert_eq!(holding(&marks, "House rules"), five, "{model}");
+        assert_eq!(holding(&marks, "Keep this prefix"), five, "{model}");
+        assert!(!signals::has_1h_ttl(&prepared.body), "{model}: {marks:?}");
+        assert_ttl_order(&prepared.body, model);
+    }
+
+    // A caller marker evicted by the four-breakpoint limit still names the caller's
+    // choice: the remaining CPA markers stay 5m.
+    let body = serde_json::json!({"model":"claude-opus-5","max_tokens":128,"tools":[tool("first", Some(&five)), tool("second", Some(&serde_json::json!({"type":"ephemeral"})))],"system":"House rules","messages":[{"role":"user","content":"Keep this prefix"}]});
+    let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, false)
+        .await
+        .unwrap();
+    let marks = breakpoints(&prepared.body);
+    assert_eq!(marks.len(), 4, "{marks:?}");
+    assert!(marks.iter().all(|(_, cc)| cc.get("ttl").is_none()), "{marks:?}");
+
+    // A 1h system block ahead of a 5m first user text: moving the system block after
+    // the user turn would put the 1h breakpoint after the 5m one, so it becomes a
+    // reminder before the user text, on Messages and count_tokens alike.
+    for model in MODELS {
+        let body = serde_json::json!({"model":model,"max_tokens":128,"tools":[tool("lookup", None)],"system":[text("House rules", Some(&hour))],"messages":[{"role":"user","content":[text("Keep this prefix", Some(&five))]},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]});
+        for count in [false, true] {
+            let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, count)
+                .await
+                .unwrap();
+            let sent: Value = serde_json::from_str(&prepared.body).unwrap();
+            let messages = sent["messages"].as_array().unwrap();
+            assert!(
+                messages.iter().all(|m| m["role"] != "system"),
+                "{model} count={count}: {sent}"
+            );
+            let first = messages[0]["content"].as_array().unwrap();
+            let reminder = first
+                .iter()
+                .position(|b| {
+                    b["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("<system-reminder>\nHouse rules"))
+                })
+                .unwrap_or_else(|| panic!("{model} count={count}: {sent}"));
+            let user = first.iter().position(|b| b["text"] == "Keep this prefix").unwrap();
+            assert!(reminder < user, "{model} count={count}: {sent}");
+            assert_eq!(first[reminder]["cache_control"], hour, "{model} count={count}");
+            assert_eq!(first[user]["cache_control"], five, "{model} count={count}");
+            if !count {
+                assert_ttl_order(&prepared.body, model);
+            }
+        }
+    }
+
+    // An API key cloaked by configuration (no Claude Code profile): CPA's default
+    // markers before the caller's 1h one join it instead of voiding it.
+    let mut key = harness_credential();
+    key.attributes.insert("api_key".into(), "private-test-key".into());
+    let cfg = Config::parse("api-keys:\n  claude:\n    - keys:\n        - api-key: private-test-key\n          cloak:\n            mode: always\n").unwrap();
+    for model in MODELS {
+        let body = serde_json::json!({"model":model,"max_tokens":128,"system":[text("House rules", Some(&hour))],"messages":[{"role":"user","content":"Keep this prefix"}]});
+        let prepared = prepare_native_contract(&body.to_string(), Default::default(), &key, &cfg, false)
+            .await
+            .unwrap();
+        assert!(prepared.body.contains(cloak::CLI_IDENTITY), "{model}");
+        let marks = breakpoints(&prepared.body);
+        let caller = marks.iter().position(|(t, _)| t.contains("House rules")).unwrap();
+        assert_eq!(marks[caller].1, hour, "{model}: {marks:?}");
+        assert!(
+            marks[..caller].iter().all(|(_, cc)| cc["ttl"] == "1h"),
+            "{model}: {marks:?}"
+        );
+        assert_ttl_order(&prepared.body, model);
+    }
+}
+
+/// #239: a Responses tool output's breakpoint reaches Claude on the tool_result block
+/// with the caller's `ttl`, and CPA's own breakpoints follow the caller's 5m choice.
+#[tokio::test]
+async fn responses_tool_output_markers_reach_claude() {
+    let cfg = Config::parse("").unwrap();
+    let five = serde_json::json!({"type":"ephemeral","ttl":"5m"});
+    let body = serde_json::json!({"model":"claude-sonnet-4-6","max_output_tokens":128,
+    "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+    "input":[
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Look it up"}]},
+        {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"found it","cache_control":five}]}
+    ]});
+    let prepared = prepare_contract(
+        Format::OpenAIResponse,
+        &body.to_string(),
+        Default::default(),
+        &harness_credential(),
+        &cfg,
+        false,
+    )
+    .await
+    .unwrap();
+    let sent: Value = serde_json::from_str(&prepared.body).unwrap();
+    let result = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .find(|b| b["type"] == "tool_result")
+        .unwrap();
+    assert_eq!(result["cache_control"], five, "{sent}");
+    assert!(!signals::has_1h_ttl(&prepared.body), "{sent}");
+    assert_ttl_order(&prepared.body, "responses tool output");
 }
 
 #[tokio::test]
