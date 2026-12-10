@@ -2124,7 +2124,12 @@ impl Scheduler {
             {
                 let force = now + force.duration_since(wall).unwrap_or_default();
                 live.force_until = live.force_until.max(Some(force));
-                live.deadline = live.deadline.max(force);
+                if force > live.deadline {
+                    // Evidence belongs to the deadline it set, which no longer stands.
+                    live.deadline = force;
+                    live.signals.clear();
+                    live.signals_account.clear();
+                }
                 return true;
             }
             let mut forced = record.clone();
@@ -2853,6 +2858,26 @@ mod tests {
         assert!(s.clear_unauthorized("a", now));
         assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
         assert_eq!(entry(&s, &c, "m").status, 0);
+        // A live quota whose deadline the longer saved hold takes over loses the quota
+        // evidence that belonged to its own deadline; a shorter hold leaves it.
+        s.record(&c, "q", &hinted(FailureScope::Model, secs(MIN)), &p, now);
+        let quota = s.cooldowns.get_mut(&("a".to_owned(), "q".to_owned())).unwrap();
+        quota
+            .signals
+            .insert("anthropic-ratelimit-unified-status".into(), "rejected".into());
+        quota.signals_account = "account".into();
+        let hold = |until: u64| crate::persistence::cooldown::Record {
+            model: "q".into(),
+            next_retry_after: Some(wall + secs(until)),
+            force_cooldown_until: Some(wall + secs(until)),
+            ..saved.clone()
+        };
+        assert!(s.restore_with(&c, &answered_record(&hold(MIN / 2)), false, secs(H), now, wall, true));
+        assert!(!entry(&s, &c, "q").signals.is_empty(), "the quota's deadline stands");
+        assert!(s.restore_with(&c, &answered_record(&hold(H)), false, secs(H), now, wall, true));
+        let q = entry(&s, &c, "q");
+        assert!(q.signals.is_empty() && q.signals_account.is_empty());
+        assert_eq!(s.wait(&c, "q", now), Some(secs(H)));
     }
 
     fn tag<'a>(creds: &[&'a Credential]) -> Vec<(&'a Credential, &'static str)> {
