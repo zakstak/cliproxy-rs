@@ -15,12 +15,44 @@
 
 use crate::protocol::json::{Kind, Res};
 
+/// Which kinds of a message's content streamed as deltas: `output_text` text
+/// (`response.output_text.delta`) and `refusal` text (`response.refusal.delta`). Each kind
+/// is decided on its own, so a streamed refusal neither hides nor repeats done-only text,
+/// and the other way round (#248).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Streamed {
+    pub(crate) text: bool,
+    pub(crate) refusal: bool,
+}
+
+impl Streamed {
+    /// The kind a delta event streams.
+    fn of(event: &Res<'_>) -> Self {
+        if event.get("type").bytes().as_ref() == b"response.refusal.delta" {
+            Self {
+                text: false,
+                refusal: true,
+            }
+        } else {
+            Self {
+                text: true,
+                refusal: false,
+            }
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.text |= other.text;
+        self.refusal |= other.refusal;
+    }
+}
+
 #[derive(Default)]
 struct Message {
     serial: u64,
     id: Vec<u8>,
     output_index: Option<i64>,
-    streamed: bool,
+    streamed: Streamed,
 }
 
 impl Message {
@@ -36,7 +68,7 @@ pub(crate) struct MessageItems {
     /// Messages seen so far; each message's `serial` is its rank.
     seen: u64,
     /// Text streamed by a delta that named no item while several messages were open.
-    unattributed: bool,
+    unattributed: Streamed,
 }
 
 /// The item ID (the item's `id`, else the event's `item_id`) and numeric output index of
@@ -88,25 +120,27 @@ impl MessageItems {
             serial: self.seen,
             id,
             output_index,
-            streamed: false,
+            streamed: Streamed::default(),
         });
     }
 
-    /// `response.output_text.delta` with text: the message it belongs to, as a value
-    /// that differs between messages, or `None` when it cannot be told.
+    /// `response.output_text.delta` or `response.refusal.delta` with text: the message it
+    /// belongs to, as a value that differs between messages, or `None` when it cannot be
+    /// told.
     pub(crate) fn streamed(&mut self, event: &Res<'_>) -> Option<u64> {
+        let kind = Streamed::of(event);
         let (id, output_index) = keys(event, None);
         if id.is_empty() && output_index.is_none() {
             return match self.open.as_mut_slice() {
                 [only] => {
-                    only.streamed = true;
+                    only.streamed.add(kind);
                     Some(only.serial)
                 }
                 // ponytail: with several messages open, a delta that names none could
                 // be any of them; the first done message without its own deltas takes
                 // it. Lift by holding unkeyed text until an item claims it.
                 _ => {
-                    self.unattributed = true;
+                    self.unattributed.add(kind);
                     None
                 }
             };
@@ -118,7 +152,7 @@ impl MessageItems {
                     message.id = id;
                 }
                 message.output_index = message.output_index.or(output_index);
-                message.streamed = true;
+                message.streamed.add(kind);
                 Some(message.serial)
             }
             // The text came before (or without) the item's output_item.added.
@@ -128,7 +162,7 @@ impl MessageItems {
                     serial: self.seen,
                     id,
                     output_index,
-                    streamed: true,
+                    streamed: kind,
                 });
                 Some(self.seen)
             }
@@ -147,19 +181,25 @@ impl MessageItems {
         found.map(|found| self.open[found].serial)
     }
 
-    /// `response.output_item.done` for a message: true when its text already streamed,
-    /// false when the done item's text is all the client will see of it.
-    pub(crate) fn done(&mut self, event: &Res<'_>, item: &Res<'_>) -> bool {
+    /// `response.output_item.done` for a message: for each kind, true when it already
+    /// streamed, false when the done item's parts of that kind are all the client will
+    /// see of them.
+    pub(crate) fn done(&mut self, event: &Res<'_>, item: &Res<'_>) -> Streamed {
         let (id, output_index) = keys(event, Some(item));
         let found = if id.is_empty() && output_index.is_none() {
             (self.open.len() == 1).then_some(0)
         } else {
             self.find(&id, output_index)
         };
-        let streamed = found.is_some_and(|found| self.open.remove(found).streamed);
-        if !streamed && self.unattributed {
-            self.unattributed = false;
-            return true;
+        let mut streamed = found.map(|found| self.open.remove(found).streamed).unwrap_or_default();
+        for (shown, unattributed) in [
+            (&mut streamed.text, &mut self.unattributed.text),
+            (&mut streamed.refusal, &mut self.unattributed.refusal),
+        ] {
+            if !*shown && *unattributed {
+                *unattributed = false;
+                *shown = true;
+            }
         }
         streamed
     }
@@ -184,7 +224,7 @@ mod tests {
                 b"response.output_text.delta" => {
                     items.streamed(&root);
                 }
-                b"response.output_item.done" => out.push(items.done(&root, &item)),
+                b"response.output_item.done" => out.push(items.done(&root, &item).text),
                 other => panic!("unexpected {}", String::from_utf8_lossy(other)),
             }
         }
@@ -270,5 +310,47 @@ mod tests {
         for (name, events, want) in cases {
             assert_eq!(shown(&events), want, "{name}");
         }
+    }
+
+    /// #248: a refusal delta streams the message's refusal, not its text, and the other
+    /// way round.
+    #[test]
+    fn text_and_refusal_stream_apart() {
+        use serde_json::json;
+        let done = |events: &[serde_json::Value]| {
+            let mut items = MessageItems::default();
+            let mut out = Streamed::default();
+            for event in events {
+                let raw = serde_json::to_vec(event).unwrap();
+                let root = gj::parse(&raw);
+                let item = root.get("item");
+                match root.get("type").bytes().as_ref() {
+                    b"response.output_item.added" => items.added(&root, &item),
+                    b"response.output_item.done" => out = items.done(&root, &item),
+                    _ => {
+                        items.streamed(&root);
+                    }
+                }
+            }
+            out
+        };
+        let added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}});
+        let finished = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m"}});
+        let refusal = json!({"type":"response.refusal.delta","output_index":0,"item_id":"m","delta":"No."});
+        let text = json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","delta":"Hi."});
+        assert_eq!(
+            done(&[added.clone(), refusal, finished.clone()]),
+            Streamed {
+                text: false,
+                refusal: true
+            }
+        );
+        assert_eq!(
+            done(&[added, text, finished]),
+            Streamed {
+                text: true,
+                refusal: false
+            }
+        );
     }
 }

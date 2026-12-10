@@ -689,15 +689,18 @@ impl State {
                         // text is a block of its own.
                         let owner = self.messages.owner(&root, Some(&item));
                         let content = item.get("content");
-                        let parts = if self.messages.done(&root, &item) || !content.is_array() {
-                            vec![]
-                        } else {
-                            content.array()
-                        };
-                        // Text that did not stream: each output_text or refusal part as
-                        // a block of its own, as a buffered answer shows it.
+                        let streamed = self.messages.done(&root, &item);
+                        let parts = if content.is_array() { content.array() } else { vec![] };
+                        // Text that did not stream: each output_text or refusal part of a
+                        // kind that did not stream, as a block of its own, as a buffered
+                        // answer shows it.
                         let texts: Vec<_> = parts
                             .iter()
+                            .filter(|part| match part.get("type").bytes().as_ref() {
+                                b"output_text" => !streamed.text,
+                                b"refusal" => !streamed.refusal,
+                                _ => false,
+                            })
                             .filter_map(message_part_text)
                             .filter(|text| !text.is_empty())
                             .collect();
@@ -1208,7 +1211,19 @@ mod tests {
             done.clone(),
         ];
         assert_eq!(text_blocks(&streamed), ["No thanks."]);
-        assert_eq!(text_blocks(&[added, done]), ["No thanks."]);
+        assert_eq!(text_blocks(&[added.clone(), done]), ["No thanks."]);
+        // Text and refusal are shown once each, whichever of them streamed.
+        let mixed = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_r","role":"assistant",
+            "content":[{"type":"output_text","text":"Note."},{"type":"refusal","refusal":"No thanks."}]}});
+        let text = json!({"type":"response.output_text.delta","output_index":0,"item_id":"msg_r","content_index":0,"delta":"Note."});
+        assert_eq!(
+            text_blocks(&[added.clone(), text, mixed.clone()]),
+            ["Note.", "No thanks."]
+        );
+        assert_eq!(
+            text_blocks(&[added, refusal("No thanks."), mixed]),
+            ["No thanks.", "Note."]
+        );
 
         let ctx = ResponseCtx {
             model: "gpt-test",

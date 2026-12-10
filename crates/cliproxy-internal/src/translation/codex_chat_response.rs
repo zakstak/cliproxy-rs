@@ -292,18 +292,18 @@ impl State {
         true
     }
 
-    /// The text of a message whose deltas never streamed, as its done item carries it,
-    /// with that item's URL citations; false when it has no text, refusal or citation.
-    /// The text is every `output_text` part in order and the refusal every `refusal`
-    /// part, as a buffered answer reads them.
-    fn message_text(&mut self, t: &mut Vec<u8>, item: &Res<'_>) -> bool {
+    /// The parts of a message that did not stream, as its done item carries them: with
+    /// `text`, every `output_text` part in order with its URL citations, and with
+    /// `refusal`, every `refusal` part, as a buffered answer reads them. False when that
+    /// shows no text, refusal or citation.
+    fn message_text(&mut self, t: &mut Vec<u8>, item: &Res<'_>, with_text: bool, with_refusal: bool) -> bool {
         let content = item.get("content");
         let (mut text, mut refusal, mut citations) = (vec![], vec![], vec![]);
         if content.is_array() {
             for part in content.array() {
                 match part.get("type").bytes().as_ref() {
-                    b"output_text" => {}
-                    b"refusal" => {
+                    b"output_text" if with_text => {}
+                    b"refusal" if with_refusal => {
                         refusal.extend_from_slice(&part.get("refusal").bytes());
                         continue;
                     }
@@ -497,10 +497,10 @@ impl State {
                 }
                 let item_kind = item.get("type").bytes().into_owned();
                 if item_kind == b"message" {
-                    if self.messages.done(&root, &item) {
-                        return self.push_citations(&mut t, &root).then_some(t);
-                    }
-                    return self.message_text(&mut t, &item).then_some(t);
+                    let streamed = self.messages.done(&root, &item);
+                    let cited = streamed.text && self.push_citations(&mut t, &root);
+                    let shown = self.message_text(&mut t, &item, !streamed.text, !streamed.refusal);
+                    return (cited || shown).then_some(t);
                 }
                 if item_kind == b"image_generation_call" {
                     let b64 = item.get("result").bytes();
@@ -927,14 +927,18 @@ mod tests {
         assert_eq!(
             streamed(&[
                 added.clone(),
-                text_delta,
+                text_delta.clone(),
                 refusal_delta("N"),
                 refusal_delta("o."),
                 done.clone()
             ]),
             want
         );
-        assert_eq!(streamed(&[added, done]), want);
+        assert_eq!(streamed(&[added.clone(), done.clone()]), want);
+        // Each kind is shown once on its own: a part of the other kind that did not
+        // stream comes from the done item.
+        assert_eq!(streamed(&[added.clone(), text_delta, done.clone()]), want);
+        assert_eq!(streamed(&[added, refusal_delta("No."), done]), want);
         // A refusal delta alone marks its message as streamed.
         let refusal_only = serde_json::json!({"type":"response.output_item.done","output_index":0,
             "item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"No."}]}});
