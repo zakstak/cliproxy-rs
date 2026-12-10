@@ -449,6 +449,57 @@ async fn legacy_completions_convert_both_ways() {
     );
 }
 
+/// A one-string prompt array is that prompt and null options are the API defaults;
+/// several prompts or token IDs are refused before any upstream request.
+#[tokio::test]
+async fn legacy_completions_send_one_text_prompt_and_refuse_prompt_batches() {
+    let p = proxy("", vec![oauth("a.json", "fake-ok", serde_json::json!({}))]).await;
+    let body = format!(
+        r#"{{"model":"{MODEL}","prompt":["say [\"hi\"]"],"max_tokens":9,"temperature":null,"stop":null,"stream":null,"echo":null}}"#
+    );
+    let (status, _, text) = post(&p.url, "/v1/completions", &body).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["text"],
+        "hi"
+    );
+    let seen = p.seen.requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1["messages"][0]["content"][0]["text"], r#"say ["hi"]"#);
+    for field in ["temperature", "stop_sequences"] {
+        assert!(seen[0].1.get(field).is_none(), "{field}: {}", seen[0].1);
+    }
+
+    for prompt in [
+        r#"["one","two"]"#,
+        "[1212,318]",
+        "[[1212,318]]",
+        "[]",
+        r#"{"text":"x"}"#,
+    ] {
+        let body = format!(r#"{{"model":"{MODEL}","prompt":{prompt},"max_tokens":9}}"#);
+        let (status, headers, text) = post(&p.url, "/v1/completions", &body).await;
+        assert_eq!(status, 400, "{prompt}: {text}");
+        assert!(
+            headers["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["error"]["type"], "invalid_request_error", "{text}");
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains("`prompt`"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        p.seen.requests.lock().unwrap().len(),
+        1,
+        "a refused prompt reaches no upstream"
+    );
+}
+
 #[tokio::test]
 async fn failover_stop_rules_and_cooldown_contracts() {
     // A 500 fails over to the next credential (round-robin starts at a.json).
