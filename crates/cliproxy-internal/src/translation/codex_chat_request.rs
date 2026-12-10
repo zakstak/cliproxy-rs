@@ -181,10 +181,30 @@ struct HistoryCalls {
     /// The first entry of `batch` that may still be unanswered.
     batch_next: usize,
     batch_ambiguous: HashSet<Vec<u8>>,
-    /// Unanswered calls with a client ID, by that ID and by the sent ID. `None` stands
-    /// for a call that one assistant message declared twice and that was not sent: it
-    /// is never answered, so its ID stays ambiguous.
-    unanswered: HashMap<Vec<u8>, HashSet<Option<usize>>>,
+    /// Unanswered calls with a client ID, by that ID and by the sent ID.
+    unanswered: HashMap<Vec<u8>, Unanswered>,
+}
+
+/// The unanswered calls that one ID names: how many, and the XOR of their indexes, which
+/// is the call itself when only one is left.
+#[derive(Default)]
+struct Unanswered {
+    count: usize,
+    xor: usize,
+    /// One assistant message gave the ID to several calls, which were not sent and are
+    /// never answered, so the ID stays ambiguous.
+    duplicated: bool,
+}
+
+impl Unanswered {
+    fn toggle(&mut self, index: usize, add: bool) {
+        if add {
+            self.count += 1;
+        } else {
+            self.count -= 1;
+        }
+        self.xor ^= index;
+    }
 }
 
 impl HistoryCalls {
@@ -199,7 +219,7 @@ impl HistoryCalls {
     /// An ID that more than one call of the assistant message shares. Those calls are not
     /// sent, and the ID no longer tells an earlier unanswered call apart from them.
     fn duplicated_in_batch(&mut self, id: Vec<u8>) {
-        self.unanswered.entry(id.clone()).or_default().insert(None);
+        self.unanswered.entry(id.clone()).or_default().duplicated = true;
         self.batch_ambiguous.insert(id);
     }
 
@@ -213,12 +233,27 @@ impl HistoryCalls {
         let (source, sent) = (call.source_id.clone(), call.call_id.clone());
         self.calls.push(call);
         self.batch.push(index);
-        if !source.is_empty() {
-            self.batch_ids.entry(source.clone()).or_insert(index);
-            self.unanswered.entry(source).or_default().insert(Some(index));
-            self.unanswered.entry(sent.clone()).or_default().insert(Some(index));
-        }
         self.batch_ids.entry(sent).or_insert(index);
+        if !source.is_empty() {
+            self.batch_ids.entry(source).or_insert(index);
+            self.track(index, true);
+        }
+    }
+
+    /// Adds `index` to, or removes it from, the unanswered calls of its client ID and of
+    /// its sent ID.
+    fn track(&mut self, index: usize, add: bool) {
+        let call = &self.calls[index];
+        self.unanswered
+            .entry(call.source_id.clone())
+            .or_default()
+            .toggle(index, add);
+        if call.call_id != call.source_id {
+            self.unanswered
+                .entry(call.call_id.clone())
+                .or_default()
+                .toggle(index, add);
+        }
     }
 
     /// The call a tool message with `tool_call_id` answers, now marked answered. A message
@@ -236,19 +271,15 @@ impl HistoryCalls {
         } else if let Some(&index) = self.batch_ids.get(id).filter(|&&c| !self.calls[c].consumed) {
             index
         } else {
-            let mut candidates = self.unanswered.get(id).into_iter().flatten();
-            match (candidates.next(), candidates.next()) {
-                (Some(&Some(index)), None) => index,
-                (Some(_), _) => return Err(Unanswerable::Ambiguous),
-                (None, _) => return Err(Unanswerable::Missing),
+            match self.unanswered.get(id) {
+                Some(calls) if calls.count == 1 && !calls.duplicated => calls.xor,
+                Some(calls) if calls.count > 1 || calls.duplicated => return Err(Unanswerable::Ambiguous),
+                _ => return Err(Unanswerable::Missing),
             }
         };
-        let call = &mut self.calls[index];
-        call.consumed = true;
-        for key in [&call.source_id, &call.call_id] {
-            if let Some(set) = self.unanswered.get_mut(key) {
-                set.remove(&Some(index));
-            }
+        self.calls[index].consumed = true;
+        if !self.calls[index].source_id.is_empty() {
+            self.track(index, false);
         }
         Ok(&self.calls[index])
     }

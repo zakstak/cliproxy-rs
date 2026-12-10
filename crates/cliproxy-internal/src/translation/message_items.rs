@@ -135,6 +135,18 @@ impl MessageItems {
         }
     }
 
+    /// The open message an event names, as [`Self::streamed`] reports it, without
+    /// changing anything; `None` when it cannot be told.
+    pub(crate) fn owner(&self, event: &Res<'_>, item: Option<&Res<'_>>) -> Option<u64> {
+        let (id, output_index) = keys(event, item);
+        let found = if id.is_empty() && output_index.is_none() {
+            (self.open.len() == 1).then_some(0)
+        } else {
+            self.find(&id, output_index)
+        };
+        found.map(|found| self.open[found].serial)
+    }
+
     /// `response.output_item.done` for a message: true when its text already streamed,
     /// false when the done item's text is all the client will see of it.
     pub(crate) fn done(&mut self, event: &Res<'_>, item: &Res<'_>) -> bool {

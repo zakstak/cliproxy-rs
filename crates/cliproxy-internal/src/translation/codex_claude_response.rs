@@ -181,6 +181,13 @@ impl State {
         event(out, "content_block_stop", &payload);
     }
 
+    /// Closes the open text block unless it shows another message's text than `owner`'s.
+    fn stop_text_of(&mut self, owner: Option<u64>, out: &mut Vec<u8>) {
+        if owner.is_none() || self.text_owner.is_none() || owner == self.text_owner {
+            self.stop_text(out);
+        }
+    }
+
     fn start_thinking(&mut self, out: &mut Vec<u8>) {
         if self.thinking_open {
             return;
@@ -622,7 +629,8 @@ impl State {
             }
             b"response.content_part.done" => {
                 if root.get("part.type").bytes().as_ref() == b"output_text" {
-                    self.stop_text(&mut out);
+                    let owner = self.messages.owner(&root, None);
+                    self.stop_text_of(owner, &mut out);
                 }
             }
             b"response.completed" | b"response.incomplete" => {
@@ -677,21 +685,31 @@ impl State {
                     b"message" => {
                         // A message's text ends with its item, so the next message's
                         // text is a block of its own.
-                        self.stop_text(&mut out);
+                        let owner = self.messages.owner(&root, Some(&item));
+                        let content = item.get("content");
+                        let parts = if self.messages.done(&root, &item) || !content.is_array() {
+                            vec![]
+                        } else {
+                            content.array()
+                        };
                         // Text that did not stream: each output_text part as a block of
                         // its own, as a buffered answer shows it.
-                        let content = item.get("content");
-                        if !self.messages.done(&root, &item) && content.is_array() {
-                            for part in content.array() {
-                                let text = part.get("text").bytes();
-                                if part.get("type").bytes().as_ref() != b"output_text" || text.is_empty() {
-                                    continue;
-                                }
-                                self.finalize_thinking(&mut out);
-                                self.start_text(&mut out);
-                                self.text_delta(&text, &mut out);
-                                self.stop_text(&mut out);
-                            }
+                        let texts: Vec<_> = parts
+                            .iter()
+                            .filter(|part| part.get("type").bytes().as_ref() == b"output_text")
+                            .map(|part| part.get("text").bytes())
+                            .filter(|text| !text.is_empty())
+                            .collect();
+                        if texts.is_empty() {
+                            self.stop_text_of(owner, &mut out);
+                        } else {
+                            self.stop_text(&mut out);
+                        }
+                        for text in texts {
+                            self.finalize_thinking(&mut out);
+                            self.start_text(&mut out);
+                            self.text_delta(&text, &mut out);
+                            self.stop_text(&mut out);
                         }
                     }
                     b"function_call" => {
@@ -1136,5 +1154,21 @@ mod tests {
             done(1, "msg_b", "B1"),
         ];
         assert_eq!(text_blocks(&events), ["A1A2", "B1", "A3"]);
+
+        // A message that ends, by its part or its item, does not close the block of
+        // another message that is still streaming.
+        let part_done = |i: u64, id: &str| json!({"type":"response.content_part.done","output_index":i,"item_id":id,"content_index":0,"part":{"type":"output_text","text":""}});
+        let events = [
+            added(0, "msg_a"),
+            added(1, "msg_b"),
+            delta(0, "msg_a", "A1"),
+            delta(1, "msg_b", "B1"),
+            part_done(0, "msg_a"),
+            done(0, "msg_a", "A1"),
+            delta(1, "msg_b", "B2"),
+            part_done(1, "msg_b"),
+            done(1, "msg_b", "B1B2"),
+        ];
+        assert_eq!(text_blocks(&events), ["A1", "B1B2"]);
     }
 }
