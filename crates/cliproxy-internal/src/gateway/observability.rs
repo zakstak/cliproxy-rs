@@ -351,19 +351,39 @@ fn logged_query(path: &str, raw: &str) -> String {
 }
 
 pub(crate) fn mask_query(raw: &str) -> String {
+    mask_query_by(raw, go_sensitive_name)
+}
+
+/// Go's sensitive query names, lowercased. v8.0.35 adds `value`: deleting a client key
+/// passes it as `?value=`.
+fn go_sensitive_name(lower: &str) -> bool {
+    lower == "key"
+        || lower == "value"
+        || ["api-key", "apikey", "api_key", "token", "secret"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
+/// [`mask_query`] for a configured upstream URL, which a provider may key or sign with
+/// other names. Deliberate difference: Go masks upstream queries like client queries;
+/// this also masks names containing `key`, `auth`, `password` or `sig` (so `signature`).
+pub(crate) fn mask_upstream_query(raw: &str) -> String {
+    mask_query_by(raw, |lower| {
+        go_sensitive_name(lower)
+            || ["key", "token", "secret", "auth", "password", "sig"]
+                .iter()
+                .any(|word| lower.contains(word))
+    })
+}
+
+fn mask_query_by(raw: &str, sensitive: impl Fn(&str) -> bool) -> String {
     raw.split('&')
         .map(|part| {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
             let decoded = crate::gateway::access::unescape(key).unwrap_or_else(|| key.as_bytes().to_owned());
             let lower = crate::text::lower_bytes(crate::config::go_trim_space(&decoded));
             let lower = lower.strip_suffix("[]").unwrap_or(&lower);
-            // v8.0.35 adds `value`: deleting a client key passes it as `?value=`.
-            if !(lower == "key"
-                || lower == "value"
-                || ["api-key", "apikey", "api_key", "token", "secret"]
-                    .iter()
-                    .any(|word| lower.contains(word)))
-            {
+            if !sensitive(lower) {
                 return part.to_owned();
             }
             let value = crate::gateway::access::unescape(value).unwrap_or_else(|| value.as_bytes().to_owned());
