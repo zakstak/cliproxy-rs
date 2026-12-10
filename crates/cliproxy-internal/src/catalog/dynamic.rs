@@ -2431,14 +2431,24 @@ mod tests {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"https://api.openai.com/auth":{"chatgpt_plan_type":"go"}}"#);
         let id_token = format!("e30.{payload}.sig");
-        let token_only = file("t.json", serde_json::json!({"type":"codex","id_token":id_token}), &[]);
+        // Loaded as an auth file, where the plan is read.
+        let load = |name: &str, meta: Value| {
+            let path = Path::new("/a").join(name);
+            let bytes = serde_json::to_vec(&meta).unwrap();
+            Arc::new(
+                crate::config::credentials::from_file(&cfg, Path::new("/a"), &path, &bytes)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let token_only = load("t.json", serde_json::json!({"type":"codex","id_token":id_token}));
         assert_eq!(token_only.attributes["plan_type"], "go");
         assert_eq!(registered(&token_only), free);
-        let overridden = file(
+        let overridden = load(
             "o.json",
             serde_json::json!({"type":"codex","id_token":id_token,"plan_type":"team"}),
-            &[],
         );
+        assert_eq!(overridden.attributes["plan_type"], "team");
         assert!(registered(&overridden).iter().any(|id| id == "gpt-6.2-sol"));
         let team = registered(&file(
             "tm.json",
