@@ -777,11 +777,11 @@ async fn start_claude(state: Arc<Management>, webui: bool, target: Option<Target
     started(url, sid)
 }
 
-/// A legacy credential file that a save merged, with the bytes it held then. Read
-/// while the save still holds the disk lock.
-fn checked_legacy(old: Option<PathBuf>) -> Option<(PathBuf, Vec<u8>)> {
+/// A legacy credential file that a save merged, with the bytes it held then (`None`
+/// when they could not be read). Read while the save still holds the disk lock.
+fn checked_legacy(old: Option<PathBuf>) -> Option<(PathBuf, Option<Vec<u8>>)> {
     old.map(|path| {
-        let bytes = std::fs::read(&path).unwrap_or_default();
+        let bytes = std::fs::read(&path).ok();
         (path, bytes)
     })
 }
@@ -793,10 +793,10 @@ fn checked_legacy(old: Option<PathBuf>) -> Option<(PathBuf, Vec<u8>)> {
 /// Deliberate difference: Go deletes the file it matched without reading it again. The
 /// disk lock is released between the save and this cleanup, so a file written under
 /// that name in between (an upload) no longer holds the bytes the save merged and is
-/// kept, as is a file that cannot be read.
+/// kept, as is a file that cannot be read now or could not be read after the save.
 async fn remove_legacy(
     state: &Arc<Management>,
-    (legacy, checked): (PathBuf, Vec<u8>),
+    (legacy, checked): (PathBuf, Option<Vec<u8>>),
     provider: &str,
     failure: &str,
 ) -> Outcome {
@@ -804,7 +804,7 @@ async fn remove_legacy(
     let removed = tokio::task::spawn_blocking(move || {
         let _guard = worker.disk.lock().unwrap_or_else(PoisonError::into_inner);
         match std::fs::read(&legacy) {
-            Ok(now) if now == checked => (),
+            Ok(now) if checked.as_ref() == Some(&now) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             _ => return Ok(false),
         }
@@ -1489,6 +1489,13 @@ mod tests {
             saved(remove_legacy(&state, checked, "Claude", "failed").await),
             "a file already gone"
         );
+        // Without a snapshot (the read after the save failed), nothing is deleted, not
+        // even a file whose bytes would match an empty snapshot.
+        std::fs::write(&legacy, b"").unwrap();
+        assert!(saved(
+            remove_legacy(&state, (legacy.clone(), None), "Claude", "failed").await
+        ));
+        assert!(legacy.exists(), "an unverified file is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
