@@ -1,6 +1,14 @@
 //! Claude Messages responses -> OpenAI Chat Completions
 //! (internal/translator/claude/openai/chat-completions/claude_openai_response.go).
-//! Tool arguments are collected until content_block_stop, like Go.
+//!
+//! The stream opens each tool call (index, id, name, empty arguments) at
+//! content_block_start and forwards every `input_json_delta` fragment as it arrives, as
+//! OpenAI streams them (Go 6101a906). A tool whose property keys were renamed for Claude
+//! (#77) is the exception: renames are placed by the schema, which can depend on any
+//! member of an object, so its arguments are collected until content_block_stop and
+//! sent restored in one delta.
+//! ponytail: a renamed tool's arguments arrive at block stop, not incrementally; an
+//! incremental key rewriter that defers only undecided objects is the upgrade.
 
 use crate::protocol::json::{self as gj, Res};
 use crate::translation::{
@@ -73,6 +81,8 @@ struct Tool {
     name: Vec<u8>,
     index: i64,
     arguments: Vec<u8>,
+    /// Streaming only: an arguments fragment was forwarded to the client.
+    streamed: bool,
 }
 
 /// Go `mapAnthropicStopReasonToOpenAI` (v8.0.67 c2dfec28). Anthropic documents
@@ -190,17 +200,24 @@ impl State {
                     self.fallbacks.write(&mut out, "choices.0.delta.");
                     return Some(out);
                 }
-                if block.get("type").str() == "tool_use" {
-                    let tool = Tool {
-                        id: block.get("id").bytes().into_owned(),
-                        name: block.get("name").bytes().into_owned(),
-                        index: self.next_tool,
-                        arguments: vec![],
-                    };
-                    self.next_tool += 1;
-                    self.tools.insert(index, tool);
+                if block.get("type").str() != "tool_use" {
+                    return None;
                 }
-                None
+                let tool = Tool {
+                    id: block.get("id").bytes().into_owned(),
+                    name: block.get("name").bytes().into_owned(),
+                    index: self.next_tool,
+                    arguments: vec![],
+                    streamed: false,
+                };
+                self.next_tool += 1;
+                gj::set_int(&mut out, "choices.0.delta.tool_calls.0.index", tool.index);
+                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.id", &tool.id);
+                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.type", "function");
+                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.function.name", &tool.name);
+                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.function.arguments", "");
+                self.tools.insert(index, tool);
+                Some(out)
             }
             "content_block_delta" => {
                 let delta = root.get("delta");
@@ -208,13 +225,16 @@ impl State {
                     "text_delta" => ("text", "choices.0.delta.content"),
                     "thinking_delta" => ("thinking", "choices.0.delta.reasoning_content"),
                     "input_json_delta" => {
-                        let partial = delta.get("partial_json");
-                        if partial.exists()
-                            && let Some(tool) = self.tools.get_mut(&index)
-                        {
-                            tool.arguments.extend_from_slice(&partial.bytes());
+                        let partial = delta.get("partial_json").bytes();
+                        let tool = self.tools.get_mut(&index).filter(|_| !partial.is_empty())?;
+                        if self.property_keys.contains_key(&tool.name) {
+                            tool.arguments.extend_from_slice(&partial);
+                            return None;
                         }
-                        return None;
+                        tool.streamed = true;
+                        gj::set_int(&mut out, "choices.0.delta.tool_calls.0.index", tool.index);
+                        gj::set_str(&mut out, "choices.0.delta.tool_calls.0.function.arguments", partial);
+                        return Some(out);
                     }
                     _ => return None,
                 };
@@ -226,12 +246,13 @@ impl State {
                 Some(out)
             }
             "content_block_stop" => {
+                // The buffered (renamed) arguments, or `{}` for a call that streamed none.
                 let mut tool = self.tools.remove(&index)?;
+                if tool.streamed {
+                    return None;
+                }
                 tool.finish(&self.property_keys);
                 gj::set_int(&mut out, "choices.0.delta.tool_calls.0.index", tool.index);
-                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.id", &tool.id);
-                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.type", "function");
-                gj::set_str(&mut out, "choices.0.delta.tool_calls.0.function.name", &tool.name);
                 gj::set_str(
                     &mut out,
                     "choices.0.delta.tool_calls.0.function.arguments",
@@ -343,6 +364,7 @@ pub fn non_stream(ctx: &ResponseCtx<'_>, body: &[u8]) -> Result<Vec<u8>, Error> 
                             name: block.get("name").bytes().into_owned(),
                             index: 0,
                             arguments: vec![],
+                            streamed: false,
                         },
                     );
                 }
