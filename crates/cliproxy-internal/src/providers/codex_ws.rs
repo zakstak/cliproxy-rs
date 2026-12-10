@@ -773,6 +773,12 @@ impl Pool {
         self.sessions.lock().expect("sessions").get(id).cloned()
     }
 
+    /// Whether `session` is still the pool's session for `id`, not one a close or a
+    /// credential removal detached.
+    pub(crate) fn holds(&self, id: &str, session: &Arc<Session>) -> bool {
+        self.get(id).is_some_and(|s| Arc::ptr_eq(&s, session))
+    }
+
     /// `WithWebsocketInput`: binds the downstream connection's frames to its session.
     pub fn attach_steering(&self, id: &str, input: SteeringInput) {
         *self.session(id).steering.lock().expect("session steering") = Some(Arc::new(input));

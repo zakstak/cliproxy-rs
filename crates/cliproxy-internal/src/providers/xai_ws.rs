@@ -57,6 +57,17 @@ const NO_READ_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
 /// The executor's sockets and per-session ID state (`globalXAIWebsocketSessionStore`,
 /// `globalXAIWebsocketIDStates`).
+///
+/// Every ID state belongs to one downstream WebSocket connection: it is keyed by that
+/// connection's execution session (a fresh UUID per connection) and lives until
+/// [`Ws::close`] when the connection ends (the gateway's `SessionRelease` runs it on every
+/// exit, a cancelled or panicking task included) or [`Ws::close_credential`] when its
+/// credential is removed. Retention is therefore bounded by the open connections.
+/// Go 679166b8 also retires ephemeral states when their stream ends and any state idle
+/// for 24 hours; neither applies here. There is no sessionless or request-keyed state to
+/// go ephemeral, and an idle state still belongs to an open connection whose next turn
+/// may continue from it, so a time limit would drop an active continuation's mapping
+/// and transcript.
 pub(crate) struct Ws {
     pool: Pool,
     states: Mutex<HashMap<String, Arc<IdState>>>,
@@ -122,6 +133,21 @@ impl Ws {
             let _ = reached.send(());
             let _ = resume.await;
         }
+    }
+
+    /// The sessions holding ID state, sorted.
+    #[cfg(test)]
+    pub(crate) fn state_ids(&self) -> Vec<String> {
+        let states = self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ids: Vec<String> = states.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// The sessions in the socket pool.
+    #[cfg(test)]
+    pub(crate) fn pooled(&self) -> usize {
+        self.pool.len()
     }
 
     /// `UpstreamDisconnectChan`, one loss per socket ([`codex_ws::SessionLosses`]).
@@ -871,6 +897,7 @@ struct Turn {
     rx: mpsc::Receiver<Read>,
     conn: Arc<Upstream>,
     session: Arc<Session>,
+    _detached: DetachedSocket,
     _turn: Option<OwnedMutexGuard<()>>,
     /// The observation of the message being read, while it runs.
     observing: Option<crate::providers::ws_observation::Observation>,
@@ -893,6 +920,26 @@ struct Turn {
     capture: Arc<WsCapture>,
     ready: VecDeque<Result<Bytes, ExecError>>,
     done: bool,
+}
+
+/// Held from the turn lock until the turn ends, however it ends (completed, failed,
+/// cancelled). A credential removal that detached the session meanwhile left its socket,
+/// or one the turn dialed since, where no later turn or close can reach it, and xAI
+/// sockets have no read deadline: the socket ends with the turn.
+struct DetachedSocket {
+    ws: Arc<Ws>,
+    id: String,
+    session: Arc<Session>,
+}
+
+impl Drop for DetachedSocket {
+    fn drop(&mut self) {
+        if !self.ws.pool.holds(&self.id, &self.session)
+            && let Some(conn) = self.session.conn.lock().expect("session conn").take()
+        {
+            conn.shutdown();
+        }
+    }
 }
 
 impl Drop for Turn {
@@ -1120,14 +1167,13 @@ impl XaiExecutor {
             req.usage.discard();
             return Err(status_err(400, "streaming not supported for /responses/compact"));
         }
+        // The session and its ID state share the downstream connection's key (Go
+        // `acquireSessionAndIDState`), never a request-derived one such as
+        // `prompt_cache_key`: `close_session` and a credential removal then reach both, and
+        // two connections never share a mapping. The ID state is taken after the session
+        // and its turn lock: a credential removal drops both together, so a replacement
+        // session never shares a state that was already dropped.
         let exec_id = exec_session.id.trim().to_owned();
-        let mut state_id = request::execution_session_id(&req);
-        if state_id.is_empty() {
-            state_id.clone_from(&exec_id);
-        }
-        // The ID state is taken after the session and its turn lock, as Go builds the
-        // mapper: a credential removal drops both together, so a replacement session
-        // never shares a state that was already dropped.
         if crate::providers::xai::input_has_item_type(&req.body, "compaction_trigger") {
             if exec_session.continuation {
                 req.usage.discard();
@@ -1135,7 +1181,7 @@ impl XaiExecutor {
             }
             let session = self.ws.pool.session(&exec_id);
             let _turn = session.turn.clone().lock_owned().await;
-            let mapper = self.ws.state(&state_id).map(|s| IdMapper::new(s, &req.body));
+            let mapper = self.ws.state(&exec_id).map(|s| IdMapper::new(s, &req.body));
             return self.ws_compaction(credential, &req, cfg, mapper).await;
         }
 
@@ -1157,9 +1203,14 @@ impl XaiExecutor {
 
         let session = self.ws.pool.session(&exec_id);
         let guard = session.turn.clone().lock_owned().await;
+        let detached = DetachedSocket {
+            ws: self.ws.clone(),
+            id: exec_id.clone(),
+            session: session.clone(),
+        };
         #[cfg(test)]
         self.ws.paused().await;
-        let state = self.ws.state(&state_id);
+        let state = self.ws.state(&exec_id);
         let mut mapper = state.clone().map(|s| IdMapper::new(s, &req.body));
         if let Some(m) = &mut mapper {
             let live = session
@@ -1254,6 +1305,7 @@ impl XaiExecutor {
             rx,
             conn,
             session,
+            _detached: detached,
             _turn: Some(guard),
             observing: None,
             apply_patch: prepared.apply_patch,
