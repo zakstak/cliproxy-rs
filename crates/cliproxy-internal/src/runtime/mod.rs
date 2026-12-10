@@ -4166,6 +4166,22 @@ impl Completing {
     }
 }
 
+impl Slot {
+    /// Ends the lease on the stream's end or first error; nothing for another item.
+    fn settle(&mut self, item: Option<&Result<Bytes, ExecError>>) {
+        match item {
+            Some(Ok(_)) => {}
+            None => self.lease.take().unwrap().complete(Outcome::Success),
+            Some(Err(e)) => {
+                // The upstream body closes before the lease ends: a remote lease's release
+                // must not reach the control plane while the response is still open.
+                self.inner = Box::pin(futures_util::stream::empty());
+                self.lease.take().unwrap().complete(Outcome::Failure(e.clone()));
+            }
+        }
+    }
+}
+
 impl Drop for Completing {
     fn drop(&mut self) {
         if let Some(watcher) = &self.watcher {
@@ -4182,8 +4198,9 @@ impl Stream for Completing {
         if std::mem::take(&mut s.cancelled) {
             return Poll::Ready(Some(Err(crate::gateway::remote::cancelled_error())));
         }
+        // Settled, by the stream's ending or by a prefetched one it still returns.
         if s.lease.is_none() {
-            return Poll::Ready(None);
+            return Poll::Ready(s.peeked.take().flatten());
         }
         if self.watcher.is_some() {
             s.waker = Some(cx.waker().clone());
@@ -4193,24 +4210,17 @@ impl Stream for Completing {
             None => ready!(s.inner.poll_next_unpin(cx)),
         };
         match &item {
-            // #262: an end the stream already reached is the outcome now, before the
-            // client has this item, so a client that leaves as soon as it has the
-            // stream's last event does not turn a completed attempt into a cancelled one.
-            Some(Ok(_)) => {
+            // #262: an ending the stream has already reached is the outcome now, before
+            // the client has this item, so a client that leaves as soon as it has the
+            // stream's last event does not turn the attempt into a cancelled one. A remote
+            // lease's outcome is its release alone, which waits for the response.
+            Some(Ok(_)) if !s.lease.as_ref().is_some_and(Lease::is_remote) => {
                 if let Poll::Ready(next) = s.inner.poll_next_unpin(cx) {
-                    if next.is_none() {
-                        s.lease.take().unwrap().complete(Outcome::Success);
-                    }
+                    s.settle(next.as_ref());
                     s.peeked = Some(next);
                 }
             }
-            None => s.lease.take().unwrap().complete(Outcome::Success),
-            Some(Err(e)) => {
-                // The upstream body closes before the lease ends: a remote lease's release
-                // must not reach the control plane while the response is still open.
-                s.inner = Box::pin(futures_util::stream::empty());
-                s.lease.take().unwrap().complete(Outcome::Failure(e.clone()));
-            }
+            item => s.settle(item.as_ref()),
         }
         Poll::Ready(item)
     }

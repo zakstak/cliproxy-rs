@@ -841,7 +841,8 @@ fn stream_events(
                     event.to_vec()
                 }
                 b"response.completed" | b"response.incomplete" => {
-                    self.terminal = true;
+                    // A fragment of a multi-line event ends nothing.
+                    self.terminal |= gj::valid(event);
                     self.items.patch(lossy(event)).into_bytes()
                 }
                 _ => event.to_vec(),

@@ -1077,6 +1077,12 @@ struct Pipeline {
     terminal_seen: bool,
     /// A data line arrived: a clean end without a terminal event truncated a response.
     saw_data: bool,
+    /// The SSE event the data lines so far belong to: its `event:` name, its data lines
+    /// joined with `\n`, and whether a single data line already held it whole.
+    event_name: Vec<u8>,
+    event_data: Vec<u8>,
+    event_lines: usize,
+    event_whole: bool,
     /// The attempt's record if the consumer drops the stream before it ends, also
     /// between polls.
     outcome: crate::providers::cancel::StreamOutcome,
@@ -1121,6 +1127,10 @@ impl Pipeline {
             usage_seen: false,
             terminal_seen: false,
             saw_data: false,
+            event_name: Vec::new(),
+            event_data: Vec::new(),
+            event_lines: 0,
+            event_whole: false,
             outcome: crate::providers::cancel::StreamOutcome::new(req.usage.clone()),
             capture,
             headers,
@@ -1172,7 +1182,8 @@ impl Pipeline {
                 match kind.as_slice() {
                     b"response.output_item.done" => self.items.collect(&event),
                     b"response.completed" | b"response.incomplete" => {
-                        self.terminal_seen = true;
+                        // A fragment of a multi-line event ends nothing yet.
+                        self.terminal_seen |= gj::valid(&event);
                         // Reconstructed only after the bridge restored dispatcher children.
                         let event = response::normalize_summary_data(self.items.patch(&event));
                         if &*gj::get(&event, "type").bytes() == b"response.completed" {
@@ -1220,6 +1231,17 @@ impl Pipeline {
                 .as_deref()
                 .map(|line| trim_space(line.strip_prefix(b"event:").unwrap_or_default()).to_vec())
                 .unwrap_or_default();
+            if self.event_lines == 0 {
+                self.event_name = sse_name.clone();
+            } else {
+                self.event_data.push(b'\n');
+            }
+            self.event_data.extend_from_slice(trim_space(rest));
+            self.event_lines += 1;
+            // A whole JSON event on one line is classified now; any other event once its
+            // blank line ends it.
+            let whole = self.event_lines == 1 && gj::valid(trim_space(rest));
+            self.event_whole = whole;
             for (i, event) in events.into_iter().enumerate() {
                 // TTFT at the first upstream event with output (#178).
                 if self.usage.enabled() {
@@ -1268,9 +1290,7 @@ impl Pipeline {
                 } else {
                     name.as_bytes()
                 };
-                if let Some((status, doc)) = sse::terminal_failure(sse_name, &event) {
-                    let mut error = response::status_error(status, &doc);
-                    error.headers = Box::new(self.headers.clone());
+                if whole && let Some(error) = self.failure(sse_name, &event) {
                     self.terminal(error);
                     return false;
                 }
@@ -1299,6 +1319,44 @@ impl Pipeline {
         // event would join this one (#114). Close the frame here, as meta does.
         if line.is_empty() {
             self.flush_responses();
+            return self.event_end(false);
+        }
+        true
+    }
+
+    /// The failure an event names, as an upstream error status would.
+    fn failure(&self, name: &[u8], data: &[u8]) -> Option<ExecError> {
+        let (status, doc) = sse::terminal_failure(name, data)?;
+        let mut error = response::status_error(status, &doc);
+        error.headers = Box::new(self.headers.clone());
+        Some(error)
+    }
+
+    /// The end of an SSE event: one that was not a whole JSON line is classified as
+    /// its joined data, a failure or a terminal event; false ends the stream.
+    fn event_end(&mut self, at_eof: bool) -> bool {
+        let lines = std::mem::take(&mut self.event_lines);
+        let data = std::mem::take(&mut self.event_data);
+        let name = std::mem::take(&mut self.event_name);
+        if lines == 0 || std::mem::take(&mut self.event_whole) {
+            return true;
+        }
+        if let Some(error) = self.failure(&name, &data) {
+            self.terminal(error);
+            return false;
+        }
+        if gj::valid(&data) && HTTP_USAGE_EVENTS.contains(&&*gj::get(&data, "type").str()) {
+            // Its usage, which no fragment carried whole.
+            if self.usage.enabled() {
+                self.usage
+                    .response_line(Format::Codex, &response::usage_line(&data, &HTTP_USAGE_EVENTS));
+                self.usage_seen |= response::codex_usage_ok(&data);
+            }
+            self.terminal_seen = true;
+            if !at_eof {
+                self.end(None);
+                return false;
+            }
         }
         true
     }
@@ -1339,6 +1397,10 @@ impl Pipeline {
         if let Some(error) = scan_error {
             self.capture.error(&error);
             return self.terminal(error);
+        }
+        // An event the body ended inside.
+        if !self.event_end(true) {
+            return;
         }
         // #262: a clean end after data but before a terminal event truncated the
         // response: the request-scoped fault a buffered answer reports for it.

@@ -702,3 +702,76 @@ async fn a_truncated_grok_stream_fails_once() {
         );
     }
 }
+
+/// The client leaves as soon as it has a Grok or Muse failure event, while the upstream
+/// keeps its body open: the attempt is still the failure the event named, not a client
+/// that left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_after_a_failure_event_keeps_the_failure() {
+    const MESSAGE: &str = "Upstream generation failed.";
+    for provider in [Provider::Xai, Provider::Meta] {
+        let failed = named(
+            &json!({"type": "response.failed", "sequence_number": 2, "response": {"id": "resp_1",
+            "object": "response", "status": "failed",
+            "error": {"type": "server_error", "code": "server_error", "message": MESSAGE}}}),
+        );
+        let pieces = vec![responses::created(provider.model()), responses::delta(), failed];
+        for client in CLIENTS {
+            let case = format!("{provider:?}/{client:?}");
+            let mut p = proxy(provider, Upstream::Sse(pieces.clone(), After::Open)).await;
+            let mut conn = p.request(client).await;
+            read_until(&mut conn, MESSAGE, &case).await;
+            drop(conn);
+            p.upstream_closed(&case).await;
+            p.settled(stats(0, 1, 0), &case).await;
+            let (failed, status, _, _, _) = outcome(&p.record(&case).await);
+            assert_eq!((failed, status), (true, 502), "{case}");
+        }
+    }
+}
+
+/// A Grok event whose JSON spans several `data:` lines settles whole: a split
+/// `response.completed` still completes the attempt with its usage, and a split `error`
+/// is the request fault it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grok_event_split_across_data_lines_is_read_whole() {
+    let model = Provider::Xai.model();
+    let completed = responses::completed(model);
+    let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
+    let at = data.find(r#""usage""#).unwrap();
+    let split_completed = format!(
+        "event: response.completed\ndata: {}\ndata: {}\n\n",
+        &data[..at],
+        &data[at..]
+    );
+    let split_error = "event: error\ndata: {\"type\":\"error\",\ndata: \"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}}\n\n".to_owned();
+    for client in CLIENTS {
+        let case = format!("completed/{client:?}");
+        let pieces = vec![responses::created(model), responses::delta(), split_completed.clone()];
+        let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
+        let mut conn = p.request(client).await;
+        read_all(&mut conn, &case).await;
+        p.upstream_closed(&case).await;
+        p.settled(stats(1, 0, 0), &case).await;
+        assert_eq!(
+            outcome(&p.record(&case).await),
+            (false, 200, String::new(), 7, 10),
+            "{case}"
+        );
+
+        let case = format!("error/{client:?}");
+        let pieces = vec![responses::created(model), responses::delta(), split_error.clone()];
+        let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
+        let mut conn = p.request(client).await;
+        let body = read_all(&mut conn, &case).await;
+        // Only the Responses framer joins the data lines for the client; the Chat and
+        // Messages translators read each line alone, as before #262.
+        if client == Client::Responses {
+            assert!(body.contains("Multiline error."), "{case}: {body}");
+        }
+        p.upstream_closed(&case).await;
+        p.settled(stats(0, 1, 0), &case).await;
+        let (failed, status, _, _, _) = outcome(&p.record(&case).await);
+        assert_eq!((failed, status), (true, 400), "{case}");
+    }
+}
