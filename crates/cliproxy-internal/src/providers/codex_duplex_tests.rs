@@ -2681,3 +2681,62 @@ async fn each_response_marks_ttft_at_its_first_output_event() {
         up.finish().await;
     }
 }
+
+/// #264 (Go 46c3467a `beginDuplexCreate`): a create written after the connection's
+/// responses ended renews the upstream read deadline. The reply comes within the idle
+/// bound of the write but after the bound from the previous response's last event, and
+/// the stream still reads it. This runs over a real socket with wall-clock margins of
+/// 0.8 s. `codex_ws_liveness_tests.rs` checks the deadline arithmetic exactly.
+#[tokio::test]
+async fn a_create_after_the_responses_ended_renews_the_read_deadline() {
+    let up = Scripted::start(|mut c: Peer| async move {
+        c.read().await;
+        c.write(r#"{"type":"response.created","response":{"id":"resp-1","output":[]}}"#)
+            .await;
+        c.write(r#"{"type":"response.completed","response":{"id":"resp-1","output":[]}}"#)
+            .await;
+        let second = c.read().await;
+        if get(&second, "type") != "response.create" {
+            c.error(format!("second type: {second}"));
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        c.write(r#"{"type":"response.created","response":{"id":"resp-2","output":[]}}"#)
+            .await;
+        c.write(r#"{"type":"response.completed","response":{"id":"resp-2","output":[]}}"#)
+            .await;
+        c.idle().await;
+    })
+    .await;
+    let mut client = Client::new("renewed-deadline");
+    client.executor.ws = Arc::new(Pool::with_idle(Duration::from_secs(2)));
+    client
+        .executor
+        .attach_steering(&client.session, SteeringInput::new(client.frames.clone(), |_| true));
+    let mut stream = client
+        .start(
+            &up.url,
+            r#"{"model":"gpt-6-astra","input":[{"role":"user","content":"turn 1"}]}"#,
+            Format::Codex,
+        )
+        .await;
+    loop {
+        let chunk = next(&mut stream)
+            .await
+            .expect("the stream reads resp-2")
+            .expect("no read idle timeout");
+        let (event, id) = (get(&chunk, "type"), get(&chunk, "response.id"));
+        if event == "response.completed" && id == "resp-1" {
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            client
+                .send(
+                    r#"{"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"turn 2"}]}"#,
+                )
+                .await;
+        }
+        if event == "response.completed" && id == "resp-2" {
+            break;
+        }
+    }
+    drop(stream);
+    up.finish().await;
+}

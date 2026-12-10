@@ -480,6 +480,12 @@ impl Duplex {
             if self.input_ready && !self.done && self.failing.is_none() {
                 self.progress();
             }
+            // After every step: the socket's read deadline counts heartbeats only while
+            // the stream waits for the upstream (#264). Not once it ended, nor while a
+            // message it took is still observed and unsettled.
+            self.turn
+                .conn
+                .set_owed(!self.done && self.observing.is_none() && self.waits_for_upstream());
             let deliver = !self.outbox.is_empty();
             if self.done && !deliver {
                 return;
@@ -810,6 +816,30 @@ impl Duplex {
         self.outbox.push_back(Ok(Bytes::from(payload)));
     }
 
+    /// Whether the upstream owes this stream a reply, by the stream's own bookkeeping
+    /// (Go 46c3467a `hasActiveTurnLocked`): a create sent and not yet started or rejected,
+    /// a response running, or a steer in flight. An accepted steer whose parent waits for
+    /// required input waits for the client instead.
+    // ponytail: one response runs at a time, as on the default lane, where requests never
+    // overlap. Concurrent `stream_id` lanes (unused, CONTRACT.md) would need per-response
+    // running state here and in the failure ownership above.
+    fn waits_for_upstream(&self) -> bool {
+        !self.pending.is_empty()
+            || self.response_active
+            || self.automatic_active
+            || !self.unacknowledged.is_empty()
+            || self.accepted.values().any(|parent| *parent != self.waiting_parent)
+    }
+
+    /// A request about to be sent on a stream that waits for nothing renews the socket's
+    /// read deadline (Go 46c3467a `beginDuplexCreate`). One sent while a reply is still
+    /// owed renews nothing.
+    fn renew_if_idle(&self) {
+        if !self.waits_for_upstream() {
+            self.turn.conn.renew();
+        }
+    }
+
     /// `readyForCreate`: no unacknowledged steer, no automatic successor running, and
     /// every accepted steer waits on the response the create continues.
     fn ready_for_create(&self) -> bool {
@@ -931,6 +961,7 @@ impl Duplex {
         if let Some(settings) = self.response_settings.get(&parent).cloned() {
             self.steering_settings.insert(parent.clone(), settings);
         }
+        self.renew_if_idle();
         self.unacknowledged.push(parent);
         self.write(payload);
     }
@@ -1021,6 +1052,7 @@ impl Duplex {
             usage,
             announce,
         };
+        self.renew_if_idle();
         self.pending.push_back(Pending { prepared, accounting });
         self.write(frame);
     }

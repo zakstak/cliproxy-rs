@@ -140,6 +140,8 @@ enum Act {
     SendOwned(String),
     /// Ping `count` times, `every` apart, without any application message.
     Pings(Duration, usize),
+    /// Send the first event, ping `count` times `every` apart, then send the second.
+    PingsBetween(&'static str, Duration, usize, &'static str),
     /// Send, then close the socket with code 1000 once notified.
     SendCloseOn(Vec<&'static str>, Arc<tokio::sync::Notify>),
     /// Answer with a binary message, which the reader takes as the socket's loss.
@@ -231,6 +233,16 @@ async fn serve_socket(up: Arc<Upstream>, mut socket: AxSocket) {
                     }
                 }
                 continue;
+            }
+            Some(Act::PingsBetween(first, every, count, last)) => {
+                let _ = socket.send(AxMessage::Text(first.into())).await;
+                for _ in 0..count {
+                    tokio::time::sleep(every).await;
+                    if socket.send(AxMessage::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
+                (vec![last], None)
             }
             None => continue,
         };
@@ -717,20 +729,50 @@ async fn a_socket_dropped_without_a_close_frame_reads_as_close_1006() {
     );
 }
 
-/// Go keeps one read deadline per application message: pings answered while waiting do
-/// not extend it, so a stalled upstream that only pings still times out.
+/// Upstream pings keep a turn whose response is still owed past the read deadline
+/// (#264, Go 46c3467a), over a real socket: the turn completes. The exact deadline
+/// arithmetic is checked under a paused clock in `codex_ws_liveness_tests.rs`.
 #[tokio::test]
-async fn pings_do_not_extend_the_idle_deadline() {
-    let (_up, url) = upstream(vec![Act::Pings(Duration::from_millis(100), 30)]).await;
+async fn pings_keep_an_owed_turn_past_the_idle_deadline() {
+    // 2 s of pings against a 1 s deadline.
+    let (_up, url) = upstream(vec![Act::PingsBetween(
+        CREATED,
+        Duration::from_millis(100),
+        20,
+        COMPLETED,
+    )])
+    .await;
+    let mut executor = CodexExecutor::new().unwrap();
+    executor.ws = Arc::new(Pool::with_idle(Duration::from_secs(1)));
+    let response = executor
+        .execute_in_session(&credential(&url), request(BODY), &Config::default(), &session(false))
+        .await
+        .unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(10), collect(response))
+        .await
+        .expect("the turn ends");
+    let events: Vec<String> = events
+        .into_iter()
+        .map(|event| event.expect("no read idle timeout"))
+        .collect();
+    assert_eq!(events, [CREATED, COMPLETED]);
+    assert!(executor.session_losses("conn-1").pending().is_none());
+}
+
+/// A stalled upstream that only pings is still cut off once its pings stop: the read
+/// deadline counts from the last heartbeat.
+#[tokio::test]
+async fn a_turn_times_out_once_the_pings_stop() {
+    let (_up, url) = upstream(vec![Act::Pings(Duration::from_millis(100), 3)]).await;
     let mut executor = CodexExecutor::new().unwrap();
     executor.ws = Arc::new(Pool::with_idle(Duration::from_millis(400)));
     let response = executor
         .execute_in_session(&credential(&url), request(BODY), &Config::default(), &session(false))
         .await
         .unwrap();
-    let events = tokio::time::timeout(Duration::from_secs(2), collect(response))
+    let events = tokio::time::timeout(Duration::from_secs(5), collect(response))
         .await
-        .expect("idle deadline fires despite pings");
+        .expect("idle deadline fires once the pings stop");
     let error = events
         .last()
         .unwrap()
@@ -1359,11 +1401,7 @@ async fn capture_keeps_why_a_socket_ended() {
     assert_eq!(text, "websocket: close 1006 (abnormal closure): unexpected EOF");
     assert!(cause.starts_with("eof"), "{cause}");
 
-    let (error, text, cause) = read_failure(
-        vec![Act::Pings(Duration::from_millis(50), 40)],
-        Some(Duration::from_millis(300)),
-    )
-    .await;
+    let (error, text, cause) = read_failure(vec![Act::Send(Vec::new())], Some(Duration::from_millis(300))).await;
     assert_eq!(error.scope, FailureScope::Request);
     assert_eq!(text, "codex websockets executor: read idle timeout");
     assert_eq!(cause, "local_timeout: no application message within 300ms");

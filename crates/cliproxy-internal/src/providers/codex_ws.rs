@@ -3,7 +3,8 @@
 //!
 //! One upstream socket per downstream session, keyed by credential, URL and proxy. A
 //! single reader task per socket enforces the 5-minute idle deadline (pongs are answered
-//! while reading) and hands frames to the turn in progress through a bounded channel;
+//! while reading; heartbeats count only while the turn waits for the upstream,
+//! [`read_loop`]) and hands frames to the turn in progress through a bounded channel;
 //! frames that arrive between turns are dropped, as in Go. Turns on one session are
 //! serialised. The socket stays pooled after a completed response so the next turn can
 //! continue with `previous_response_id` and incremental input.
@@ -29,7 +30,7 @@ use crate::execution::{
 };
 use crate::protocol::rawjson::{self, Kind};
 use bytes::Bytes;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderMap;
 use tokio::sync::{OwnedMutexGuard, mpsc, watch};
@@ -52,7 +53,9 @@ use crate::providers::codex_secret::Guard;
 use crate::providers::proxy::Proxy;
 use crate::providers::ws_cause;
 
-/// `codexResponsesWebsocketIdleTimeout`: read deadline renewed before every read.
+/// `codexResponsesWebsocketIdleTimeout`: the read deadline, renewed by each application
+/// message, by a turn that begins on an idle socket, and by heartbeats while a reply is
+/// owed ([`read_loop`]).
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// `codexResponsesWebsocketHandshakeTO`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -179,6 +182,14 @@ pub(crate) struct Link {
     /// An interrupt forwarded while no turn reads (the response already ended): its
     /// acknowledgement goes to the waiting [`Pool::interrupt`] call.
     late: Option<(String, tokio::sync::oneshot::Sender<String>)>,
+    /// The reading turn waits for the upstream: a plain turn from its create's write
+    /// ([`Upstream::sent`]) until it stops reading, a duplex stream while it has a request
+    /// or response in flight ([`Upstream::set_owed`]).
+    owed: bool,
+    /// When a turn last sent a request on the socket while nothing was owed: a turn's
+    /// create, or a duplex stream's request after its responses had ended
+    /// ([`Upstream::renew`]). The read deadline is then at least `idle` from here.
+    renewed: Option<tokio::time::Instant>,
 }
 
 /// `response.interrupt.accepted` and `.failed`: the `response_id` they acknowledge, empty
@@ -351,7 +362,8 @@ impl Upstream {
         headers
     }
 
-    /// The read channel for the next turn. `preserves`: see [`Link::preserves`].
+    /// The read channel for the next turn. `preserves`: see [`Link::preserves`]. The
+    /// turn waits for the upstream once its create is written ([`Self::sent`]).
     pub(crate) fn activate(&self, preserves: bool) -> mpsc::Receiver<Read> {
         let (tx, rx) = mpsc::channel(TURN_BUFFER);
         let mut link = self.link.lock().expect("link");
@@ -364,9 +376,48 @@ impl Upstream {
             None => {
                 link.active = Some(tx);
                 link.preserves = preserves;
+                link.owed = false;
             }
         }
         rx
+    }
+
+    /// Whether the reading turn waits for the upstream, by its own bookkeeping: a duplex
+    /// stream publishes it after every step, and any turn clears it while it settles a
+    /// message it already took.
+    pub(crate) fn set_owed(&self, owed: bool) {
+        self.link.lock().expect("link").owed = owed;
+    }
+
+    /// The turn sent a request on a socket that owed it nothing: the read deadline is at
+    /// least the idle bound away, however long the socket was idle before (Go 46c3467a).
+    /// The caller renews only when nothing was owed, so an upstream that went silent
+    /// during a response stays bounded from its last message.
+    pub(crate) fn renew(&self) {
+        self.link.lock().expect("link").renewed = Some(tokio::time::Instant::now());
+    }
+
+    /// The activated turn's create was written: the turn waits for the upstream, and the
+    /// reply gets the whole read deadline ([`Self::renew`]). A create refused before it
+    /// was written never gets here, so it changes neither.
+    pub(crate) fn sent(&self) {
+        let mut link = self.link.lock().expect("link");
+        link.owed = true;
+        link.renewed = Some(tokio::time::Instant::now());
+    }
+
+    /// Whether a heartbeat renews the read deadline now: a turn reads, has taken every
+    /// message handed to it, and waits for the upstream. A turn that has not taken them
+    /// (its client is slow) may hold the event that ended its response, so a slow client
+    /// cannot keep a finished response's socket open. A turn abandoned before it was set
+    /// up (its receiver dropped) waits for nothing.
+    fn owes_turn(&self) -> bool {
+        let link = self.link.lock().expect("link");
+        link.owed
+            && link
+                .active
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed() && tx.capacity() == tx.max_capacity())
     }
 
     pub(crate) fn deactivate(&self) {
@@ -1603,8 +1654,17 @@ impl Turn {
                     .is_none_or(crate::providers::codex_event::Event::accounted),
             );
         }
-        crate::providers::ws_observation::observe(&mut self.observing, self.wire.ws_response_observation(payload))
-            .await;
+        let observation = self.wire.ws_response_observation(payload);
+        // The message has left the read channel, but the turn has not settled it yet: a
+        // heartbeat meanwhile does not count, as the message may end the response.
+        let observed = observation.is_some();
+        if observed {
+            self.conn.set_owed(false);
+        }
+        crate::providers::ws_observation::observe(&mut self.observing, observation).await;
+        if observed {
+            self.conn.set_owed(true);
+        }
         let raw_len = payload.len();
         let terminal_id = match reading {
             Reading::Event { terminal: true } => event
@@ -2325,7 +2385,13 @@ impl CodexExecutor {
         {
             let mut reader = conn.reader.lock().expect("reader handle");
             session.publish(conn.clone());
-            let task = tokio::spawn(read_loop(stream, Arc::downgrade(session), conn.clone(), self.ws.idle));
+            let task = tokio::spawn(read_loop(
+                stream,
+                Arc::downgrade(session),
+                conn.clone(),
+                self.ws.idle,
+                Heartbeats::WhileOwed,
+            ));
             *reader = Some(task.abort_handle());
         }
         #[cfg(test)]
@@ -2584,6 +2650,9 @@ impl CodexExecutor {
             conn = fresh;
             handshake = fresh_handshake;
         }
+        // The create was written: the turn waits for its reply, which gets the whole read
+        // deadline however long a reused socket was idle (#264).
+        conn.sent();
         let observed = handshake.clone().unwrap_or_default();
         if !observed.is_empty() {
             self.quota_observe(&view.credential.id, &model, &observed);
@@ -2709,23 +2778,54 @@ fn ends_without_close(error: &tokio_tungstenite::tungstenite::Error) -> bool {
     }
 }
 
+/// Whether the upstream's Ping and Pong frames renew a socket's read deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heartbeats {
+    /// Never: only application messages count (the xAI socket, as in Go).
+    Ignored,
+    /// While the reading turn waits for the upstream ([`Upstream::owes_turn`]). A request
+    /// sent while nothing was owed renews the deadline too ([`Upstream::renew`]). The
+    /// Codex socket (Go 46c3467a).
+    WhileOwed,
+}
+
 /// The socket's single reader. Exits on error, idle timeout, or abort.
 ///
 /// Like Go's read deadline, `idle` starts when the read for the next application message
-/// begins; control frames answered meanwhile do not extend it.
-pub(crate) async fn read_loop(
-    mut stream: SplitStream<WebSocket>,
+/// begins. Under [`Heartbeats::Ignored`], control frames answered meanwhile do not extend
+/// it. Under [`Heartbeats::WhileOwed`], a Ping or Pong read while the turn waits for the
+/// upstream renews it, and so does a turn that begins on the socket while nothing is owed.
+/// With nothing owed (no turn reads, or a duplex stream's responses all ended) heartbeats
+/// do not count, so an idle socket still closes `idle` after its last application message.
+// ponytail: an upstream that sends heartbeats forever while a response is owed keeps
+// the socket for as long as the turn reads, until the client leaves (the socket then
+// closes `idle` later) or the upstream ends the connection. A proxy-side bound on one
+// response needs a documented provider limit for it.
+pub(crate) async fn read_loop<S>(
+    mut stream: S,
     session: Weak<Session>,
     conn: Arc<Upstream>,
     idle: Duration,
-) {
+    heartbeats: Heartbeats,
+) where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
     // The last text delivered is a context-window failure for a turn that preserves it.
     let mut held = false;
     let error = 'read: loop {
-        let deadline = tokio::time::Instant::now() + idle;
+        let mut deadline = tokio::time::Instant::now() + idle;
         let text = loop {
             let message = match tokio::time::timeout_at(deadline, stream.next()).await {
                 Err(_) => {
+                    // A turn that began after the deadline was set moves it.
+                    let renewed = conn.link.lock().expect("link").renewed;
+                    if let Some(renewed) = renewed
+                        .map(|at| at + idle)
+                        .filter(|at| heartbeats == Heartbeats::WhileOwed && *at > deadline)
+                    {
+                        deadline = renewed;
+                        continue;
+                    }
                     break 'read transport("codex websockets executor: read idle timeout")
                         .with_diagnostic(ws_cause::idle_timeout(idle));
                 }
@@ -2761,7 +2861,14 @@ pub(crate) async fn read_loop(
                     };
                     break 'read transport(&text).with_diagnostic(diagnostic);
                 }
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                // tungstenite queued the Pong answer already.
+                Message::Ping(_) | Message::Pong(_) => {
+                    if heartbeats == Heartbeats::WhileOwed && conn.owes_turn() {
+                        deadline = tokio::time::Instant::now() + idle;
+                    }
+                    continue;
+                }
+                Message::Frame(_) => continue,
             }
         };
         // Terminal IDs are recorded before delivery: the handler may still be forwarding
@@ -2889,6 +2996,10 @@ pub(crate) mod deflate;
 #[path = "codex_duplex.rs"]
 mod duplex;
 pub use duplex::{ClientFrames, SteeringInput};
+
+#[cfg(test)]
+#[path = "codex_ws_liveness_tests.rs"]
+mod liveness_tests;
 
 #[cfg(test)]
 #[path = "codex_ws_tests.rs"]
