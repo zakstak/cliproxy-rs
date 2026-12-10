@@ -800,14 +800,14 @@ pub async fn generations(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if disabled(&rt) {
         return not_found();
     }
-    let body = match body.map(|body| crate::gateway::openai::read_body(&headers, body, limit.0)) {
+    let body = match body.map(|body| crate::gateway::request_body::read(&mut headers, body, limit.0)) {
         Ok(Ok(body)) => body,
         Ok(Err(response)) => return *response,
         Err(rejection) => return read_failed(&rejection),
@@ -884,7 +884,7 @@ pub async fn edits(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     read: crate::gateway::body_limit::Read,
 ) -> Response {
@@ -907,7 +907,7 @@ pub async fn edits(
     let body = if json {
         match read
             .body
-            .map(|body| crate::gateway::openai::read_body(&headers, body, limit.0))
+            .map(|body| crate::gateway::request_body::read(&mut headers, body, limit.0))
         {
             Ok(Ok(body)) => body,
             Ok(Err(response)) => return *response,

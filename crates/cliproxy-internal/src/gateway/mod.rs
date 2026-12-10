@@ -24,6 +24,7 @@ mod openai;
 pub mod pprof;
 mod realtime;
 pub mod remote;
+mod request_body;
 pub mod request_logging;
 mod resp;
 mod respond;

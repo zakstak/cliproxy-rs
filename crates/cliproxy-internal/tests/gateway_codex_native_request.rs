@@ -583,44 +583,65 @@ async fn codex_client_paths_take_the_same_native_routes() {
     }
 }
 
-/// A `zstd` request body (the pinned client compresses requests to the Codex backend,
-/// core/src/client.rs:1932-1940): the server decodes it to read the routing fields, and
-/// the upstream gets the decoded bytes unchanged, without the client's `Content-Encoding`
+/// A compressed request body: `zstd` (the pinned client compresses requests to the Codex
+/// backend, core/src/client.rs:1932-1940) or `gzip`/`x-gzip` (HTTP's standard coding, issue
+/// #238). The server decodes it to read the routing fields, and the upstream gets the
+/// decoded bytes unchanged, without the client's `Content-Encoding`
 /// (docs/codex/CONTRACT.md "Permitted transformations", the decoding row). Nothing is
 /// re-serialized: the probe's escape and raw number spellings survive.
 #[tokio::test]
-async fn a_zstd_body_reaches_the_upstream_decoded_and_unchanged() {
-    let proxy = native(
-        false,
-        Script {
-            http: vec![Reply::sse(fixture("sse-completed").bytes())],
-            ..Script::default()
-        },
-        "",
-    )
-    .await;
+async fn a_compressed_body_reaches_the_upstream_decoded_and_unchanged() {
+    use std::io::Write as _;
+    let gzip = |data: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
     let body = routed("probe-request-unknown-fields");
-    let compressed = zstd::encode_all(body.as_bytes(), 3).unwrap();
-    let response = wreq::Client::new()
-        .post(format!("{}/v1/responses", proxy.url))
-        .header("authorization", "Bearer client-key")
-        .header("content-type", "application/json")
-        .header("content-encoding", "zstd")
-        .header("user-agent", CODEX_UA)
-        .body(compressed)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let answer = response.text().await.unwrap();
-    assert_eq!((status, answer.as_str()), (200, text_of("sse-completed").as_str()));
-    let sent = proxy.upstream.http().pop().unwrap();
-    assert_eq!(String::from_utf8_lossy(&sent.body), body, "the decoded client bytes");
-    assert!(
-        sent.headers.get("content-encoding").is_none(),
-        "decoded bytes never travel with the client's encoding: {:?}",
-        sent.headers.get("content-encoding")
-    );
+    let cases = [
+        ("zstd", zstd::encode_all(body.as_bytes(), 3).unwrap()),
+        ("gzip", gzip(body.as_bytes())),
+        ("x-gzip", gzip(body.as_bytes())),
+    ];
+    for (encoding, compressed) in cases {
+        let proxy = native(
+            false,
+            Script {
+                http: vec![Reply::sse(fixture("sse-completed").bytes())],
+                ..Script::default()
+            },
+            "",
+        )
+        .await;
+        let response = wreq::Client::new()
+            .post(format!("{}/v1/responses", proxy.url))
+            .header("authorization", "Bearer client-key")
+            .header("content-type", "application/json")
+            .header("content-encoding", encoding)
+            .header("user-agent", CODEX_UA)
+            .body(compressed)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let answer = response.text().await.unwrap();
+        assert_eq!(
+            (status, answer.as_str()),
+            (200, text_of("sse-completed").as_str()),
+            "{encoding}"
+        );
+        let sent = proxy.upstream.http().pop().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&sent.body),
+            body,
+            "{encoding}: the decoded client bytes"
+        );
+        assert!(
+            sent.headers.get("content-encoding").is_none(),
+            "{encoding}: decoded bytes never travel with the client's encoding: {:?}",
+            sent.headers.get("content-encoding")
+        );
+    }
 }
 
 /// Responses Lite from the official client: the Lite body (tools in a leading
