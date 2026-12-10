@@ -989,6 +989,14 @@ async fn missing_mime_classifies_framing_and_preserves_original_chunks() {
         ("\r\nevent: response.created\ndata: {}\n\n", true),
         ("\u{feff}data: {}\n\n", true),
         (": comment\n\ndata: {}\n\n", true),
+        ("id\ndata: {}\n\n", true),
+        ("data\r\n\r\n", true),
+        ("idx: 1\n\n", false),
+        ("data", false),
+        ("extension: x\nidx\rdata: {}\n\n", true),
+        ("{\"a\":1}\ndata: {}\n\n", false),
+        ("x\n[1]\ndata: {}\n\n", false),
+        ("OK", false),
         ("{\"object\":\"response\"}", false),
         ("", false),
         ("dat", false),
@@ -1010,28 +1018,47 @@ async fn missing_mime_classifies_framing_and_preserves_original_chunks() {
     }
 }
 
+/// Framing detection never waits for the body's end. A declared `text/event-stream`, or
+/// any declared type when no stream was requested, decides without reading. When a
+/// stream was requested, a missing or other type is read only as far as the framing
+/// (#231): SSE under `application/json` is a stream, a JSON object is not.
 #[tokio::test]
-async fn missing_mime_does_not_buffer_a_whole_stream_or_override_explicit_json() {
+async fn framing_detection_does_not_buffer_a_whole_stream() {
     let first = Bytes::from_static(b"data: {}\n\n");
-    let upstream = crate::providers::proxy::Upstream {
-        status: 200,
-        headers: HeaderMap::new(),
-        body: futures_util::stream::once(futures_util::future::ready(Ok(first.clone())))
-            .chain(futures_util::stream::pending())
-            .boxed(),
-    };
-    let (sse, mut replay) = tokio::time::timeout(
-        Duration::from_secs(1),
-        classify_response(upstream, true, &Wire::default()),
-    )
-    .await
-    .expect("framing detection must not wait for EOF")
-    .unwrap();
-    assert!(sse);
-    assert_eq!(replay.body.next().await.unwrap().unwrap(), first);
+    let json = Bytes::from_static(b"{\"object\":\"response\"}");
+    for (mime, head, want) in [
+        (None, &first, true),
+        (Some("application/json"), &first, true),
+        (Some("text/plain; charset=utf-8"), &first, true),
+        (Some("application/json"), &json, false),
+        (None, &json, false),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(mime) = mime {
+            headers.insert(http::header::CONTENT_TYPE, mime.parse().unwrap());
+        }
+        let head = head.clone();
+        let upstream = crate::providers::proxy::Upstream {
+            status: 200,
+            headers,
+            body: futures_util::stream::once(futures_util::future::ready(Ok(head.clone())))
+                .chain(futures_util::stream::pending())
+                .boxed(),
+        };
+        let (sse, mut replay) = tokio::time::timeout(
+            Duration::from_secs(1),
+            classify_response(upstream, true, &Wire::default()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("MIME={mime:?}: framing detection must not wait for EOF"))
+        .unwrap();
+        assert_eq!(sse, want, "MIME={mime:?} head={head:?}");
+        assert_eq!(replay.body.next().await.unwrap().unwrap(), head, "MIME={mime:?}");
+    }
     for (mime, expected, want) in [
-        (Some("application/json"), true, false),
+        (Some("application/json"), false, false),
         (None, false, false),
+        (Some("text/event-stream"), false, true),
         (Some("Text/Event-Stream; charset=utf-8"), true, true),
     ] {
         let mut headers = HeaderMap::new();
@@ -1048,9 +1075,9 @@ async fn missing_mime_does_not_buffer_a_whole_stream_or_override_explicit_json()
             classify_response(upstream, expected, &Wire::default()),
         )
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("MIME={mime:?} expected={expected}: no body read"))
         .unwrap();
-        assert_eq!(sse, want);
+        assert_eq!(sse, want, "MIME={mime:?} expected={expected}");
     }
 }
 
@@ -1156,6 +1183,149 @@ async fn initial_bom_is_framing_for_http_delivery_and_aggregation() {
                 }
             }
         }
+    }
+}
+
+/// #231: the pinned client reads a 2xx Responses body as SSE whatever its Content-Type
+/// (`http-client/src/transport.rs:215-266`, `codex-api/src/sse/responses.rs:39-100`).
+/// A native streaming client gets each event while the upstream is still writing, byte
+/// for byte, whether the upstream declares the stream, omits the type or mislabels it,
+/// on every native HTTP profile, and the terminal event settles the attempt's usage.
+#[tokio::test]
+async fn a_mislabeled_event_stream_reaches_a_streaming_client_as_it_arrives() {
+    use crate::providers::usage_testkit::{Recorder, Report};
+    let patience = Duration::from_secs(10);
+    // An unknown field first: an SSE reader ignores it, and so does the framing scan.
+    let head = format!("extension: x\nevent: response.created\ndata: {CREATED}\n\n");
+    let terminal = r#"{"type":"response.completed","response":{"id":"r","output":[],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}"#;
+    let tail = format!("event: response.completed\ndata: {terminal}\n\n");
+    for kind in [Kind::OAuth, Kind::Key] {
+        for mime in [
+            None,
+            Some("application/json"),
+            Some("text/plain; charset=utf-8"),
+            Some("text/event-stream"),
+        ] {
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let url = crate::providers::codex_testkit::held(mime, head.clone(), tail.clone(), release.clone()).await;
+            let recorder = std::sync::Arc::new(Recorder::default());
+            let mut req = request(fixture("http-request-full").bytes(), "gpt-test", true, None);
+            req.usage = crate::execution::UsageSink::new(recorder.clone());
+            let response = tokio::time::timeout(
+                patience,
+                executor().execute(&credential(kind, &url), req, &Config::default()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("MIME={mime:?}: the response waited for the upstream's end"))
+            .unwrap();
+            let ResponseBody::Stream(mut stream) = response.body else {
+                panic!("MIME={mime:?}: a streaming client gets a stream");
+            };
+            let first = tokio::time::timeout(patience, stream.next())
+                .await
+                .unwrap_or_else(|_| panic!("MIME={mime:?}: the first event waited for the upstream's end"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(text(&first), head, "MIME={mime:?}");
+            release.notify_one();
+            let mut rest = Vec::new();
+            while let Some(item) = stream.next().await {
+                rest.extend_from_slice(&item.unwrap());
+            }
+            assert_eq!(text(&rest), tail, "MIME={mime:?}: the events pass unchanged");
+            let reports = recorder.0.lock().unwrap();
+            assert!(
+                reports
+                    .iter()
+                    .any(|r| matches!(r, Report::Line(_, line) if line.as_slice() == terminal.as_bytes())),
+                "MIME={mime:?}: usage reads the terminal event"
+            );
+            assert!(
+                !reports
+                    .iter()
+                    .any(|r| matches!(r, Report::PublishFailure | Report::PublishFailureWithUsage)),
+                "MIME={mime:?}: the attempt succeeded"
+            );
+        }
+    }
+}
+
+/// #231: a buffered `chatgpt` client asked the upstream for the event stream, so a
+/// mislabeled stream is still aggregated into the terminal event's `response` object.
+/// A genuine JSON answer keeps its bytes whatever was requested, and without a stream
+/// request the declared type decides, so neither a buffered `api-key` answer nor a
+/// compaction answer is read as events.
+#[tokio::test]
+async fn mislabeled_streams_aggregate_and_genuine_json_answers_pass_unchanged() {
+    let mock = Mock::start().await;
+    let terminal = text(&fixture("sse-completed").frames().pop().unwrap());
+    let object = &terminal[terminal.find(r#""response":"#).unwrap() + 11..terminal.len() - 1];
+    let events = text(&fixture("sse-completed").bytes());
+    let full = text(&fixture("http-request-full").bytes());
+    let buffered_body = full.replace("\"stream\":true", "\"stream\":false");
+    for mime in ["application/json", "text/plain"] {
+        mock.script(
+            "/responses",
+            vec![Reply {
+                status: 200,
+                headers: vec![("content-type".into(), mime.into())],
+                body: events.clone(),
+            }],
+        );
+        let response = executor()
+            .execute(
+                &credential(Kind::OAuth, &mock.url),
+                request(buffered_body.clone(), "gpt-test", false, None),
+                &Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&buffered(response)), object, "MIME={mime}");
+    }
+    let answer = r#"{"id":"resp_1","object":"response","status":"completed","output":[]}"#;
+    for (kind, stream) in [(Kind::OAuth, true), (Kind::Key, true), (Kind::Key, false)] {
+        mock.script("/responses", vec![json(200, answer)]);
+        let body = if stream { full.clone() } else { buffered_body.clone() };
+        let response = executor()
+            .execute(
+                &credential(kind, &mock.url),
+                request(body, "gpt-test", stream, None),
+                &Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&buffered(response)), answer, "stream={stream}");
+    }
+    // A buffered `api-key` client asked for JSON; an event-shaped body under a JSON type
+    // is passed as the upstream sent it, not reinterpreted.
+    mock.script("/responses", vec![json(200, &events)]);
+    let response = executor()
+        .execute(
+            &credential(Kind::Key, &mock.url),
+            request(buffered_body.clone(), "gpt-test", false, None),
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&buffered(response)), events);
+    let compacted = format!("data: {terminal}\n\n");
+    let compaction =
+        text(&fixture("http-request-compaction").bytes()).replacen(r#""stream":true"#, r#""stream":false"#, 1);
+    for kind in [Kind::OAuth, Kind::Key] {
+        mock.script("/responses/compact", vec![json(200, &compacted)]);
+        let response = executor()
+            .execute(
+                &credential(kind, &mock.url),
+                request(compaction.clone(), "gpt-test", false, Some("responses/compact")),
+                &Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&buffered(response)),
+            compacted,
+            "compaction answers pass unchanged"
+        );
     }
 }
 

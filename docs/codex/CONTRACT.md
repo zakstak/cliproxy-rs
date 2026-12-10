@@ -1107,13 +1107,23 @@ the conversion removes `type`, routes `model`, and sends `stream: true` when the
 omits `stream` or sets it to `false`: a WebSocket turn always delivers events, so the HTTP
 request asks for the event stream. Nothing else changes. An upstream that answers with a
 success that is not an event stream fails the turn with a credential-scoped 502 before
-anything reaches the client; the proxy delivers no aggregate and invents no event. When a requested HTTP event stream has no Content-Type header, the proxy inspects
-at most 64 KiB of its initial framing (an optional UTF-8 BOM, empty lines, then a
-standard SSE field or comment). It replays every inspected byte unchanged. A
-missing MIME header alone does not establish a non-stream response. Explicit
-media types remain authoritative. This also applies to native HTTP streaming
+anything reaches the client; the proxy delivers no aggregate and invents no event. When a requested HTTP event stream's 2xx answer has no Content-Type header or
+declares a type other than `text/event-stream`, the proxy inspects at most 64 KiB of
+its initial framing: an optional UTF-8 BOM, then empty lines and lines of unknown
+fields, which an SSE reader ignores, up to a standard SSE field or comment. A line that
+opens with `{` or `[` is a JSON value. It replays every inspected byte unchanged, and a body that opens with SSE
+framing is read as events as they arrive (#231). The pinned client reads a 2xx body as
+SSE whatever its Content-Type: its transport checks only the status
+(`http-client/src/transport.rs:215-266`) and `spawn_response_stream` frames the bytes
+(`codex-api/src/sse/responses.rs:39-100`), so a missing or wrong media type alone does not establish a
+non-stream response. A body that does not open with SSE framing, such as a JSON object,
+is not an event stream. A declared `text/event-stream` is always one, and a request
+that did not ask for the event stream (a buffered `api-key` or `compatible` client,
+compaction) follows the declared type. This also applies to native HTTP streaming
 and the ChatGPT buffered-to-stream adaptation. This is a transport compatibility
-rule based on the fork deployment captures, not a new endpoint guarantee.
+rule based on the fork deployment captures and the pinned client, not a new endpoint
+guarantee. The translated route and the Images tool always ask for the event stream
+and read every 2xx body as events as they arrive.
 The upstream's
 SSE events reach the client unchanged, one event's `data` payload per text frame, with
 the connection as prompt-cache identity in the headers. Failures follow the native

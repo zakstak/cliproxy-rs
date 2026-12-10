@@ -1714,18 +1714,19 @@ async fn a_turn_over_http_refuses_an_answer_without_an_event_stream() {
     assert_eq!(proxy.upstream.http().len(), 1);
 }
 
-/// A real backend can omit MIME on valid SSE. Both endpoint profiles must still
-/// deliver the exact fixture events, without changing the request.
+/// A real backend can omit MIME on valid SSE, and a relay can mislabel it (#231). Both
+/// endpoint profiles must still deliver the exact fixture events, without changing the
+/// request.
 #[tokio::test]
-async fn valid_sse_without_content_type_reaches_websocket_client() {
+async fn valid_sse_without_an_event_stream_content_type_reaches_websocket_client() {
     for profile in [Profile::Chatgpt, Profile::Compatible] {
-        for has_content_type in [true, false] {
+        for mime in [Some("text/event-stream"), None, Some("application/json")] {
             let mut reply = cliproxy_internal::gateway::testing::codex_capture::Reply::sse(
                 fixture("sse-completed").bytes().to_vec(),
             );
-            if !has_content_type {
-                reply.headers.clear();
-            }
+            reply.headers = mime
+                .map(|mime| vec![("content-type".into(), mime.into())])
+                .unwrap_or_default();
             let proxy = proxy_with(
                 Script {
                     http: vec![reply],
@@ -1741,11 +1742,7 @@ async fn valid_sse_without_content_type_reaches_websocket_client() {
                 .await
                 .unwrap();
             let turn = read(&mut socket, &TERMINAL).await;
-            assert_eq!(
-                turn.frames,
-                events("sse-completed"),
-                "{profile:?} MIME={has_content_type}"
-            );
+            assert_eq!(turn.frames, events("sse-completed"), "{profile:?} MIME={mime:?}");
             assert_eq!(turn.closed, None);
             let sent = proxy.upstream.http();
             assert_eq!(sent.len(), 1);
