@@ -94,7 +94,26 @@ Codex plan sections in `models.json`:
   removed GPT-5.6 Sol and Terra from the picker on 2026-12-02 and moves their threads
   from 2026-12-23; they stay listed until a source shows that Codex refuses them.
   GPT-5.6 Terra, GPT-5.6 Luna and Codex Auto Review stay in `codex-free`, because no
-  refusal is recorded for them. A `go` plan still selects the Team section.
+  refusal is recorded for them.
+- A ChatGPT Go login (`plan_type` `go`) now registers the `codex-free` section, as a
+  Free login does, instead of `codex-team`. Go CLIProxyAPI maps `go` to its Team
+  section, which lists Plus-tier models such as GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1
+  Terra. OpenAI's [plan availability](https://learn.chatgpt.com/docs/pricing) gives
+  Free and Go the same Codex models, "GPT-6 Luna at Standard speed in the desktop app,
+  subject to rollout", and the [Codex models page](https://learn.chatgpt.com/docs/models)
+  names GPT-6 Luna as the GPT-5.5 replacement on both plans. The registered models and
+  their capabilities both follow the new section. A `plan_type` in the credential file
+  still overrides the ID token's plan: an operator who sets `"plan_type": "team"` on a
+  Go login gets the Team section. Excluded models, aliases, prefixes and Codex API keys
+  are unchanged.
+- Unknowns for Free and Go: the first-party bundled catalog lists `go`, but not
+  `free`, in `available_in_plans` for GPT-6.2 Sol, GPT-6.2 Astra and Codex Auto Review,
+  and lists both plans for every GPT-6, GPT-6.1 and GPT-5.6 model. The client treats
+  that list as a catalog, not an entitlement, and the plan page lists neither model nor
+  Auto-review for Go. No source read here records how Codex answers a Go login that
+  requests a Plus-tier model, or a Free login that requests Codex Auto Review, GPT-5.6
+  Terra or GPT-5.6 Luna. The `codex-free` section keeps those three entries, so Free
+  and Go stay identical, until a source shows a refusal.
 
 Codex client catalog (`codex_client_models.json`), served to Codex clients:
 

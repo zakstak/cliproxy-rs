@@ -592,6 +592,24 @@ fn codex_channel(name: &str) -> Vec<Spec> {
 // and API keys alike; move it into the catalog if the schema gains per-auth availability.
 const RETIRED_FOR_CHATGPT_SIGN_IN: [&str; 1] = ["gpt-5.5"];
 
+/// The `models.json` section a Codex OAuth login's `plan_type` selects. A `plan_type`
+/// in the credential file wins over the ID token's (`config::credentials`), so an
+/// operator can pick another section explicitly.
+///
+/// `go` selects the Free section: OpenAI's plan availability
+/// (learn.chatgpt.com/docs/pricing, read 2026-12-09) gives Free and Go the same Codex
+/// models, GPT-6 Luna only, and its GPT-5.5 retirement notice names one replacement
+/// for both. Go CLIProxyAPI (`sdk/cliproxy/service_models.go`) maps `go` to its Team
+/// section, which lists the Plus-tier models.
+pub fn codex_plan_section(plan_type: &str) -> &'static str {
+    match plan_type.trim().go_lower().as_str() {
+        "plus" => "codex-plus",
+        "team" | "business" => "codex-team",
+        "free" | "go" => "codex-free",
+        _ => "codex-pro",
+    }
+}
+
 /// Go `WithCodexBuiltins`' models.
 fn codex_builtins() -> Vec<Spec> {
     CODEX_BUILTIN_IMAGES
@@ -937,17 +955,8 @@ pub fn models_for(cfg: &Config, aliases: &HashMap<String, Vec<OAuthAlias>>, c: &
             }
         }
         "codex" => {
-            let plan = c
-                .attributes
-                .get("plan_type")
-                .map(|p| p.trim().go_lower())
-                .unwrap_or_default();
-            let mut models = codex_channel(match plan.as_str() {
-                "plus" => "codex-plus",
-                "team" | "business" | "go" => "codex-team",
-                "free" => "codex-free",
-                _ => "codex-pro",
-            });
+            let plan = c.attributes.get("plan_type").map_or("", String::as_str);
+            let mut models = codex_channel(codex_plan_section(plan));
             models.retain(|m| {
                 !RETIRED_FOR_CHATGPT_SIGN_IN
                     .iter()
@@ -2335,6 +2344,7 @@ mod tests {
         let cfg = Config::default();
         for (plan, terra) in [
             ("free", false),
+            ("go", false),
             ("plus", true),
             ("team", true),
             ("business", true),
@@ -2375,6 +2385,70 @@ mod tests {
         let r = Registry::build(&cfg, std::slice::from_ref(&fixture));
         assert_eq!(r.providers("gpt-5.5"), ["codex"]);
         assert_eq!(r.providers("gpt-6.1-terra"), ["codex"]);
+    }
+
+    /// #235: a ChatGPT Go login registers the Free section. learn.chatgpt.com/docs/pricing
+    /// (read 2026-12-09) lists the same Codex models for Free and Go, "GPT-6 Luna at
+    /// Standard speed in the desktop app", and /docs/models names GPT-6 Luna as the
+    /// GPT-5.5 replacement for both. The Team section it used before lists Plus-tier
+    /// models. A `plan_type` in the credential file still wins over the ID token's.
+    #[test]
+    fn go_plan_logins_register_the_free_section() {
+        use base64::Engine as _;
+        let cfg = Config::default();
+        let registered = |c: &Arc<Credential>| {
+            let mut ids: Vec<String> = Registry::build(&cfg, std::slice::from_ref(c))
+                .ids()
+                .map(str::to_owned)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let free = registered(&file(
+            "f.json",
+            serde_json::json!({"type":"codex"}),
+            &[("plan_type", "free")],
+        ));
+        assert!(free.iter().any(|id| id == "gpt-6-luna"), "{free:?}");
+        for plan in ["go", "Go", " GO "] {
+            let login = file("g.json", serde_json::json!({"type":"codex"}), &[("plan_type", plan)]);
+            let ids = registered(&login);
+            assert_eq!(ids, free, "{plan:?}");
+            for id in [
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6-sol",
+                "gpt-6-astra",
+                "gpt-5.5",
+            ] {
+                assert!(!ids.iter().any(|m| m == id), "{plan:?}: {id}");
+            }
+        }
+
+        // The plan from a Go login's ID token, then an operator's explicit `plan_type`.
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"https://api.openai.com/auth":{"chatgpt_plan_type":"go"}}"#);
+        let id_token = format!("e30.{payload}.sig");
+        let token_only = file("t.json", serde_json::json!({"type":"codex","id_token":id_token}), &[]);
+        assert_eq!(token_only.attributes["plan_type"], "go");
+        assert_eq!(registered(&token_only), free);
+        let overridden = file(
+            "o.json",
+            serde_json::json!({"type":"codex","id_token":id_token,"plan_type":"team"}),
+            &[],
+        );
+        assert!(registered(&overridden).iter().any(|id| id == "gpt-6.2-sol"));
+        let team = registered(&file(
+            "tm.json",
+            serde_json::json!({"type":"codex"}),
+            &[("plan_type", "team")],
+        ));
+        assert_eq!(registered(&overridden), team);
+        for plan in ["team", "business"] {
+            assert_eq!(codex_plan_section(plan), "codex-team");
+        }
     }
 
     /// #236: Muse Ember 1.1 from dev.meta.ai/docs/muse-ember, /docs/models and

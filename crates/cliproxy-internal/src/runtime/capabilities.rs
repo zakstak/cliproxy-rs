@@ -320,17 +320,13 @@ fn unlisted_codex(cfg: &Config, c: &Credential, upstream_model: &str) -> Option<
 }
 
 /// `lookupCodexOAuthModelCapability`: the plan catalog entry for the selection's
-/// suffix-free model (`plan_type` plus, team/business/go, free; otherwise pro).
+/// suffix-free model, in the section the login registers from
+/// ([`dynamic::codex_plan_section`]).
 fn codex_oauth(c: &Credential, upstream_model: &str) -> Option<ModelInfo> {
     if dynamic::auth_kind(c) != Some("oauth") || !c.provider.trim().go_eq_fold("codex") {
         return None;
     }
-    let channel = match attr(c, "plan_type").go_lower().as_str() {
-        "plus" => "codex-plus",
-        "team" | "business" | "go" => "codex-team",
-        "free" => "codex-free",
-        _ => "codex-pro",
-    };
+    let channel = dynamic::codex_plan_section(attr(c, "plan_type"));
     let selected = parse_suffix(upstream_model.trim()).model_name;
     let selected = selected.trim();
     pinned()
@@ -524,6 +520,10 @@ api-keys:
             assert!(!got.is_compat());
             assert!(got.info.thinking.is_some());
             assert!(resolve(&cfg, &credential, "client-alias", "nonexistent-codex-model").is_none());
+            // Capabilities come from the section the login registers from: Go and Free
+            // logins have no GPT-6.2 Sol entry (#235).
+            let sol = resolve(&cfg, &credential, "client-alias", "gpt-6.2-sol(high)");
+            assert_eq!(sol.is_none(), matches!(plan, "go" | "free"), "{plan}");
         }
         let other = Credential::from_file(
             Path::new("/fake"),
