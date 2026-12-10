@@ -266,8 +266,9 @@ client keys keep Go's client-route behaviour.
   `client_access_refused`. A Realtime client secret minted by an admitted client
   is a credential and is accepted as before. An open Responses WebSocket is
   checked again before each send, as a new connection would be: a remote
-  connection stops once the proxy becomes local-only. `/healthz`, `/` and the
-  OAuth callbacks are not behind client auth and are unchanged. A Docker
+  connection stops once the proxy becomes local-only. `/healthz`, `/`, Claude
+  Code's `HEAD /api/hello` probe and the OAuth callbacks are not behind client
+  auth and are unchanged. A Docker
   container sees requests from its bridge gateway, so a keyless container refuses
   them all. Home mode is unchanged, since Home checks each request's key.
 - `access.allow-open-access: true` restores Go's open keyless proxy, including
