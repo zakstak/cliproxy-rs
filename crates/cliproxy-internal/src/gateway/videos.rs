@@ -516,8 +516,9 @@ fn create_request_from_form(
 /// reference only before the next `http://`, `https://` or `data:` reference or at the
 /// end of the value. A URL with commas therefore stays whole: a CDN transform path
 /// (`w=800,q=80`), consecutive commas, or a data URL, whose first comma always
-/// separates its media type from its payload. Blank items are dropped. Before d3ec7abe,
-/// every comma split the value.
+/// separates its media type from its payload. Blank items are dropped, so a list's
+/// trailing comma stays a separator, as it always was; a URL that ends in a comma needs
+/// a JSON array value. Before d3ec7abe, every comma split the value.
 fn form_reference_urls(raw: &str, out: &mut Vec<String>) {
     let raw = raw.trim();
     if raw.is_empty() {

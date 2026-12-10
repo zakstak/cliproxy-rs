@@ -190,6 +190,13 @@ fn form_reference_urls_keep_every_url_whole_and_in_order() {
             vec![A, PNG, B],
         ),
         ("JSON array, urlencoded", false, vec![(KEY, &a_png)], vec![A, PNG]),
+        // A JSON array is the way to send a URL that ends in a comma.
+        (
+            "JSON array keeps a final comma",
+            true,
+            vec![(KEY, r#"["https://example.com/a,"]"#)],
+            vec!["https://example.com/a,"],
+        ),
         ("comma list with spaces", false, vec![(KEY, &comma_space)], vec![A, B]),
         ("data URL then URL", false, vec![(KEY, &png_b)], vec![PNG, B]),
         ("URL then data URL", false, vec![(KEY, &a_png_list)], vec![A, PNG]),
