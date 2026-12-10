@@ -79,10 +79,12 @@ Go adopts the new behavior in
 - If the caller's breakpoints name `"ttl": "5m"` and none names `"1h"`, the
   proxy's default breakpoints also stay on the 5-minute cache. A 1h breakpoint
   ahead of the caller's would bill that prefix at the 1-hour write rate.
-- If a moved system block names `1h` and the first user turn names `5m`, the
-  system text becomes a `<system-reminder>` block before the user text instead of
-  a `role: system` turn after it. Anthropic requires 1h breakpoints before 5m
-  ones, and the proxy otherwise drops the caller's `1h`.
+- A moved system block stays where cloaking puts it, whatever its `ttl`. Anthropic
+  requires 1h breakpoints before 5m ones. If the first user turn names `5m`, a
+  `1h` on a system block moved after it loses its `ttl` on that request. Go
+  instead turns such system text into a `<system-reminder>` before the user text,
+  which moves it back to a `role: system` turn once the breakpoint rolls to a later
+  turn and misses the cached prefix.
 - On an API key without the Claude Code profile, default breakpoints ahead of a
   caller's `1h` breakpoint also become 1h. Go v8.0.35 leaves them at 5m and
   drops the caller's `1h`.

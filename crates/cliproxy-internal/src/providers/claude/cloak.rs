@@ -415,43 +415,6 @@ pub(crate) fn insert_mid_system(body: &str, blocks: &[Forwarded], explicit: bool
     rawjson::set_raw(body, "messages", &array)
 }
 
-/// `claudeMidConversationSystemRelocationInvertsTTL` (Go bb282dba): whether moving the
-/// caller's system blocks after the leading user run would put their 1h breakpoint
-/// after a 5m one there. The first relocated block with a `ttl` names it; a leading
-/// message block is 5m when its `ttl` is `5m`, or, in explicit cache mode, anything but
-/// `1h`. Bare markers elsewhere are CPA's to set, so they do not count outside explicit
-/// mode. The caller's blocks then become reminders before the user's text instead.
-pub(crate) fn relocation_inverts_ttl(body: &str, blocks: &[Forwarded], explicit: bool) -> bool {
-    let relocated_1h = blocks
-        .iter()
-        .filter(|b| b.cache.is_some())
-        .find_map(|b| match b.ttl.as_str() {
-            "5m" => Some(false),
-            "1h" => Some(true),
-            _ => None,
-        })
-        .unwrap_or(false);
-    let Some(first) = relocated_1h.then(|| first_user_index(body)).flatten() else {
-        return false;
-    };
-    let messages = rawjson::get(body, "messages");
-    if messages.kind() != rawjson::Kind::Array {
-        return false;
-    }
-    let msgs = messages.array();
-    let at = leading_user_run_end(&msgs, first);
-    msgs[..at.min(msgs.len())].iter().any(|m| {
-        m.get("content").items().iter().any(|block| {
-            let cc = block.get("cache_control");
-            if !valid_cache_control(&cc) {
-                return false;
-            }
-            let ttl = marker_ttl(&cc);
-            ttl == "5m" || (explicit && ttl != "1h")
-        })
-    })
-}
-
 /// Advisor results are bound to message positions; splicing would break them.
 pub(crate) fn has_advisor_history(body: &str) -> bool {
     rawjson::get(body, "messages").items().iter().any(|msg| {
@@ -578,7 +541,7 @@ pub(crate) fn install_system(body: String, plan: &SystemPlan<'_>) -> String {
         if has_advisor_history(&body) {
             blocks.extend(forwarded.iter().map(|b| forwarded_block(&b.text, b, plan.explicit)));
             body = rawjson::set_raw(&body, "system", &format!("[{}]", blocks.join(",")));
-        } else if legacy_system_reminder(&body) || relocation_inverts_ttl(&body, &forwarded, plan.explicit) {
+        } else if legacy_system_reminder(&body) {
             body = prepend_reminders(&body, &forwarded, plan.explicit);
         } else {
             body = insert_mid_system(&body, &forwarded, plan.explicit);
@@ -610,7 +573,7 @@ pub(crate) fn relocate_system_for_count(body: &str, strict: bool, explicit: bool
         return rawjson::set_raw(body, "system", &format!("[{}]", blocks.join(",")));
     }
     let body = rawjson::delete(body, "system");
-    if legacy_system_reminder(&body) || relocation_inverts_ttl(&body, &forwarded, explicit) {
+    if legacy_system_reminder(&body) {
         prepend_reminders(&body, &forwarded, explicit)
     } else {
         insert_mid_system(&body, &forwarded, explicit)

@@ -674,39 +674,47 @@ async fn caller_cache_ttls_survive_cloaking() {
     assert_eq!(marks.len(), 4, "{marks:?}");
     assert!(marks.iter().all(|(_, cc)| cc.get("ttl").is_none()), "{marks:?}");
 
-    // A 1h system block ahead of a 5m first user text: moving the system block after
-    // the user turn would put the 1h breakpoint after the 5m one, so it becomes a
-    // reminder before the user text, on Messages and count_tokens alike.
-    for model in MODELS {
-        let body = serde_json::json!({"model":model,"max_tokens":128,"tools":[tool("lookup", None)],"system":[text("House rules", Some(&hour))],"messages":[{"role":"user","content":[text("Keep this prefix", Some(&five))]},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]});
-        for count in [false, true] {
-            let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, count)
-                .await
-                .unwrap();
-            let sent: Value = serde_json::from_str(&prepared.body).unwrap();
-            let messages = sent["messages"].as_array().unwrap();
-            assert!(
-                messages.iter().all(|m| m["role"] != "system"),
-                "{model} count={count}: {sent}"
-            );
-            let first = messages[0]["content"].as_array().unwrap();
-            let reminder = first
-                .iter()
-                .position(|b| {
-                    b["text"]
-                        .as_str()
-                        .is_some_and(|t| t.starts_with("<system-reminder>\nHouse rules"))
-                })
-                .unwrap_or_else(|| panic!("{model} count={count}: {sent}"));
-            let user = first.iter().position(|b| b["text"] == "Keep this prefix").unwrap();
-            assert!(reminder < user, "{model} count={count}: {sent}");
-            assert_eq!(first[reminder]["cache_control"], hour, "{model} count={count}");
-            assert_eq!(first[user]["cache_control"], five, "{model} count={count}");
-            if !count {
-                assert_ttl_order(&prepared.body, model);
+    // A 1h system block with a rolling 5m breakpoint: the caller's system text keeps
+    // its place from one turn to the next, whichever turn holds the 5m breakpoint, so
+    // the cached prefix stays the same. A 1h breakpoint that would follow a 5m one
+    // loses its ttl on that turn only.
+    let unmarked = |mut messages: Vec<Value>| {
+        for m in &mut messages {
+            for b in m["content"].as_array_mut().into_iter().flatten() {
+                b.as_object_mut().unwrap().remove("cache_control");
             }
         }
+        messages
+    };
+    for model in MODELS {
+        let first = serde_json::json!({"model":model,"max_tokens":128,"tools":[tool("lookup", None)],"system":[text("House rules", Some(&hour))],"messages":[{"role":"user","content":[text("Keep this prefix", Some(&five))]}]});
+        let next = serde_json::json!({"model":model,"max_tokens":128,"tools":[tool("lookup", None)],"system":[text("House rules", Some(&hour))],"messages":[{"role":"user","content":[text("Keep this prefix", None)]},{"role":"assistant","content":"ok"},{"role":"user","content":[text("next", Some(&five))]}]});
+        let mut sent = Vec::new();
+        for body in [first, next] {
+            let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, false)
+                .await
+                .unwrap();
+            assert_ttl_order(&prepared.body, model);
+            sent.push(serde_json::from_str::<Value>(&prepared.body).unwrap());
+        }
+        let earlier = sent[0]["messages"].as_array().unwrap().clone();
+        let later = sent[1]["messages"].as_array().unwrap()[..earlier.len()].to_vec();
+        assert_eq!(unmarked(earlier), unmarked(later), "{model}: {sent:?}");
+        assert_eq!(
+            holding(&breakpoints(&sent[1].to_string()), "House rules"),
+            hour,
+            "{model}"
+        );
     }
+
+    // A top-level 5m marker names the caller's choice even when the block it lands on
+    // keeps its own scoped marker.
+    let body = serde_json::json!({"model":"claude-opus-5","max_tokens":128,"cache_control":five,"messages":[{"role":"user","content":[text("Keep this prefix", Some(&serde_json::json!({"type":"ephemeral","scope":"global"})))]}]});
+    let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, false)
+        .await
+        .unwrap();
+    assert!(!rawjson::get(&prepared.body, "cache_control").exists());
+    assert!(!signals::has_1h_ttl(&prepared.body), "{}", prepared.body);
 
     // An API key cloaked by configuration (no Claude Code profile): CPA's default
     // markers before the caller's 1h one join it instead of voiding it.
