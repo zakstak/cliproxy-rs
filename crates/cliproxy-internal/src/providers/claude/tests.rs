@@ -307,7 +307,14 @@ fn expected_count(segments: &[&str]) -> String {
 #[tokio::test]
 async fn local_counts_qualify_system_turns_and_partial_tool_histories_by_origin() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    // Anthropic's hostname resolves to the same listener, so a count that wrongly
+    // left the process reaches loopback and fails the last assertion.
+    let client = wreq::Client::builder()
+        .no_proxy()
+        .resolve("api.anthropic.com", listener.local_addr().unwrap())
+        .build()
+        .unwrap();
+    let executor = ClaudeExecutor::with_client(client, DEFAULT_BASE_URL);
     let fake = |metadata: serde_json::Value| {
         Credential::from_file(
             Path::new("/fake"),
@@ -405,7 +412,7 @@ async fn local_counts_qualify_system_turns_and_partial_tool_histories_by_origin(
         tokio::time::timeout(Duration::from_millis(20), listener.accept())
             .await
             .is_err(),
-        "a local count sends nothing to the custom origin"
+        "a local count sends nothing to either origin"
     );
 }
 
