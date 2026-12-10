@@ -434,10 +434,16 @@ impl Rebind {
 
     /// Whether a session bound on route model `model` stays on its credential.
     pub fn never(&self, model: &str) -> bool {
+        self.never_canonical(canonical_model(model))
+    }
+
+    /// [`Self::never`] for a model already without its thinking suffix, as bindings keep
+    /// it: stripping again would cut a name that ends in parentheses.
+    fn never_canonical(&self, canonical: &str) -> bool {
         match self {
             Rebind::Any => false,
             Rebind::Never => true,
-            Rebind::Models(keys) => keys.contains(&rebind_model_key(model)),
+            Rebind::Models(keys) => keys.contains(&canonical.to_ascii_lowercase()),
         }
     }
 }
@@ -2060,8 +2066,10 @@ impl Scheduler {
             .collect();
         self.cooldowns.retain(|(cid, _), _| cid != id);
         let rebind = &self.rebind;
-        self.affinity.retain(|auth, model| auth != id || rebind.never(model));
-        self.lcp.retain(|auth, model| auth != id || rebind.never(model));
+        self.affinity
+            .retain(|auth, model| auth != id || rebind.never_canonical(model));
+        self.lcp
+            .retain(|auth, model| auth != id || rebind.never_canonical(model));
         self.probes.remove(id);
         models.sort();
         models
@@ -2485,7 +2493,7 @@ impl Scheduler {
         // A session bound to a removed credential fails until its binding expires (or the
         // credential returns under the same ID) instead of moving.
         let rebind = &self.rebind;
-        let keep = |id: &str, model: &str| rebind.never(model) || credentials.iter().any(|c| c.id == id);
+        let keep = |id: &str, model: &str| rebind.never_canonical(model) || credentials.iter().any(|c| c.id == id);
         self.affinity.retain(keep);
         self.lcp.retain(keep);
         self.probes.retain(|id, _| credentials.iter().any(|c| c.id == *id));
@@ -3511,6 +3519,53 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(off.session_affinity_rebind, Rebind::Any, "ignored without affinity");
+    }
+
+    /// #255: bindings keep their model without the thinking suffix; removal and reset
+    /// check that key as it is. A listed route model whose name ends in parentheses
+    /// keeps its explicit-session and message-matched bindings.
+    #[test]
+    fn retention_reads_binding_models_without_stripping_them_again() {
+        use std::sync::Arc;
+        let (a, b) = (cred("a", serde_json::json!({})), cred("b", serde_json::json!({})));
+        let ranks = |_: &Credential| Windows::default();
+        let now = Instant::now();
+        let model = "opus(beta)(high)";
+        let p = Policy {
+            session_affinity_rebind: rebind("any", &[model]),
+            ..affinity_policy(60)
+        };
+        assert!(p.session_affinity_rebind.never(model));
+        let body = br#"{"messages":[{"role":"user","content":"question one"}]}"#;
+        let explicit = Selection {
+            session: Some("s1".into()),
+            ..selection(model)
+        };
+        let matched = Selection {
+            lcp: Some(Arc::new(
+                crate::gateway::lcp::Request::new("openai", body, "client-key").unwrap(),
+            )),
+            ..selection(model)
+        };
+        for removed in [false, true] {
+            let mut s = Scheduler::default();
+            s.configure(&Policy::default(), &p);
+            for sel in [&explicit, &matched] {
+                assert_eq!(s.pick_session(&tag(&[&a, &b]), sel, &p, &ranks, now).unwrap().0.id, "a");
+            }
+            if removed {
+                s.reconcile(&[Arc::new(b.clone())]);
+            } else {
+                s.reset("a");
+            }
+            for sel in [&explicit, &matched] {
+                assert_eq!(
+                    s.pick_session(&tag(&[&b]), sel, &p, &ranks, now).unwrap_err(),
+                    NoPick::Bound("a".into()),
+                    "removed={removed}"
+                );
+            }
+        }
     }
 
     fn listed_only(model: &str) -> Rebind {
