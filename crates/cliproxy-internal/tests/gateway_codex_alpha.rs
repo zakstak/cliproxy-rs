@@ -68,10 +68,14 @@ async fn alpha_search_uses_policy_eligible_credential_and_passes_upstream_throug
                 ("auth_kind", "apikey"),
             ],
         ),
-        credential(
-            "b-oauth.json",
-            serde_json::json!({"type":"codex","access_token":"at-FAKE","account_id":"acct-FAKE"}),
-            &[("auth_kind", "oauth")],
+        // GPT-5.5 is retired for ChatGPT sign-in (#235); the test registers it explicitly.
+        cliproxy_internal::gateway::testing::fixture_models(
+            credential(
+                "b-oauth.json",
+                serde_json::json!({"type":"codex","access_token":"at-FAKE","account_id":"acct-FAKE"}),
+                &[("auth_kind", "oauth")],
+            ),
+            &["gpt-5.5"],
         ),
     ];
     let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(

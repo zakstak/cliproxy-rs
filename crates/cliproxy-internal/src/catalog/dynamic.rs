@@ -585,6 +585,13 @@ fn codex_channel(name: &str) -> Vec<Spec> {
     upsert(channel(name), codex_builtins(), |m| &m.id)
 }
 
+/// Codex models OpenAI retired for ChatGPT sign-in while API keys keep them
+/// (learn.chatgpt.com/docs/models, read 2026-12-09: GPT-5.5 on 2026-10-14). A Codex
+/// OAuth login never registers them, whatever its plan section or a remote catalog lists.
+// ponytail: an ID list here, because the catalog schema has one section for Pro logins
+// and API keys alike; move it into the catalog if the schema gains per-auth availability.
+const RETIRED_FOR_CHATGPT_SIGN_IN: [&str; 1] = ["gpt-5.5"];
+
 /// Go `WithCodexBuiltins`' models.
 fn codex_builtins() -> Vec<Spec> {
     CODEX_BUILTIN_IMAGES
@@ -935,21 +942,51 @@ pub fn models_for(cfg: &Config, aliases: &HashMap<String, Vec<OAuthAlias>>, c: &
                 .get("plan_type")
                 .map(|p| p.trim().go_lower())
                 .unwrap_or_default();
-            codex_channel(match plan.as_str() {
+            let mut models = codex_channel(match plan.as_str() {
                 "plus" => "codex-plus",
                 "team" | "business" | "go" => "codex-team",
                 "free" => "codex-free",
                 _ => "codex-pro",
-            })
+            });
+            models.retain(|m| {
+                !RETIRED_FOR_CHATGPT_SIGN_IN
+                    .iter()
+                    .any(|id| m.id.trim().eq_ignore_ascii_case(id))
+            });
+            models
         }
         "xai" => with_config(with_xai_builtins(channel("xai")), "xai", "xai", "xai"),
         "meta" => with_config(channel("meta"), "meta", "meta", "meta"),
         _ => Vec::new(),
     };
+    #[cfg(any(test, feature = "test-support"))]
+    let models = fixture_models(c, &provider, models);
     let models = apply_excluded(models, &excluded);
     let models = apply_aliases(&oauth_aliases_for(aliases, c), models);
     // ponytail: oauth.settings max-context-length overrides are not applied yet.
     apply_prefix(models, credential_prefix(c), cfg.routing.force_model_prefix)
+}
+
+/// Test support: the static catalog models a fixture credential registers besides its
+/// own ([`crate::gateway::testing::fixture_models`]), so a historical fixture can keep
+/// naming a model its section no longer gives it.
+#[cfg(any(test, feature = "test-support"))]
+fn fixture_models(c: &Credential, provider: &str, mut models: Vec<Spec>) -> Vec<Spec> {
+    let Some(ids) = c.attributes.get(crate::gateway::testing::FIXTURE_MODELS) else {
+        return models;
+    };
+    let channel = static_channel(provider);
+    for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        if models.iter().any(|m| m.id == id) {
+            continue;
+        }
+        let spec = channel.iter().find(|m| m.id == id);
+        models.push(
+            spec.cloned()
+                .unwrap_or_else(|| panic!("fixture model {id} is not in the {provider} catalog")),
+        );
+    }
+    models
 }
 
 struct Registration {
@@ -2102,10 +2139,8 @@ mod tests {
                 assert_eq!(info.native_web_search, Some(true), "{plan}: {id}");
                 assert!(info.support_configuration_update, "{plan}: {id}");
             }
-            // GPT-5.5 is retired for ChatGPT sign-in; only the Pro section keeps it,
-            // because Codex API keys share that section (#235).
-            let pro_section = !matches!(plan, "free" | "plus" | "team" | "business");
-            assert_eq!(!registry.providers("gpt-5.5").is_empty(), pro_section, "{plan}");
+            // GPT-5.5 is retired for ChatGPT sign-in on every plan (#235).
+            assert!(registry.providers("gpt-5.5").is_empty(), "{plan}");
         }
         let key = config("codex", "key", serde_json::json!({}), &[("api_key", "sk-fake")]);
         let registry = Registry::build(&cfg, &[key]);
@@ -2222,7 +2257,7 @@ mod tests {
     /// at 5e9ddf4a6a1a (unchanged since 6c0cee502d21), read 2026-12-09. Plan membership:
     /// learn.chatgpt.com/docs/pricing and /docs/models, read 2026-12-09. Free and Go list
     /// only GPT-6 Luna; Terra is listed for Plus, Pro, Business, Enterprise and Edu; GPT-5.5
-    /// retired for ChatGPT sign-in on 2026-10-14 while API keys keep it. Codex rejected
+    /// retired for ChatGPT sign-in on 2026-10-14, on every plan, while API keys keep it. Codex rejected
     /// Terra on a Free login and GPT-5.5 on Free and paid logins with `model_not_found`
     /// (CLIProxyAPI issues #8012 and #7035).
     #[test]
@@ -2298,18 +2333,20 @@ mod tests {
         );
 
         let cfg = Config::default();
-        for (plan, terra, legacy) in [
-            ("free", false, false),
-            ("plus", true, false),
-            ("team", true, false),
-            ("business", true, false),
-            ("pro", true, true),
-            ("", true, true),
+        for (plan, terra) in [
+            ("free", false),
+            ("plus", true),
+            ("team", true),
+            ("business", true),
+            ("pro", true),
+            ("prolite", true),
+            ("enterprise", true),
+            ("", true),
         ] {
             let login = file("c.json", serde_json::json!({"type":"codex"}), &[("plan_type", plan)]);
             let r = Registry::build(&cfg, std::slice::from_ref(&login));
             assert_eq!(!r.providers("gpt-6.1-terra").is_empty(), terra, "{plan}");
-            assert_eq!(!r.providers("gpt-5.5").is_empty(), legacy, "{plan}");
+            assert!(r.providers("gpt-5.5").is_empty(), "{plan}");
             assert_eq!(r.providers("gpt-6-luna"), ["codex"], "{plan}");
         }
         // Codex API keys keep GPT-5.5, from the catalog or a configured model list.
@@ -2332,6 +2369,12 @@ mod tests {
         assert!(ids.contains(&"terra") && !ids.contains(&"gpt-6.1-terra"), "{ids:?}");
         let (models, _) = execution_models(&global_aliases(&aliased), &plus, "terra(high)");
         assert_eq!(models, ["gpt-6.1-terra(high)"]);
+
+        // Test support only: a fixture credential can still register the historical model.
+        let fixture = Arc::new(crate::gateway::testing::fixture_models((*plus).clone(), &["gpt-5.5"]));
+        let r = Registry::build(&cfg, std::slice::from_ref(&fixture));
+        assert_eq!(r.providers("gpt-5.5"), ["codex"]);
+        assert_eq!(r.providers("gpt-6.1-terra"), ["codex"]);
     }
 
     /// #236: Muse Ember 1.1 from dev.meta.ai/docs/muse-ember, /docs/models and

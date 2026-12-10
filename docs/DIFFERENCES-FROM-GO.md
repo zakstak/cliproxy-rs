@@ -77,9 +77,11 @@ Codex plan sections in `models.json`:
   first-party client catalog still lists both for these plans, but the client treats
   that list as a catalog, not an entitlement. Go v8.1.19 removes Terra from its Free
   section too, and removes GPT-5.5 from every section.
-- `codex-pro` keeps `gpt-5.5`, because Codex API keys use this section as well. Pro,
-  Enterprise, Edu and unknown-plan logins therefore still register it. To stop them,
-  add `gpt-5.5` to `oauth.excluded-models.codex`.
+- No ChatGPT (Codex OAuth) login registers `gpt-5.5`, whatever its plan or a remote
+  catalog lists, because OpenAI retired it for ChatGPT sign-in on every plan. Codex
+  API keys keep it: `codex-pro` still lists it, because API keys use that section as
+  well, and an API key's configured `models` list can still name it. Go v8.1.19 drops
+  it for API keys too.
 - Every Codex entry takes its `description` and its `context_length` (the default
   `context_window`) from openai/codex `codex-rs/models-manager/models.json` at
   [`5e9ddf4a6a1a`](https://github.com/openai/codex/blob/5e9ddf4a6a1ae632655ad8ea50880295e08f85bf/codex-rs/models-manager/models.json),
