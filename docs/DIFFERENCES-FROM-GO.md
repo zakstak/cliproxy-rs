@@ -273,6 +273,40 @@ including the xAI and Meta executors that share them (#244).
   between messages. cliproxy-rs does neither, so text stays visible and unchanged
   ([Codex contract](codex/CONTRACT.md#responses)).
 
+- **Refusals.** A `refusal` content part, streamed as `response.refusal.delta` or
+  carried only by its message item, reaches a Chat Completions client as the message's
+  `refusal` (`delta.refusal` in a stream), the field OpenAI's Chat Completions API
+  defines for it, and a Claude Messages client as text, since Claude has no refusal
+  block. The finish stays `stop` and `end_turn`. Go v8.0.35 drops refusal text for both
+  clients, so a refused answer arrives empty. Go `ca459712` shows it to a Chat client as
+  `content` instead (#248).
+
+## Muse stream endings
+
+Meta documents `response.completed`, `response.incomplete` and `response.failed` as the
+events that end a Responses stream, and lists no `response.done`
+([Responses](https://dev.meta.ai/docs/protocols/responses) and its
+[schemas](https://dev.meta.ai/docs/api-reference/responses/schemas), read 2026-12-10)
+(#248).
+
+- **A stream that closes early.** A streamed Muse answer whose upstream closes before
+  one of those events, after a `data: [DONE]` or a `response.done` included, ends with
+  the 408 `meta stream error: stream disconnected before response.completed or
+  response.incomplete` that a buffered answer already got, and the record is a failure.
+  The client keeps what arrived but gets no finish reason, `message_stop` or
+  `response.completed`. Go v8.0.35 ends such a stream as a success. Go `32625f13` fails
+  it with a 502, and Go `db276e8b` reads `response.done` as a terminal event, which
+  Meta's documentation does not list.
+- **Messages only the terminal event carries.** When a stream's `response.completed` or
+  `response.incomplete` carries a `message` item that never arrived as its own
+  `response.output_item.done`, a streaming Chat Completions or Claude Messages client
+  gets that message, text or refusal, before the finish, once, in output order, as a
+  buffered client does. A message whose text already streamed is not repeated, and when
+  a text delta or done message named no item, nothing is added because its message
+  cannot be told. Go v8.0.35 shows such a message only to buffered clients. A Responses
+  client gets Meta's events as sent: Go `ca459712` also inserts item, part and delta
+  events into its stream.
+
 ## IPv4-mapped trusted proxy addresses
 
 A bare IPv4-mapped address in `server.trusted-proxies`, such as

@@ -1499,6 +1499,16 @@ the text that already streamed. Fixtures `sse-messages-done-only`,
 `sse-message-deltas-then-done-only` and `sse-overlapping-messages`. Test:
 `gateway_codex_translated.rs` `each_answer_message_reaches_the_client_once_in_order`.
 
+A message's `refusal` content part (OpenAI's Responses `RefusalContent`, streamed as
+`response.refusal.delta`) follows the rule above on its own: it is shown once whether
+it streams or arrives only on the done item, and whether the message's `output_text`
+streamed decides nothing about it, nor the other way round (#248). A Chat client
+gets it as the message's `refusal`, `delta.refusal` in a stream, the field OpenAI's Chat
+Completions API defines for a refusal, never as `content`. A Claude client gets it as
+text, because Claude Messages has no refusal block. The finish is not changed by it.
+Tests: `codex_chat_response.rs` `refusals_are_the_chat_refusal_field` and
+`codex_claude_response.rs` `refusals_are_claude_text_once`.
+
 An assistant message's `phase` (#112) is not translated. `commentary` is visible mid-turn
 text that tool calls may follow, and `final_answer` the turn's answer
 (`protocol/src/models.rs:979-995`). Claude Messages and Chat Completions show both as
