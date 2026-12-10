@@ -17,9 +17,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 struct Open {
-    /// When the request, or the stream's current request, started; `None` while a
-    /// stream that outlives its requests has none running.
+    /// When the request, or the stream's current request, started; `None` while it does
+    /// not run.
     started: Option<SystemTime>,
+    /// The stream's own report ([`crate::execution::StreamActivity`]); a stream that
+    /// reports nothing runs until it ends.
+    serving: bool,
+    /// Writes of a reply the stream already handed over ([`Handle::delivering`]).
+    delivering: usize,
     /// The provider of the credential selected last; `None` before selection.
     provider: Option<String>,
 }
@@ -59,6 +64,8 @@ impl InFlight {
             id,
             Open {
                 started: Some(SystemTime::now()),
+                serving: true,
+                delivering: 0,
                 provider: None,
             },
         );
@@ -91,7 +98,33 @@ pub struct Handle {
     id: u64,
 }
 
+impl Open {
+    /// The request runs while its stream serves it or a reply to it is being written;
+    /// each run counts from its own start.
+    fn settle(&mut self) {
+        let running = self.serving || self.delivering > 0;
+        if self.started.is_some() != running {
+            self.started = running.then(SystemTime::now);
+        }
+    }
+}
+
 impl Handle {
+    fn update(&self, change: impl FnOnce(&mut Open)) {
+        if let Some(open) = self.tracker.state().open.get_mut(&self.id) {
+            change(open);
+            open.settle();
+        }
+    }
+
+    /// Keeps the request running until the returned guard drops: the server writes a
+    /// reply its stream already handed over, which the stream may report as delivered
+    /// once the consumer polls it again (`crate::providers::codex_duplex`).
+    pub(crate) fn delivering(&self) -> Delivering {
+        self.update(|open| open.delivering += 1);
+        Delivering(self.clone())
+    }
+
     /// Attributes the request to `provider`, the provider of the credential it selected.
     pub(crate) fn selected(&self, provider: &str) {
         if let Some(open) = self.tracker.state().open.get_mut(&self.id)
@@ -105,11 +138,17 @@ impl Handle {
 impl crate::execution::StreamActivity for Handle {
     /// A request starts running on the stream (counted from now) or none runs any more.
     fn running(&self, running: bool) {
-        if let Some(open) = self.tracker.state().open.get_mut(&self.id)
-            && open.started.is_some() != running
-        {
-            open.started = running.then(SystemTime::now);
-        }
+        self.update(|open| open.serving = running);
+    }
+}
+
+/// [`Handle::delivering`].
+pub(crate) struct Delivering(Handle);
+
+impl Drop for Delivering {
+    fn drop(&mut self) {
+        self.0
+            .update(|open| open.delivering = open.delivering.saturating_sub(1));
     }
 }
 
@@ -203,6 +242,13 @@ mod tests {
             started >= resumed && started >= older_start,
             "counted from its own start"
         );
+
+        // A reply being written keeps it running after the stream reported it done.
+        let delivering = steering.handle().delivering();
+        steering.handle().running(false);
+        assert_eq!(tracker.snapshot(), snapshot);
+        drop(delivering);
+        assert_eq!(tracker.snapshot(), Snapshot::default());
         drop(steering);
         assert_eq!(tracker.snapshot(), Snapshot::default());
     }

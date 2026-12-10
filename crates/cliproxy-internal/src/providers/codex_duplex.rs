@@ -338,7 +338,8 @@ impl Drop for Duplex {
 /// says the stream serves one ([`Duplex::serving`]), and until the consumer is done with
 /// every item handed to it. A consumer asks for the next item only once it handled the
 /// last one (the downstream WebSocket wrote it to the client), so the reply that ends a
-/// request keeps it counted until it went out.
+/// request keeps it counted until it went out. A consumer that looks ahead before a write
+/// holds the count itself (`crate::runtime::in_flight::Handle::delivering`).
 struct Activity {
     turn: TurnActivity,
     state: std::sync::Mutex<ActivityState>,

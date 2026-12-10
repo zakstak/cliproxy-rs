@@ -771,8 +771,7 @@ fn bootstrap_retries(cfg: &Config) -> usize {
 /// whole request when the status is statusless, auth, quota, timeout or 5xx.
 ///
 /// The request counts as in flight (Go b285660f `beginInFlight`) from here, before
-/// credential selection, through every retry, to the end of its response stream or
-/// until the client drops it.
+/// credential selection, through every retry, until the response stream is dropped.
 pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &Trace) -> Result<Done, Failure> {
     let in_flight = rt.begin_request();
     if let Some(scope) = &in_flight {
@@ -785,7 +784,7 @@ pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &T
             first,
             rest: InFlightStream {
                 inner: rest,
-                in_flight: Some(in_flight),
+                _in_flight: in_flight,
             }
             .boxed(),
         }),
@@ -793,10 +792,12 @@ pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &T
     }
 }
 
-/// A response stream that keeps its request in flight until it ends or is dropped.
+/// A response stream that keeps its request in flight until the stream is dropped:
+/// after the rendered response wrote what follows the stream's end (a `[DONE]`, say),
+/// or when the client left.
 struct InFlightStream {
     inner: ExecStream,
-    in_flight: Option<crate::runtime::in_flight::Scope>,
+    _in_flight: crate::runtime::in_flight::Scope,
 }
 
 impl futures_util::Stream for InFlightStream {
@@ -806,11 +807,7 @@ impl futures_util::Stream for InFlightStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let item = std::task::ready!(self.inner.poll_next_unpin(cx));
-        if item.is_none() {
-            self.in_flight = None;
-        }
-        std::task::Poll::Ready(item)
+        self.inner.poll_next_unpin(cx)
     }
 }
 
@@ -980,6 +977,11 @@ impl Trace {
         let request = self.1.get_or_init(request_id);
         let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{stamp}-{index}-{request}"));
+    }
+
+    /// The request's place in the standalone in-flight counts, when it is counted.
+    pub(crate) fn in_flight(&self) -> Option<crate::runtime::in_flight::Handle> {
+        self.5.get().cloned()
     }
 
     /// What a session turn's executor reports the activity of its response stream to
