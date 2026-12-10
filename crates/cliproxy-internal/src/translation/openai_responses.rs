@@ -8,6 +8,7 @@ use crate::protocol::json::{self as gj, AnyValue, Kind, Res};
 
 use crate::translation::claude_responses::{extract_call_id, normalize_tool_call_outputs};
 use crate::translation::common::{UserTurnDrops, align_openai_tool_call_messages_with, go_lower, trim_space};
+use crate::translation::media::{image_detail, image_fields, stringified_image_parts, usable_image_url};
 use crate::translation::responses_tools::{tool_description, tool_parameters};
 
 // ---------------------------------------------------------------------------------------
@@ -415,40 +416,6 @@ pub(crate) fn unwrap_custom_tool_input(arguments: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------
 // Tool outputs (setFunctionCallOutputContent and helpers)
 
-/// normalizeChatImageDetail: (detail, ok).
-fn image_detail(detail: &Res<'_>) -> (Vec<u8>, bool) {
-    if !detail.exists() {
-        return (vec![], true);
-    }
-    if detail.kind != Kind::String {
-        return (vec![], false);
-    }
-    let normalized = go_lower(trim_space(&detail.s));
-    match normalized.as_slice() {
-        b"auto" | b"low" | b"high" => (normalized, true),
-        b"original" => (b"high".to_vec(), true),
-        _ => (vec![], true),
-    }
-}
-
-/// chatToolOutputImageFields.
-fn image_fields(item: &Res<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (url, detail) = match item.get("type").bytes().as_ref() {
-        b"image_url" => (item.get("image_url.url"), item.get("image_url.detail")),
-        b"input_image" => (item.get("image_url"), item.get("detail")),
-        _ => return None,
-    };
-    if url.kind != Kind::String {
-        return None;
-    }
-    let url = trim_space(&url.s).to_vec();
-    if url.is_empty() {
-        return None;
-    }
-    let (detail, ok) = image_detail(&detail);
-    ok.then_some((url, detail))
-}
-
 /// hasChatToolOutputImagePart.
 fn has_image_part(content: &Res<'_>) -> bool {
     if !content.is_array() {
@@ -511,51 +478,149 @@ fn output_content_part(item: &Res<'_>) -> Vec<u8> {
     }
 }
 
-/// setFunctionCallOutputContent: image-bearing outputs become content parts.
-fn set_function_output(message: &mut Vec<u8>, output: &Res<'_>) {
-    let parsed;
-    let structured = if output.kind == Kind::String {
-        if !gj::valid(&output.s) {
-            gj::set_str(message, "content", &output.s);
-            return;
+/// A Responses `input_file` (or a Chat `file` part) in a tool output as a Chat `file`
+/// part. A tool message's file parts are read only by this proxy's own Chat converters
+/// ([`native_output_parts`]), so a `file_url` rides along as `file.file_url`, which both
+/// of them read.
+fn tool_file_part(item: &Res<'_>) -> Option<Vec<u8>> {
+    let nested = item.get("file");
+    let source = if item.get("type").bytes().as_ref() == b"file" && nested.is_object() {
+        nested
+    } else {
+        item.clone()
+    };
+    let url = source.get("file_url").bytes();
+    match input_file_part(&source) {
+        Some(mut part) => {
+            if !url.is_empty() {
+                gj::set_str(&mut part, "file.file_url", &url);
+            }
+            Some(part)
         }
-        parsed = gj::parse(&output.s).into_owned();
-        &parsed
-    } else {
-        output
-    };
-    if has_image_part(structured) {
-        let parts: Vec<Vec<u8>> = structured.array().iter().map(output_content_part).collect();
-        gj::set_items(message, "content", &parts);
-        return;
+        None if !url.is_empty() => {
+            let mut part = br#"{"type":"file","file":{"file_url":""}}"#.to_vec();
+            gj::set_str(&mut part, "file.file_url", &url);
+            let filename = source.get("filename").bytes();
+            if !filename.is_empty() {
+                gj::set_str(&mut part, "file.filename", &filename);
+            }
+            Some(part)
+        }
+        None => None,
     }
-    gj::set_str(message, "content", output.bytes());
 }
 
-/// setCustomToolCallOutputContent.
-fn set_custom_output(message: &mut Vec<u8>, output: &Res<'_>) {
-    let parsed;
-    let structured = if output.kind == Kind::String && gj::valid(&output.s) {
-        parsed = gj::parse(&output.s).into_owned();
-        &parsed
-    } else {
-        output
-    };
-    if has_image_part(structured) {
-        set_function_output(message, output);
-        return;
+/// The content parts of a native (non-string) tool output array of text parts, or one
+/// that holds an image or a file (CLIProxyAPI f08cb931). The tool message keeps images
+/// and files in place, as it has kept images: the Chat body this route builds is read
+/// only by this proxy's Chat converters, which return them as the call's output parts.
+/// Audio and video, which no retained upstream takes in a tool result, and a file or
+/// image without anything to read are refused through `drops`. `None` keeps the
+/// output as text.
+fn native_output_parts(output: &Res<'_>, drops: &mut UserTurnDrops) -> Option<Vec<Vec<u8>>> {
+    if !output.is_array() {
+        return None;
     }
-    gj::set_str(message, "content", tool_output_text(output));
+    let items = output.array();
+    let mut has_file = false;
+    for item in &items {
+        let kind = item.get("type");
+        if kind.kind != Kind::String {
+            continue;
+        }
+        match kind.s.as_ref() {
+            b"input_audio" | b"audio" | b"input_video" | b"video" | b"video_url" => {
+                drops.refuse_part(&format!("{} in a tool output", kind.str()));
+                return None;
+            }
+            // An image named only by a file ID, or by no usable URL, has no Chat form.
+            b"image_url" | b"input_image" if image_fields(item).is_none_or(|(url, _)| !usable_image_url(&url)) => {
+                drops.refuse_part(&format!("{} in a tool output without a usable image_url", kind.str()));
+                return None;
+            }
+            b"input_file" | b"file" => {
+                if tool_file_part(item).is_none() {
+                    drops.refuse_part(&format!(
+                        "{} in a tool output without file_id, file_data or file_url",
+                        kind.str()
+                    ));
+                    return None;
+                }
+                has_file = true;
+            }
+            _ => {}
+        }
+    }
+    if has_file {
+        let mut parts = Vec::with_capacity(items.len());
+        for item in &items {
+            let kind = item.get("type").bytes().into_owned();
+            match kind.as_slice() {
+                b"input_file" | b"file" => parts.extend(tool_file_part(item)),
+                _ => parts.push(output_content_part(item)),
+            }
+        }
+        return Some(parts);
+    }
+    let all_text = !items.is_empty()
+        && items.iter().all(|item| {
+            matches!(
+                item.get("type").bytes().as_ref(),
+                b"text" | b"input_text" | b"output_text"
+            ) && item.get("text").kind == Kind::String
+        });
+    (all_text || has_image_part(output)).then(|| items.iter().map(output_content_part).collect())
 }
 
-type SetOutput = fn(&mut Vec<u8>, &Res<'_>);
+/// setFunctionCallOutputContent (CLIProxyAPI 7e251896): a string output is the
+/// caller's text, sent as it came, unless it is a legacy stringified image array
+/// ([`stringified_image_parts`]). A native array of text parts, or one with an image
+/// or a file, becomes content parts ([`native_output_parts`]); any other value is its
+/// JSON text.
+fn set_function_output(message: &mut Vec<u8>, output: &Res<'_>, drops: &mut UserTurnDrops) {
+    if output.kind == Kind::String {
+        match stringified_image_parts(&output.s) {
+            Some(items) => {
+                let parts: Vec<Vec<u8>> = items.iter().map(output_content_part).collect();
+                gj::set_items(message, "content", &parts);
+            }
+            None => {
+                gj::set_str(message, "content", &output.s);
+            }
+        }
+        return;
+    }
+    match native_output_parts(output, drops) {
+        Some(parts) => gj::set_items(message, "content", &parts),
+        None => {
+            gj::set_str(message, "content", output.bytes());
+        }
+    }
+}
+
+/// setCustomToolCallOutputContent: a string and a native array as
+/// [`set_function_output`] reads them; another value is its text.
+fn set_custom_output(message: &mut Vec<u8>, output: &Res<'_>, drops: &mut UserTurnDrops) {
+    if output.kind == Kind::String {
+        set_function_output(message, output, drops);
+        return;
+    }
+    match native_output_parts(output, drops) {
+        Some(parts) => gj::set_items(message, "content", &parts),
+        None => {
+            gj::set_str(message, "content", tool_output_text(output));
+        }
+    }
+}
+
+type SetOutput = fn(&mut Vec<u8>, &Res<'_>, &mut UserTurnDrops);
 
 /// appendStandaloneResponsesToolOutputAsUser: a tool output with no matching call becomes
 /// user content when it has any.
-fn standalone_output(output: &Res<'_>, set: SetOutput) -> Option<Vec<u8>> {
+fn standalone_output(output: &Res<'_>, set: SetOutput, drops: &mut UserTurnDrops) -> Option<Vec<u8>> {
     let mut message = br#"{"role":"user","content":""}"#.to_vec();
     if output.exists() {
-        set(&mut message, output);
+        set(&mut message, output, drops);
     }
     let content = gj::get(&message, "content");
     if !content.exists()
@@ -960,7 +1025,7 @@ impl Conversation<'_> {
         }
         let output = item.get("output");
         if !self.awaiting_outputs.remove(&call_id) {
-            if let Some(message) = standalone_output(&output, set) {
+            if let Some(message) = standalone_output(&output, set, &mut self.drops) {
                 self.messages.push(message);
             }
             return;
@@ -968,7 +1033,7 @@ impl Conversation<'_> {
         let mut message = br#"{"role":"tool","tool_call_id":"","content":""}"#.to_vec();
         gj::set_str(&mut message, "tool_call_id", &call_id);
         if output.exists() {
-            set(&mut message, &output);
+            set(&mut message, &output, &mut self.drops);
         }
         self.messages.push(message);
     }
@@ -976,18 +1041,16 @@ impl Conversation<'_> {
 
 /// ConvertOpenAIResponsesRequestToOpenAIChatCompletions.
 pub(crate) fn convert(model: &str, raw: &[u8], stream: bool) -> Result<Vec<u8>, crate::translation::Error> {
-    let (out, refused) = convert_with_refusal(model, raw, stream);
-    refused.map(|()| out)
+    let (out, drops) = convert_with_refusal(model, raw, stream);
+    drops.result().map(|()| out)
 }
 
-/// convertOpenAIResponsesRequestToOpenAIChatCompletions: the body, and separately the
-/// refusal of a user turn left empty. Go's Chat Completions handler ignores the refusal
-/// and sends the body (`ConvertOpenAIResponsesRequestToOpenAIChatCompletions`).
-pub(crate) fn convert_with_refusal(
-    model: &str,
-    raw: &[u8],
-    stream: bool,
-) -> (Vec<u8>, Result<(), crate::translation::Error>) {
+/// convertOpenAIResponsesRequestToOpenAIChatCompletions: the body, and separately what
+/// the conversion dropped or refused. Go's Chat Completions handler ignores the refusal
+/// of a user turn left empty and sends the body
+/// (`ConvertOpenAIResponsesRequestToOpenAIChatCompletions`); an explicit refusal
+/// ([`UserTurnDrops::refused`]) still stops the request.
+pub(crate) fn convert_with_refusal(model: &str, raw: &[u8], stream: bool) -> (Vec<u8>, UserTurnDrops) {
     let mut out = br#"{"model":"","messages":[],"stream":false}"#.to_vec();
     let root = gj::parse(raw);
     let index = ToolIndex::new(&root);
@@ -1145,5 +1208,5 @@ pub(crate) fn convert_with_refusal(
             gj::set_str(&mut out, "reasoning_effort", &effort);
         }
     }
-    (out, conversation.drops.result())
+    (out, conversation.drops)
 }

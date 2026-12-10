@@ -368,6 +368,131 @@ fn document_data_url(part: &Res<'_>) -> Option<Vec<u8>> {
     (!data.is_empty()).then(|| data_url(&media, &data))
 }
 
+/// The `title` and `context` of a Claude document as the text Anthropic gives the model
+/// beside its content, or nothing when neither is set.
+fn document_header(part: &Res<'_>) -> Vec<u8> {
+    let title = trim_space(&part.get("title").bytes()).to_vec();
+    let context = trim_space(&part.get("context").bytes()).to_vec();
+    let mut header = vec![];
+    if !title.is_empty() {
+        header.extend_from_slice(b"Document: ");
+        header.extend_from_slice(&title);
+    }
+    if !context.is_empty() {
+        if !header.is_empty() {
+            header.push(b'\n');
+        }
+        header.extend_from_slice(b"Context: ");
+        header.extend_from_slice(&context);
+    }
+    header
+}
+
+/// A Claude `document` block as Responses input parts (CLIProxyAPI e21cf8a5, e1384430),
+/// for each source Anthropic documents:
+/// - `base64` PDF bytes: an `input_file` with the bytes as a data URL;
+/// - `url`, an http(s) PDF URL: an `input_file` with `file_url`;
+/// - `text`, plain text: its text;
+/// - `content`, text and image blocks: their text and `input_image` parts.
+///
+/// The `title` and `context`, which Anthropic shows the model, lead as text. `text`
+/// makes a text part of the destination's kind (`input_text` or `output_text`). `Err`
+/// names what Codex cannot read: a `file` source (an Anthropic Files API ID), other
+/// media, an empty document, a block a `content` source does not document, an image
+/// without a representable source, and, on the translated route (`strict`), citations,
+/// which Responses cannot return.
+fn document_parts(part: &Res<'_>, strict: bool, text: &dyn Fn(&[u8]) -> Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
+    if strict && part.get("citations.enabled").kind == Kind::True {
+        return Err("document with citations enabled".into());
+    }
+    let header = document_header(part);
+    let source = part.get("source");
+    let kind = source.get("type").bytes().into_owned();
+    let mut parts = vec![];
+    match kind.as_slice() {
+        b"base64" => {
+            let Some(url) = document_data_url(part) else {
+                let media = trim_space(&source.get("media_type").bytes()).to_vec();
+                return Err(format!(
+                    "base64 document of media type {}",
+                    String::from_utf8_lossy(&media)
+                ));
+            };
+            if !header.is_empty() {
+                parts.push(text(&header));
+            }
+            let mut file = br#"{"type":"input_file","file_data":"","filename":"document.pdf"}"#.to_vec();
+            gj::set_str(&mut file, "file_data", url);
+            parts.push(file);
+        }
+        b"url" => {
+            let url = trim_space(&source.get("url").bytes()).to_vec();
+            if !common::is_http_url(&url) {
+                return Err("document whose url is not http(s)".into());
+            }
+            if !header.is_empty() {
+                parts.push(text(&header));
+            }
+            let mut file = br#"{"type":"input_file","file_url":""}"#.to_vec();
+            gj::set_str(&mut file, "file_url", url);
+            parts.push(file);
+        }
+        b"text" => {
+            let data = source.get("data").bytes();
+            if trim_space(&data).is_empty() {
+                return Err("text document without data".into());
+            }
+            if header.is_empty() {
+                parts.push(text(&data));
+            } else {
+                parts.push(text(&[&header[..], b"\n", &data].concat()));
+            }
+        }
+        b"content" => {
+            let content = source.get("content");
+            let blocks = if content.kind == Kind::String {
+                vec![content.clone()]
+            } else if content.is_array() {
+                content.array()
+            } else {
+                vec![]
+            };
+            for block in &blocks {
+                if block.kind == Kind::String {
+                    if !trim_space(&block.s).is_empty() {
+                        parts.push(text(&block.s));
+                    }
+                    continue;
+                }
+                match block.get("type").bytes().as_ref() {
+                    b"text" => {
+                        let value = block.get("text").bytes();
+                        if !trim_space(&value).is_empty() {
+                            parts.push(text(&value));
+                        }
+                    }
+                    b"image" => match image_input_part(&block.get("source")) {
+                        Some(image) => parts.push(image),
+                        None => return Err("image in a content document".into()),
+                    },
+                    other => {
+                        return Err(format!("{} in a content document", String::from_utf8_lossy(other)));
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return Err("content document without content".into());
+            }
+            if !header.is_empty() {
+                parts.insert(0, text(&header));
+            }
+        }
+        b"" => return Err("document without a source".into()),
+        other => return Err(format!("document with a {} source", String::from_utf8_lossy(other))),
+    }
+    Ok(parts)
+}
+
 fn input_image(url: &[u8]) -> Vec<u8> {
     let mut part = br#"{"type":"input_image","image_url":""}"#.to_vec();
     gj::set_str(&mut part, "image_url", url);
@@ -526,20 +651,19 @@ impl Messages<'_> {
                             None => {}
                         }
                     }
-                    b"document" | b"container_upload" => {
+                    b"document" => {
                         self.flush_reminders();
-                        match document_data_url(part) {
-                            Some(url) => {
-                                let mut file =
-                                    br#"{"type":"input_file","file_data":"","filename":"document.pdf"}"#.to_vec();
-                                gj::set_str(&mut file, "file_data", url);
-                                current.push(file);
+                        match document_parts(part, self.strict, &text_part) {
+                            Ok(parts) => {
+                                current.extend(parts);
                                 sendable += 1;
                             }
-                            None if user || self.strict => self.drops.drop_part(&String::from_utf8_lossy(&kind)),
-                            None => {}
+                            // Strict refuses; a user turn left empty is refused.
+                            Err(what) if user || self.strict => self.drops.drop_part(&what),
+                            Err(_) => {}
                         }
                     }
+                    b"container_upload" if user || self.strict => self.drops.drop_part("container_upload"),
                     b"tool_use" => {
                         flush(&mut self.items, &mut current);
                         let id = part.get("id").bytes().into_owned();
@@ -557,8 +681,8 @@ impl Messages<'_> {
                     b"tool_result" => {
                         flush(&mut self.items, &mut current);
                         let mut references = vec![];
-                        let strict = self.strict.then_some((&mut self.drops, &mut references));
-                        self.items.push(tool_result(part, strict));
+                        let strict = self.strict.then_some(&mut references);
+                        self.items.push(tool_result(part, &mut self.drops, strict));
                         sendable += 1;
                         // The loaded definitions follow this turn's tool results, as a
                         // system reminder does.
@@ -609,68 +733,47 @@ impl Messages<'_> {
     }
 }
 
-/// A `tool_result` block as a `function_call_output` item. `strict` (the Codex
-/// translated route's drops, and the tool names its `tool_reference` blocks name) keeps
-/// the call ID and every nested block: an image in any representable source, a PDF
-/// document, text; a `tool_reference` loads its tool ([`ToolSearch`]) and is no output
-/// part; anything else is refused. A result of references only has empty output.
-fn tool_result(part: &Res<'_>, strict: Option<(&mut UserTurnDrops, &mut Vec<Vec<u8>>)>) -> Vec<u8> {
-    let (mut strict, mut references) = match strict {
-        Some((drops, references)) => (Some(drops), Some(references)),
-        None => (None, None),
-    };
+/// A `tool_result` block as a `function_call_output` item. Text, an image in any
+/// representable source and a document ([`document_parts`]) become output parts; an
+/// image or document Codex cannot read is refused (#243), where Go v8.0.35 dropped it
+/// and could send the raw block, base64 included, as text. `strict` (the Codex
+/// translated route's references, the tool names its `tool_reference` blocks name)
+/// keeps the call ID; a `tool_reference` loads its tool ([`ToolSearch`]) and is no
+/// output part; any other block is refused. A result of references only has empty
+/// output.
+fn tool_result(part: &Res<'_>, drops: &mut UserTurnDrops, mut references: Option<&mut Vec<Vec<u8>>>) -> Vec<u8> {
+    let strict = references.is_some();
     let mut output = br#"{"type":"function_call_output"}"#.to_vec();
-    if let Some(drops) = strict.as_deref_mut()
-        && part.get("is_error").kind == Kind::True
-    {
+    if strict && part.get("is_error").kind == Kind::True {
         // Responses `function_call_output` has no failure status: refused, not sent as an
         // ordinary result.
         drops.drop_part("tool_result with is_error: true");
     }
     let id = part.get("tool_use_id").bytes();
-    let call_id = if strict.is_some() {
-        id.to_vec()
-    } else {
-        shorten_call_id(&id)
-    };
+    let call_id = if strict { id.to_vec() } else { shorten_call_id(&id) };
     gj::set_str(&mut output, "call_id", call_id);
     let content = part.get("content");
     let mut items = vec![];
     if content.is_array() {
         for block in content.array() {
             let kind = block.get("type").bytes().into_owned();
-            match (kind.as_slice(), strict.as_deref_mut()) {
-                (b"image", None) => {
-                    if let Some(url) = image_data_url(&block.get("source")) {
-                        items.push(input_image(&url));
-                    }
-                }
-                (b"image", Some(drops)) => match image_input_part(&block.get("source")) {
+            match kind.as_slice() {
+                b"image" => match image_input_part(&block.get("source")) {
                     Some(image) => items.push(image),
-                    None => drops.drop_part("image in a tool_result"),
+                    None => drops.refuse_part("image in a tool_result"),
                 },
-                (b"document", Some(drops)) => match document_data_url(&block) {
-                    Some(url) => {
-                        let mut file = br#"{"type":"input_file","file_data":"","filename":"document.pdf"}"#.to_vec();
-                        gj::set_str(&mut file, "file_data", url);
-                        items.push(file);
-                    }
-                    None => drops.drop_part("document in a tool_result"),
+                b"document" => match document_parts(&block, strict, &input_text) {
+                    Ok(parts) => items.extend(parts),
+                    Err(what) => drops.refuse_part(&format!("{what} in a tool_result")),
                 },
-                (b"tool_reference", Some(_)) => {
+                b"tool_reference" if strict => {
                     if let Some(references) = references.as_deref_mut() {
                         references.push(block.get("tool_name").bytes().into_owned());
                     }
                 }
-                (b"text", _) => {
-                    let mut text = br#"{"type":"input_text","text":""}"#.to_vec();
-                    gj::set_str(&mut text, "text", block.get("text").bytes());
-                    items.push(text);
-                }
-                (other, Some(drops)) => {
-                    drops.drop_part(&format!("{} in a tool_result", String::from_utf8_lossy(other)))
-                }
-                (_, None) => {}
+                b"text" => items.push(input_text(&block.get("text").bytes())),
+                other if strict => drops.drop_part(&format!("{} in a tool_result", String::from_utf8_lossy(other))),
+                _ => {}
             }
         }
     }
@@ -682,6 +785,12 @@ fn tool_result(part: &Res<'_>, strict: Option<(&mut UserTurnDrops, &mut Vec<Vec<
         gj::set_raw(&mut output, "output", gj::join(&items));
     }
     output
+}
+
+fn input_text(text: &[u8]) -> Vec<u8> {
+    let mut part = br#"{"type":"input_text","text":""}"#.to_vec();
+    gj::set_str(&mut part, "text", text);
+    part
 }
 
 /// A Claude tool declaration as a Responses function tool: the type, the (short) name,

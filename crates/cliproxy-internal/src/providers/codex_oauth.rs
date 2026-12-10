@@ -1074,6 +1074,12 @@ fn write_login_at(auth_dir: &Path, tokens: &Tokens, target: Option<&Path>) -> Re
         return Err(oauth_error(400, "invalid credential email filename"));
     }
     let path = target.map_or_else(|| auth_dir.join(&name), Path::to_path_buf);
+    // A targeted re-login confirmed its file's account before this save.
+    if target.is_none()
+        && crate::providers::login::other_account_file(&path, &tokens.email, &[("account_id", &tokens.account_id)])
+    {
+        return Err(oauth_error(409, crate::providers::login::OTHER_ACCOUNT_FILE));
+    }
     if let Ok(raw) = std::fs::read(&path)
         && let Ok(existing) = serde_json::from_slice::<Map<String, Value>>(&raw)
     {

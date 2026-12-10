@@ -92,6 +92,72 @@ async fn gpt_6_2_models_are_listed_with_first_party_client_templates() {
     }
 }
 
+/// #235: GPT-6.1 Terra uses its first-party template (openai/codex
+/// `codex-rs/models-manager/models.json` at 5e9ddf4a6a1a, unchanged since 6c0cee502d21,
+/// read 2026-12-09) instead of a synthesized GPT-5.5 entry, and the picker order follows
+/// that catalog's priorities, newest first.
+#[tokio::test]
+async fn retained_codex_templates_follow_the_first_party_catalog() {
+    let config = "codex-api-key:\n  - api-key: sk-FAKE-terra\n    base-url: http://127.0.0.1:1\n";
+    let (status, _, catalog) = get("/v1/models?client_version=0.172.0", config).await;
+    assert_eq!(status, 200);
+    let models = catalog["models"].as_array().unwrap();
+    let find = |id: &str| {
+        models
+            .iter()
+            .find(|m| m["slug"] == id)
+            .unwrap_or_else(|| panic!("no {id}"))
+    };
+    let terra = find("gpt-6.1-terra");
+    // The served model's own name and description replace the template's, as for every
+    // template; the catalog keeps its existing display names.
+    assert_eq!(terra["display_name"], "GPT 6.1 Terra");
+    assert_eq!(
+        terra["description"],
+        "Efficient model that excels at visual understanding and computer use."
+    );
+    assert_eq!(terra["priority"], 3);
+    assert_eq!(terra["context_window"], 500_000);
+    assert_eq!(terra["max_context_window"], 872_000);
+    assert_eq!(terra["minimal_client_version"], "0.153.0");
+    assert_eq!(terra["default_reasoning_level"], "low");
+    assert_eq!(terra["input_modalities"], serde_json::json!(["text", "image"]));
+    assert_eq!(terra["service_tiers"][0]["id"], "priority");
+    assert_eq!(terra["default_service_tier"], Value::Null);
+    assert_eq!(
+        terra["base_instructions"],
+        terra["model_messages"]["instructions_template"]
+    );
+    assert!(terra["base_instructions"].as_str().unwrap().len() > 1000);
+
+    let listed: Vec<&str> = models
+        .iter()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str())
+        .filter(|slug| slug.starts_with("gpt-"))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5",
+        ]
+    );
+    assert_eq!(
+        find("gpt-6.1-sol")["description"],
+        "Previous generation model for coding and everyday work."
+    );
+}
+
 #[tokio::test]
 async fn client_version_selects_the_codex_catalog() {
     let (status, content_type, body) = get("/v1/models?client_version=0.150.0", CONFIG).await;

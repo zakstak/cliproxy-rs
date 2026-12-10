@@ -800,6 +800,53 @@ every steer and releases none.
   would be the 65th reaches the client as sent, and the connection then ends with a
   local, request-scoped error. That makes no claim about what the upstream meant.
 
+### Upstream read deadline
+
+The proxy closes an upstream socket from which it reads nothing for 300 seconds. The
+turn reading the socket then fails with `codex websockets executor: read idle timeout`,
+a request-scoped loss that does not fail over, and the client connection closes as for
+any lost socket. The deadline restarts after each application message. Ping and Pong
+control frames restart it only while the turn waits for the upstream
+([#264](https://github.com/zakstak/cliproxy-rs/issues/264)):
+
+- A turn that writes its create on the socket, a first turn or a continuation on a
+  socket kept from an earlier turn, gets the whole 300 seconds for its reply, however
+  long the socket was idle before. A create that is refused before it is written
+  changes nothing.
+- While the turn waits for the upstream, each upstream Ping or Pong restarts the
+  deadline. An ordinary turn waits from its start until its response ends, by the same
+  reading that ends the turn (a `response.done`, say, ends nothing). A steering
+  connection waits while its own bookkeeping, above, has a create that has not
+  started or was not rejected, a running response, or a steer in flight. An accepted
+  steer whose parent waits for required input (`response.steer.pending`) waits for the
+  client instead.
+- A steering connection whose responses all ended waits for nothing. Its next create
+  or steer restarts the deadline when it is sent. A request sent while the connection
+  still waits restarts nothing, so an upstream that falls silent during a response is
+  cut off 300 seconds after the last thing it sent.
+- A socket whose turn waits for nothing closes 300 seconds after its last application
+  message, whatever control frames arrive. That holds for a socket kept between turns,
+  a steering connection between responses or after it ended, and a turn that has not
+  yet taken and settled every message the reader handed it. A client that reads
+  slowly therefore cannot keep a finished response's socket open.
+
+Each rule is enforced only by the proxy. No source says whether or how often the
+ChatGPT backend sends heartbeats during a long response, so that is unknown. OpenAI's
+WebSocket mode guide documents no heartbeat or idle rule for the API. It limits an API
+connection to 60 minutes, and the pinned client handles the matching
+`websocket_connection_limit_reached` error (`responses_websocket.rs:175` and 736).
+Whether the ChatGPT backend enforces that limit is unknown, so on that profile a socket
+that sends only heartbeats while a turn waits is bounded only by the client leaving.
+The pinned client has its own read timeout, `stream_idle_timeout` (default 300 seconds,
+`model-provider-info/src/lib.rs:73` and 557-561). Its socket task answers Pings and
+does not pass control frames to the reader that times out
+(`responses_websocket.rs:78-127` and 821-822), so the client still ends a response that
+sends it no event for that long. The proxy forwards no upstream heartbeat to the
+client; [keepalive pings to the client](#permitted-transformations) are a separate
+setting. Heartbeats therefore keep a quiet response alive through the proxy for clients
+whose own timeout allows it: a pinned client with a longer `stream_idle_timeout_ms`, an
+HTTP client, or another Responses WebSocket client.
+
 ### Responses and failures
 
 The client receives each upstream text frame as it arrived. The proxy repairs no output,
@@ -1108,13 +1155,23 @@ the conversion removes `type`, routes `model`, and sends `stream: true` when the
 omits `stream` or sets it to `false`: a WebSocket turn always delivers events, so the HTTP
 request asks for the event stream. Nothing else changes. An upstream that answers with a
 success that is not an event stream fails the turn with a credential-scoped 502 before
-anything reaches the client; the proxy delivers no aggregate and invents no event. When a requested HTTP event stream has no Content-Type header, the proxy inspects
-at most 64 KiB of its initial framing (an optional UTF-8 BOM, empty lines, then a
-standard SSE field or comment). It replays every inspected byte unchanged. A
-missing MIME header alone does not establish a non-stream response. Explicit
-media types remain authoritative. This also applies to native HTTP streaming
+anything reaches the client; the proxy delivers no aggregate and invents no event. When a requested HTTP event stream's 2xx answer has no Content-Type header or
+declares a type other than `text/event-stream`, the proxy inspects at most 64 KiB of
+its initial framing: an optional UTF-8 BOM, then empty lines and lines of unknown
+fields, which an SSE reader ignores, up to a standard SSE field or comment. A line that
+opens with `{` or `[` is a JSON value. It replays every inspected byte unchanged, and a body that opens with SSE
+framing is read as events as they arrive (#231). The pinned client reads a 2xx body as
+SSE whatever its Content-Type: its transport checks only the status
+(`http-client/src/transport.rs:215-266`) and `spawn_response_stream` frames the bytes
+(`codex-api/src/sse/responses.rs:39-100`), so a missing or wrong media type alone does not establish a
+non-stream response. A body that does not open with SSE framing, such as a JSON object,
+is not an event stream. A declared `text/event-stream` is always one, and a request
+that did not ask for the event stream (a buffered `api-key` or `compatible` client,
+compaction) follows the declared type. This also applies to native HTTP streaming
 and the ChatGPT buffered-to-stream adaptation. This is a transport compatibility
-rule based on the fork deployment captures, not a new endpoint guarantee.
+rule based on the fork deployment captures and the pinned client, not a new endpoint
+guarantee. The translated route and the Images tool always ask for the event stream
+and read every 2xx body as events as they arrive.
 The upstream's
 SSE events reach the client unchanged, one event's `data` payload per text frame, with
 the connection as prompt-cache identity in the headers. Failures follow the native
@@ -1302,7 +1359,8 @@ The strict mode is the Codex route's alone.
 | A tool call and its result keep the caller's call ID, however long, and the tool name | All | Responses `call_id` pairing |
 | A tool name over 64 bytes is shortened, and the response maps the short name back | Claude, Chat, Gemini, Interactions | OpenAI function names allow at most 64 characters |
 | A Chat custom tool in its documented nested form, `{"type":"custom","custom":{"name","description","format"}}`, becomes the Responses custom tool `{"type":"custom","name","description","format"}`; a grammar format `{"type":"grammar","grammar":{"syntax","definition"}}` becomes `{"type":"grammar","syntax","definition"}`. A nested custom `tool_choice` becomes `{"type":"custom","name"}`. The nested name takes part in shortening like any declared name, so the declaration, the `tool_choice`, a history `custom` call and the response's name map agree. The flat Responses form is accepted as before (#170) | Chat | OpenAI Chat Completions custom tools and custom tool calls are nested under `custom`; Responses custom tools and `tool_choice` are flat |
-| Claude `tool_result` content becomes `function_call_output` text or input parts (text, images in any representable source, inline PDFs) | Claude | Responses `function_call_output.output` |
+| Claude `tool_result` content becomes `function_call_output` text or input parts (text, images in any representable source, and documents as Claude documents convert below) | Claude | Responses `function_call_output.output` |
+| A Chat tool message's string content is the call's `output` as sent, a JSON-shaped string included (#242) | Chat | Responses `function_call_output.output` takes a string |
 | Generation controls map to their Responses fields: `max_tokens`, `max_completion_tokens`, `maxOutputTokens` and `max_output_tokens` become `max_output_tokens`; `temperature`, `top_p`/`topP`, Chat `user`, `safety_identifier`, `metadata`, `prompt_cache_key`, `prompt_cache_retention` and `verbosity` map unchanged | All | The Responses fields of the same name and meaning. The ChatGPT backend's acceptance of each is the upstream's to judge |
 | A control at its API default needs nothing: an empty `stop`/`stop_sequences`/`stopSequences`, zero penalties, `n` or `candidateCount` of 1, `logprobs: false`, text-only modalities, `store: false`, Gemini `responseMimeType: text/plain` | All | The default means the same in both APIs |
 | Claude `metadata` (an end-user identifier for abuse detection) and Chat `stream_options` are not sent | Claude, Chat | Neither changes the generation. The ChatGPT backend takes no `safety_identifier` (Go removes it from every Codex request), and Responses always reports usage |
@@ -1313,7 +1371,9 @@ The strict mode is the Codex route's alone.
 | `tool_choice`: Claude `auto`, `any` (`required`), `none` and a named tool; Chat choices as sent; Gemini `functionCallingConfig` in either spelling, where `NONE` and `AUTO` map directly and `ANY` becomes `required`, the single allowed function, or `{"type":"allowed_tools","mode":"required","tools":[...]}` for a proper subset of the declared functions | Claude, Chat, Gemini | Responses `tool_choice`, including the documented `allowed_tools` choice |
 | Service tiers: a Chat tier is sent as named (the same names in both APIs); Claude `auto` and Gemini `standard` are the default and need nothing; `fast` and `priority`, and Claude `speed: fast`, become `priority` | Claude, Chat, Gemini, Interactions | Responses `service_tier` |
 | Chat `response_format`: `text`, `json_schema` (to `text.format` with its schema) and `json_object` (to `text.format: {"type":"json_object"}`) | Chat | Responses `text.format` |
-| Images become `input_image` (a data URL, an http(s) URL or a file ID), a PDF becomes `input_file`, and Chat audio becomes `input_audio` | Claude, Chat, Gemini | Responses input parts |
+| Images become `input_image` (a data URL, an http(s) URL or a file ID), and a Chat `file` becomes `input_file` | Claude, Chat, Gemini | Responses input parts |
+| A Claude document becomes input parts by its source (#243): an inline PDF (`base64`) an `input_file` with `file_data`, a PDF `url` an `input_file` with `file_url`, a `text` document its text, and a `content` document its text and images. Its `title` and `context` lead as text | Claude | Anthropic document sources and their `title` and `context`; Responses `input_file` takes `file_data`, `file_id` and `file_url` (OpenAI API reference, `ResponseInputFile`) |
+| Chat `input_audio` becomes `{"type":"input_audio","audio_url":"data:audio/<type>;base64,<data>"}`, `wav` as `audio/wav` and `mp3` as `audio/mpeg` (#243). Another format is refused | Chat | The pinned client sends inline audio as an `input_audio` part with a data URL (`protocol/src/models.rs` `ContentItem::InputAudio`, `AudioReference::Inline`; `protocol/src/local_media.rs`). The Responses API reference lists no audio message part; Chat names `wav` and `mp3` |
 | A JSON-schema output format becomes `text.format`, named `cli_proxy_structured_output` when the source gives no name | Claude, Chat | Responses requires a name for `json_schema` |
 | The Claude Code billing line in system text (`x-anthropic-billing-header:`) is not sent | Claude | Anthropic billing metadata, not an instruction to the model |
 | Claude tool `cache_control` is not sent | Claude | An Anthropic-only caching hint; Responses caches automatically |
@@ -1349,7 +1409,10 @@ Content, including content nested in tool results and system prompts:
 - Claude `redacted_thinking`, server tool blocks and other unknown blocks;
 - a thinking block with reasoning text or a signature that is not Codex encrypted
   content, and a thinking block outside an assistant turn;
-- a document that is not an inline PDF, at the top level or in a `tool_result`;
+- a document Codex cannot read, at the top level or in a `tool_result`: a `file` source
+  (an Anthropic Files API ID), `base64` bytes other than a PDF, a `url` that is not
+  http(s), a `text` or `content` document with nothing in it, a `content` block other
+  than text or an image, or `citations` enabled, since Responses returns no citations;
 - any other block in a `tool_result`;
 - a `tool_result` with `is_error: true`: Responses `function_call_output` has no failure
   status, so the result is refused rather than sent as an ordinary result;
@@ -1359,6 +1422,8 @@ Content, including content nested in tool results and system prompts:
   `tool_removal` blocks, which are unknown blocks here. Anthropic does not document them
   and no retained client is known to send them, so they stay refused; revisit only if Anthropic
   documents them and Claude Code sends them (#170);
+- audio or video in a Chat tool message, and a tool message `file` with no file ID,
+  data or URL;
 - a Chat `refusal` part, an audio part without data, a tool result without its call, a
   duplicated call ID, or a call of an unknown type;
 - a Chat custom tool without a name, nested or flat, and a nested custom tool with members

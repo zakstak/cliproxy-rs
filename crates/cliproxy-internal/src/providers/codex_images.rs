@@ -23,7 +23,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures_util::StreamExt;
 
-use crate::providers::codex::{CodexExecutor, events, explicit_session, report_request};
+use crate::providers::codex::{CodexExecutor, explicit_session, report_request};
 use crate::providers::codex_capture::Wire;
 use crate::providers::codex_json::{delete, set_bool_if_different, set_raw, set_str, set_str_if_different};
 use crate::providers::codex_request::{self as request, Settings, View};
@@ -259,7 +259,7 @@ impl CodexExecutor {
                 crate::providers::codex::ErrorBody::Strict,
             )
             .await?;
-        let upstream = events(res.body);
+        let upstream = res.events;
         // ponytail: usage lands on the images main model's record; Go also publishes the
         // completion's `tool_usage.image_gen` under the tool model, which `UsageSink`
         // cannot express yet (see `Processor::reporting`).

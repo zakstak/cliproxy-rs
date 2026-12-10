@@ -1053,17 +1053,22 @@ mod tests {
         let has = |channel: &str, id: &str| ids(channel).iter().any(|m| m == id);
         assert!(has("claude", "claude-fable-5-2") && has("claude", "claude-fable-5-1"));
         for tier in ["codex-free", "codex-team", "codex-plus", "codex-pro"] {
-            assert!(
-                has(tier, "gpt-6.1-terra") && has(tier, "gpt-5.5"),
+            // #235: Terra is for paid plans; GPT-5.5 is retired for ChatGPT sign-in and
+            // stays only in the section Codex API keys share.
+            assert_eq!(
+                has(tier, "gpt-6.1-terra"),
+                tier != "codex-free",
                 "{tier}: {:?}",
                 ids(tier)
             );
+            assert_eq!(has(tier, "gpt-5.5"), tier == "codex-pro", "{tier}: {:?}", ids(tier));
             assert!(!has(tier, "gpt-6-chat-thinking"), "{tier}");
             for id in ["gpt-6.2-sol", "gpt-6.2-astra"] {
                 assert_eq!(has(tier, id), tier != "codex-free", "{tier}: {id}");
             }
         }
-        assert_eq!(ids("meta").first().map(String::as_str), Some("muse-ember-1.0"));
+        assert_eq!(ids("meta").first().map(String::as_str), Some("muse-ember-1.1"));
+        assert!(has("meta", "muse-ember-1.0"));
         // X4 (#87): Grok Imagine Video 1.5 Lite is an xAI built-in, not an embedded
         // catalog entry; the xAI definitions served while discovery is unavailable list it.
         let xai = crate::catalog::dynamic::static_definitions("xai").expect("the xai channel");

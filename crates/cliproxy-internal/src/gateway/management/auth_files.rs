@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::config::{ConfigDocument, credentials};
-use crate::credential::{Credential, MetadataPatch, Source};
+use crate::credential::{Credential, MetadataPatch, Source, access_token_expiry, expiry_from, jwt_claims, parse_time};
+use crate::execution::RenewalRejection;
 use crate::protocol::json::GoValue;
 use crate::text::GoStr;
 use axum::body::Bytes;
@@ -253,57 +254,6 @@ fn meta_str<'a>(c: &'a Credential, key: &str) -> Option<&'a str> {
     c.metadata.get(key).and_then(Value::as_str)
 }
 
-fn jwt_claims(token: &str) -> Option<Value> {
-    use base64::Engine;
-    let parts: Vec<&str> = token.trim().split('.').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let payload = parts[1].trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// Go `parseTimeValue`.
-pub(super) fn parse_time(v: &Value) -> Option<SystemTime> {
-    let unix = |n: i64| -> SystemTime {
-        // normaliseUnix: millisecond values are scaled down.
-        let secs = if n > 1_000_000_000_000 { n / 1000 } else { n };
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
-    };
-    match v {
-        Value::String(s) => {
-            let s = s.trim();
-            if s.is_empty() {
-                return None;
-            }
-            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
-                return Some(t.into());
-            }
-            for layout in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
-                if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, layout) {
-                    return Some(t.and_utc().into());
-                }
-            }
-            s.parse::<i64>().ok().map(unix)
-        }
-        Value::Number(n) => n.as_f64().map(|f| unix(f as i64)),
-        _ => None,
-    }
-}
-
-/// Go `Auth.AccessTokenExpirationTime`: JWT `exp`, then the expiry metadata keys.
-fn access_token_expiry(c: &Credential) -> Option<SystemTime> {
-    let token = meta_str(c, "access_token")
-        .or_else(|| meta_str(c, "accessToken"))
-        .or_else(|| c.metadata.get("token")?.get("access_token")?.as_str())
-        .filter(|t| !t.trim().is_empty())?;
-    if let Some(exp) = jwt_claims(token).and_then(|claims| claims.get("exp").and_then(parse_time)) {
-        return Some(exp);
-    }
-    expiry_from(&c.metadata)
-}
-
 /// Go `Auth.SIWCExpirationTime` over the `siwc` section: its expiry fields, then its
 /// access token's JWT `exp`.
 pub(super) fn siwc_expiry(section: &Map<String, Value>) -> Option<SystemTime> {
@@ -320,26 +270,6 @@ pub(super) fn go_parse_bool(s: &str) -> Option<bool> {
         "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
         _ => None,
     }
-}
-
-fn expiry_from(meta: &Map<String, Value>) -> Option<SystemTime> {
-    for key in ["expired", "expire", "expires_at", "expiresAt", "expiry", "expires"] {
-        if let Some(t) = meta.get(key).and_then(parse_time) {
-            return Some(t);
-        }
-    }
-    let seconds = ["expires_in", "expiresIn"]
-        .iter()
-        .find_map(|k| meta.get(*k)?.as_i64().filter(|s| *s > 0));
-    let issued = ["timestamp", "issued_at", "issuedAt"]
-        .iter()
-        .find_map(|k| meta.get(*k).and_then(parse_time));
-    if let (Some(seconds), Some(issued)) = (seconds, issued) {
-        return Some(issued + Duration::from_secs(seconds as u64));
-    }
-    ["token", "Token"]
-        .iter()
-        .find_map(|k| meta.get(*k)?.as_object().and_then(expiry_from))
 }
 
 /// Go `newCooldownView` over the scheduler's cooldown state.
@@ -492,6 +422,7 @@ fn entry(state: &Management, c: &Credential, v8: bool) -> Option<BTreeMap<&'stat
         .find(|cd| cd.model.is_empty() && !cd.remaining.is_zero());
     // Go's terminal unauthorized state: no retry time, a fixed message.
     let refused = !c.disabled && store.tokens_rejected(c);
+    let renewal = store.claude_renewal(c);
     let (status, unavailable) = if c.disabled {
         ("disabled", false)
     } else if refused || expired || credential_cooldown.is_some() {
@@ -511,10 +442,11 @@ fn entry(state: &Management, c: &Credential, v8: bool) -> Option<BTreeMap<&'stat
         ("status", status.into()),
         (
             "status_message",
-            if refused {
-                "unauthorized (refresh token invalid)"
-            } else {
-                status_message(state, c)
+            match renewal {
+                Some(RenewalRejection::AccountOnHold) => "account_on_hold",
+                Some(RenewalRejection::RefreshTokenExpired) => "refresh_token_expired (sign in again)",
+                None if refused => "unauthorized (refresh token invalid)",
+                None => status_message(state, c),
             }
             .into(),
         ),
@@ -525,6 +457,24 @@ fn entry(state: &Management, c: &Credential, v8: bool) -> Option<BTreeMap<&'stat
         ("size", 0.into()),
     ] {
         e.insert(k, v);
+    }
+    if v8 && let Some(reason) = renewal {
+        let sign_in = reason == RenewalRejection::RefreshTokenExpired;
+        let renewal_state = match reason {
+            RenewalRejection::AccountOnHold => "disabled",
+            RenewalRejection::RefreshTokenExpired if refused || expired => "expired_sign_in_required",
+            RenewalRejection::RefreshTokenExpired => "sign_in_required",
+        };
+        e.insert("requires_sign_in", sign_in.into());
+        e.insert("renewal_state", renewal_state.into());
+        e.insert(
+            "refresh_error",
+            json!({"code": reason.code(), "message": reason.code(), "http_status": 400}),
+        );
+        if sign_in {
+            e.insert("next_action", "sign_in".into());
+            e.insert("recovery_hint", "Sign in to Claude again on this proxy.".into());
+        }
     }
     let activity = store.activity(&c.id);
     e.insert("success", activity.success.into());
@@ -1511,6 +1461,9 @@ pub(crate) async fn status(State(state): State<Arc<Management>>, body: Result<Fi
         for _ in 0..16 {
             let mut metadata = current.metadata.clone();
             metadata.insert("disabled".into(), disabled.into());
+            if !disabled && current.provider == "claude" && current.str("disabled_reason") == Some("account_on_hold") {
+                metadata.remove("disabled_reason");
+            }
             match save_file_backed(state, &current, &metadata, &[], lock) {
                 Ok(()) => {
                     note_disabled(state, &current.id, Some(disabled));
@@ -1809,6 +1762,12 @@ fn apply_fields(
     // Go's file store writes the auth's disabled flag on every save; a patched
     // `disabled` field updates that flag when it parses as a bool.
     let disabled = go_bool(meta.get("disabled")).unwrap_or(target.disabled);
+    if disabled_note == Some(false)
+        && target.provider == "claude"
+        && target.str("disabled_reason") == Some("account_on_hold")
+    {
+        meta.remove("disabled_reason");
+    }
     meta.insert("disabled".into(), disabled.into());
     let mut patch = MetadataPatch::default();
     for key in target.metadata.keys() {
@@ -2631,6 +2590,42 @@ mod tests {
         // As the binary records what it loaded.
         rt.store().note_loaded(&scan.read);
         (Management::new(rt, path), dir)
+    }
+
+    #[tokio::test]
+    async fn persisted_claude_hold_is_visible_and_explicit_enable_clears_it() {
+        let (state, dir) = management(
+            "held",
+            &[(
+                "claude.json",
+                r#"{"type":"claude","access_token":"fake","refresh_token":"fake","disabled":true,"disabled_reason":"account_on_hold"}"#,
+            )],
+        );
+        let c = state.rt.store().get("claude.json").unwrap();
+        let v8 = entry(&state, &c, true).unwrap();
+        assert_eq!(v8["status"], "disabled");
+        assert_eq!(v8["status_message"], "account_on_hold");
+        assert_eq!(v8["renewal_state"], "disabled");
+        assert_eq!(v8["requires_sign_in"], false);
+        assert_eq!(
+            v8["refresh_error"],
+            json!({"code":"account_on_hold","message":"account_on_hold","http_status":400})
+        );
+        // v0 retains its existing fields.
+        assert!(!entry(&state, &c, false).unwrap().contains_key("refresh_error"));
+        let response = status(
+            State(state.clone()),
+            Ok(FirstJson(Bytes::from_static(
+                br#"{"name":"claude.json","disabled":false}"#,
+            ))),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let enabled = state.rt.store().get("claude.json").unwrap();
+        assert!(!enabled.disabled);
+        assert_eq!(enabled.str("disabled_reason"), None);
+        assert_eq!(state.rt.store().claude_renewal(&enabled), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A refresh that started before management edits only the credential's `use_siwc`

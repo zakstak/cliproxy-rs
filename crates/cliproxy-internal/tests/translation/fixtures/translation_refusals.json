@@ -1,5 +1,5 @@
 {
-  "provenance": "Explicit schema-boundary cases independently reviewed from their inputs. These are unsupported attachments that empty a user turn, covered directly by request_pair_contract. No recorded Go error or output is consumed.",
+  "provenance": "Explicit schema-boundary cases independently reviewed from their inputs. These are unsupported attachments that empty a user turn, covered directly by request_pair_contract. No recorded Go error or output is consumed. Entries with a `reason` are tool results and files the destination cannot read in a documented shape (#243): such a part refuses the request whatever its turn holds. Removed: a Responses `input_file` with an http(s) `file_url`, which reaches Claude as a URL document source.",
   "cases": [
     {
       "pair": "claude-codex",
@@ -203,16 +203,6 @@
     },
     {
       "pair": "openai-response-claude",
-      "name": "TestConvertOpenAIResponsesRequestToClaude_RefusesAnyEmptiedUserTurn:84:compat#5",
-      "contract": "unsupported content part:"
-    },
-    {
-      "pair": "openai-response-claude",
-      "name": "TestConvertOpenAIResponsesRequestToClaude_RefusesAnyEmptiedUserTurn:96:envelope#5",
-      "contract": "unsupported content part:"
-    },
-    {
-      "pair": "openai-response-claude",
       "name": "TestConvertOpenAIResponsesRequestToClaude_ExportedWrappersKeepAJSONBody:134",
       "contract": "unsupported content part:"
     },
@@ -250,6 +240,96 @@
       "pair": "openai-response-openai",
       "name": "TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ExportedWrapperKeepsAJSONBody:159",
       "contract": "unsupported content part:"
+    },
+    {
+      "pair": "claude-codex",
+      "name": "messages/7",
+      "contract": "unsupported content part:",
+      "reason": "a tool_result image block without a source"
+    },
+    {
+      "pair": "claude-codex",
+      "name": "messages/9",
+      "contract": "unsupported content part:",
+      "reason": "a tool_result image block without a source"
+    },
+    {
+      "pair": "claude-codex",
+      "name": "compat/messages/7",
+      "contract": "unsupported content part:",
+      "reason": "a tool_result image block without a source"
+    },
+    {
+      "pair": "claude-codex",
+      "name": "compat/messages/9",
+      "contract": "unsupported content part:",
+      "reason": "a tool_result image block without a source"
+    },
+    {
+      "pair": "claude-codex",
+      "name": "codex-claude/names@gpt-5.3-codex",
+      "contract": "unsupported content part:",
+      "reason": "a tool_result document block without a source"
+    },
+    {
+      "pair": "claude-codex",
+      "name": "codex-claude/names@grok-4.7(high)",
+      "contract": "unsupported content part:",
+      "reason": "a tool_result document block without a source"
+    },
+    {
+      "pair": "openai-codex",
+      "name": "TestToolCallOutputFallsBackForInvalidStructuredParts:406",
+      "contract": "unsupported content part:",
+      "reason": "a tool message file part with no file_id, file_data or file_url"
+    },
+    {
+      "pair": "openai-codex",
+      "name": "TestToolCallOutputFallsBackForInvalidStructuredParts:literal",
+      "contract": "unsupported content part:",
+      "reason": "a tool message file part with no file_id, file_data or file_url"
+    },
+    {
+      "pair": "openai-codex",
+      "name": "openai-codex/5",
+      "contract": "unsupported content part:",
+      "reason": "a tool message file part with no file_id, file_data or file_url"
+    },
+    {
+      "pair": "openai-response-claude",
+      "name": "responses-claude/3/claude-opus-4-6",
+      "contract": "unsupported content part:",
+      "reason": "an input_file whose file_data is neither a base64 PDF nor base64 text"
+    },
+    {
+      "pair": "openai-response-claude",
+      "name": "responses-claude/3/claude-sonnet-4-5-20250929",
+      "contract": "unsupported content part:",
+      "reason": "an input_file whose file_data is neither a base64 PDF nor base64 text"
+    },
+    {
+      "pair": "openai-response-claude",
+      "name": "responses-claude/3/claude-fable-5",
+      "contract": "unsupported content part:",
+      "reason": "an input_file whose file_data is neither a base64 PDF nor base64 text"
+    },
+    {
+      "pair": "openai-response-claude",
+      "name": "responses-claude/3/kimi-k2.5",
+      "contract": "unsupported content part:",
+      "reason": "an input_file whose file_data is neither a base64 PDF nor base64 text"
+    },
+    {
+      "pair": "openai-response-claude",
+      "name": "responses-claude/3/claude-sonnet-4-6",
+      "contract": "unsupported content part:",
+      "reason": "an input_file whose file_data is neither a base64 PDF nor base64 text"
+    },
+    {
+      "pair": "openai-response-openai",
+      "name": "TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_PreservesCustomToolOutputFallbacks:238#3",
+      "contract": "unsupported content part:",
+      "reason": "a tool output input_image without an image_url, which Chat cannot carry"
     }
   ]
 }

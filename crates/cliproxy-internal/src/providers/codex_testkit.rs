@@ -100,6 +100,41 @@ impl Mock {
     }
 }
 
+/// A loopback upstream that answers each request 200 with `head`, then holds the body
+/// open until `release` is notified before it sends `tail` and ends. `content_type` is
+/// the declared media type, or none at all. A client that gets `head` before the
+/// release read the body as it arrived.
+pub(crate) async fn held(
+    content_type: Option<&'static str>,
+    head: impl Into<Bytes>,
+    tail: impl Into<Bytes>,
+    release: Arc<tokio::sync::Notify>,
+) -> String {
+    use futures_util::StreamExt;
+    let (head, tail) = (head.into(), tail.into());
+    let app = axum::Router::new().fallback(move || {
+        let (head, tail, release) = (head.clone(), tail.clone(), release.clone());
+        async move {
+            let head = futures_util::stream::iter([Ok::<_, std::io::Error>(head)]);
+            let tail = futures_util::stream::once(async move {
+                release.notified().await;
+                Ok(tail)
+            });
+            let mut response = axum::body::Body::from_stream(head.chain(tail)).into_response();
+            if let Some(content_type) = content_type {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, content_type.parse().unwrap());
+            }
+            response
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
 /// One recorded capture event, owned.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tap {

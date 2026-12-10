@@ -24,17 +24,23 @@ fn fragmented_sse_keeps_tool_state_request_local() {
                 output.extend(stream.event(&event).unwrap());
             }
         }
-        assert_eq!(output.len(), 1);
-        let raw = std::str::from_utf8(&output[0]).unwrap();
-        assert!(
-            raw.starts_with("data: ") && raw.ends_with("\n\n"),
-            "OpenAI clients get data frames"
-        );
-        let value: Value = serde_json::from_str(raw.trim().strip_prefix("data: ").unwrap()).unwrap();
-        assert_eq!(
-            value["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
-            "{\"x\":1}"
-        );
+        // The call opens at block start and its one fragment follows (#240).
+        assert_eq!(output.len(), 2);
+        let calls: Vec<Value> = output
+            .iter()
+            .map(|frame| {
+                let raw = std::str::from_utf8(frame).unwrap();
+                assert!(
+                    raw.starts_with("data: ") && raw.ends_with("\n\n"),
+                    "OpenAI clients get data frames"
+                );
+                let value: Value = serde_json::from_str(raw.trim().strip_prefix("data: ").unwrap()).unwrap();
+                value["choices"][0]["delta"]["tool_calls"][0].clone()
+            })
+            .collect();
+        assert_eq!(calls[0]["id"], "call-x");
+        assert_eq!(calls[0]["function"]["arguments"], "");
+        assert_eq!(calls[1]["function"]["arguments"], "{\"x\":1}");
         assert!(
             (pair.stream)(&ctx)
                 .event(b"data: {\"type\":\"content_block_stop\",\"index\":3}\n\n")

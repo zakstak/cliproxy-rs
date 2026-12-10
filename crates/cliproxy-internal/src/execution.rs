@@ -855,6 +855,24 @@ pub struct ExecError {
     /// provider-neutral Go request-fault rules defer to ([`SourcedFault`]). `None` keeps
     /// those rules.
     pub sourced: Option<SourcedFault>,
+    /// A definitive OAuth renewal rejection, classified before dropping the raw provider body.
+    pub renewal_rejection: Option<RenewalRejection>,
+}
+
+/// Terminal reasons for which OAuth renewal cannot recover the current grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalRejection {
+    RefreshTokenExpired,
+    AccountOnHold,
+}
+
+impl RenewalRejection {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RefreshTokenExpired => "refresh_token_expired",
+            Self::AccountOnHold => "account_on_hold",
+        }
+    }
 }
 
 /// A failure classification an executor read from its own provider's first-party
@@ -887,6 +905,7 @@ impl ExecError {
             addon: None,
             diagnostic: None,
             sourced: None,
+            renewal_rejection: None,
         }
     }
 

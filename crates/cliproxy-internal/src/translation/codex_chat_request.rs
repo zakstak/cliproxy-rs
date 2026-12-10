@@ -5,6 +5,7 @@ use crate::protocol::json::{self as gj, AnyValue, Kind, Res};
 use crate::translation::{
     Registered, apply_patch, codex_chat_response as response,
     common::{UserTurnDrops, go_lower, sanitize, trim_space},
+    media::{image_fields, stringified_image_parts},
     responses_controls,
 };
 use std::borrow::Cow;
@@ -287,7 +288,7 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
                     // Strict: string content stays the string the client sent.
                     gj::set_str(&mut output, "output", &m.get("content").s);
                 } else {
-                    set_tool_output(&mut output, &m.get("content"));
+                    set_tool_output(&mut output, &m.get("content"), &mut drops);
                 }
                 items.push(output);
                 continue;
@@ -346,17 +347,23 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
                         b"input_audio" if user => {
                             let data = it.get("input_audio.data").bytes();
                             let format = it.get("input_audio.format").bytes();
-                            if !data.is_empty() {
-                                let mut part = b"{}".to_vec();
-                                gj::set_str(&mut part, "type", "input_audio");
-                                gj::set_str(&mut part, "data", &data);
-                                if !format.is_empty() {
-                                    gj::set_str(&mut part, "format", &format);
+                            // The pinned client sends inline audio as a data URL
+                            // (`protocol/src/models.rs` `AudioReference::Inline`,
+                            // `local_media.rs`); Chat names wav and mp3 only.
+                            let mime: Option<&[u8]> = match format.to_ascii_lowercase().as_slice() {
+                                b"wav" => Some(b"audio/wav"),
+                                b"mp3" => Some(b"audio/mpeg"),
+                                _ => None,
+                            };
+                            match mime {
+                                Some(mime) if !data.is_empty() => {
+                                    let mut part = br#"{"type":"input_audio","audio_url":""}"#.to_vec();
+                                    gj::set_str(&mut part, "audio_url", [b"data:", mime, b";base64,", &data].concat());
+                                    parts.push(part);
+                                    sendable += 1;
                                 }
-                                parts.push(part);
-                                sendable += 1;
-                            } else {
-                                drops.drop_part("input_audio");
+                                Some(_) => drops.drop_part("input_audio"),
+                                None => drops.drop_part("input_audio without a wav or mp3 format"),
                             }
                         }
                         // Strict: a part Codex cannot express in this role is refused.
@@ -670,15 +677,36 @@ fn with_hash_suffix(id: &[u8], sum: &[u8]) -> Vec<u8> {
 }
 
 /// setToolCallOutputContent.
-fn set_tool_output(output: &mut Vec<u8>, content: &Res<'_>) {
+/// A Chat tool message's content as the Responses call output. A string is the
+/// caller's text unless it is a legacy stringified image array (#242,
+/// [`stringified_image_parts`]). In an array, audio and video, which a Responses call
+/// output does not take, and a file with nothing to read are refused through `drops`.
+fn set_tool_output(output: &mut Vec<u8>, content: &Res<'_>, drops: &mut UserTurnDrops) {
     if content.kind == Kind::String {
-        let structured = gj::parse(&content.s).into_owned();
-        if has_image_part(&structured) {
-            return set_tool_output(output, &structured);
+        match stringified_image_parts(&content.s) {
+            Some(items) => {
+                let parts: Vec<Vec<u8>> = items.iter().map(legacy_output_part).collect();
+                gj::set_raw(output, "output", gj::join(&parts));
+            }
+            None => {
+                gj::set_str(output, "output", &content.s);
+            }
         }
-        gj::set_str(output, "output", &content.s);
     } else if content.is_array() {
-        let parts: Vec<Vec<u8>> = content.array().iter().map(output_part).collect();
+        let items = content.array();
+        for item in &items {
+            let kind = item.get("type");
+            match kind.s.as_ref() {
+                b"input_audio" | b"audio" | b"input_video" | b"video" | b"video_url" if kind.kind == Kind::String => {
+                    drops.refuse_part(&format!("{} in a tool message", kind.str()));
+                }
+                b"file" if kind.kind == Kind::String && input_file_part(item).is_none() => {
+                    drops.refuse_part("file in a tool message without file_id, file_data or file_url");
+                }
+                _ => {}
+            }
+        }
+        let parts: Vec<Vec<u8>> = items.iter().map(output_part).collect();
         gj::set_raw(output, "output", gj::join(&parts));
     } else {
         let fallback = if content.raw.is_empty() {
@@ -688,6 +716,26 @@ fn set_tool_output(output: &mut Vec<u8>, content: &Res<'_>) {
         };
         gj::set_str(output, "output", fallback);
     }
+}
+
+/// A part of a legacy stringified image array, with the values the recognizer checked:
+/// the trimmed URL and the lower-case detail, which Responses takes as named
+/// (`original` included).
+fn legacy_output_part(item: &Res<'_>) -> Vec<u8> {
+    let Some((url, _)) = image_fields(item) else {
+        return output_part(item);
+    };
+    let detail = match item.get("type").bytes().as_ref() {
+        b"image_url" => item.get("image_url.detail"),
+        _ => item.get("detail"),
+    };
+    let mut part = br#"{"type":"input_image","image_url":""}"#.to_vec();
+    gj::set_str(&mut part, "image_url", url);
+    let detail = trim_space(&detail.bytes()).to_ascii_lowercase();
+    if !detail.is_empty() {
+        gj::set_str(&mut part, "detail", detail);
+    }
+    part
 }
 
 fn input_text(text: &[u8]) -> Vec<u8> {
@@ -767,21 +815,6 @@ fn input_file_part(item: &Res<'_>) -> Option<Vec<u8>> {
         gj::set_str(&mut part, "filename", &filename);
     }
     Some(part)
-}
-
-/// hasToolOutputImagePart.
-fn has_image_part(content: &Res<'_>) -> bool {
-    content.is_array()
-        && content
-            .array()
-            .iter()
-            .any(|item| match item.get("type").bytes().as_ref() {
-                b"image_url" => {
-                    !item.get("image_url.url").bytes().is_empty() || !item.get("image_url.file_id").bytes().is_empty()
-                }
-                b"input_image" => !item.get("image_url").bytes().is_empty() || !item.get("file_id").bytes().is_empty(),
-                _ => false,
-            })
 }
 
 #[cfg(test)]

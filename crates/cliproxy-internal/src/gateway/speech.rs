@@ -53,7 +53,7 @@ pub async fn speech(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -66,7 +66,7 @@ pub async fn speech(
         }
         Err(rejection) => return read_failed(&rejection),
     };
-    let body = match crate::gateway::openai::read_body(&headers, body, limit.0) {
+    let body = match crate::gateway::request_body::read(&mut headers, body, limit.0) {
         Ok(body) => body,
         Err(response) => return *response,
     };

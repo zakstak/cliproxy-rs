@@ -1342,6 +1342,186 @@ async fn image_tool_preserves_prompt_settings_files_and_image_results_in_both_re
     }
 }
 
+/// The content types #231 qualifies: declared, missing and mislabeled event streams.
+const STREAM_TYPES: [Option<&str>; 4] = [
+    Some("text/event-stream"),
+    None,
+    Some("application/json"),
+    Some("text/plain; charset=utf-8"),
+];
+
+/// The next client item that contains `needle`, before the held upstream is released.
+async fn before_release(stream: &mut ExecStream, needle: &str, what: &str) -> String {
+    let patience = std::time::Duration::from_secs(10);
+    let mut seen = String::new();
+    while !seen.contains(needle) {
+        let item = tokio::time::timeout(patience, stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the client waited for the upstream's end; saw {seen:?}"))
+            .unwrap_or_else(|| panic!("{what}: the stream ended early; saw {seen:?}"))
+            .unwrap();
+        seen.push_str(&String::from_utf8_lossy(&item));
+    }
+    seen
+}
+
+async fn rest(mut stream: ExecStream) -> String {
+    let mut out = String::new();
+    while let Some(item) = stream.next().await {
+        out.push_str(&String::from_utf8_lossy(&item.unwrap()));
+    }
+    out
+}
+
+/// #231: the translated route reads a 2xx body as SSE whatever its Content-Type, as the
+/// pinned client does (`http-client/src/transport.rs:215-266`,
+/// `codex-api/src/sse/responses.rs:39-100`), so a Chat Completions client gets each
+/// translated chunk while the upstream is still writing, and the terminal event settles
+/// usage. A buffered client gets the aggregate.
+#[tokio::test]
+async fn translated_streams_are_incremental_whatever_the_upstream_content_type() {
+    let created = r#"{"type":"response.created","response":{"id":"resp_1","object":"response","model":"gpt-5.4","status":"in_progress","output":[]}}"#;
+    let delta =
+        r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"early"}"#;
+    let completed = r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","model":"gpt-5.4","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"early"}]}],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}"#;
+    let head = format!("data: {created}\n\ndata: {delta}\n\n");
+    let tail = format!("data: {completed}\n\n");
+    let chat = |stream: bool| {
+        let mut req = plain_request(stream, None);
+        req.source_format = Format::OpenAI;
+        req.response_format = Format::OpenAI;
+        req.body = Bytes::from(format!(
+            r#"{{"model":"gpt-5.4","messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
+        ));
+        req.original_body = req.body.clone();
+        req
+    };
+    for mime in STREAM_TYPES {
+        let what = format!("MIME={mime:?}");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let url = crate::providers::codex_testkit::held(mime, head.clone(), tail.clone(), release.clone()).await;
+        let recorder = Arc::new(crate::providers::usage_testkit::Recorder::default());
+        let mut req = chat(true);
+        req.usage = crate::execution::UsageSink::new(recorder.clone());
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor().execute(&oauth_credential(&url), req, &Config::default()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the response waited for the upstream's end"))
+        .unwrap();
+        let ResponseBody::Stream(mut stream) = response.body else {
+            panic!("{what}: a stream");
+        };
+        let early = before_release(&mut stream, "early", &what).await;
+        assert!(early.contains("chat.completion.chunk"), "{what}: {early}");
+        release.notify_one();
+        let out = rest(stream).await;
+        assert!(out.contains(r#""finish_reason":"stop""#), "{what}: {out}");
+        {
+            let reports = recorder.0.lock().unwrap();
+            assert!(
+                reports.iter().any(|r| matches!(
+                    r,
+                    crate::providers::usage_testkit::Report::Line(_, line) if line.as_slice() == completed.as_bytes()
+                )),
+                "{what}: usage reads the terminal event"
+            );
+            assert!(
+                !reports.iter().any(|r| matches!(
+                    r,
+                    crate::providers::usage_testkit::Report::PublishFailure
+                        | crate::providers::usage_testkit::Report::PublishFailureWithUsage
+                )),
+                "{what}: the attempt succeeded"
+            );
+        }
+        let mock = Mock::start().await;
+        mock.script(
+            "/responses",
+            vec![Reply {
+                status: 200,
+                headers: mime
+                    .map(|mime| vec![("content-type".into(), mime.into())])
+                    .unwrap_or_default(),
+                body: format!("{head}{tail}"),
+            }],
+        );
+        let response = executor()
+            .execute(&oauth_credential(&mock.url), chat(false), &Config::default())
+            .await
+            .unwrap();
+        let ResponseBody::Buffered(body) = response.body else {
+            panic!("{what}: a buffered client gets a body");
+        };
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "early", "{what}");
+        assert_eq!(body["usage"]["total_tokens"], 10, "{what}");
+    }
+}
+
+/// #231: the image tool reads the upstream's Responses events as they arrive whatever
+/// their Content-Type, so a streaming Images client gets a partial image while the
+/// upstream is still writing, and a buffered one still gets the completed images.
+#[tokio::test]
+async fn image_tool_streams_are_incremental_whatever_the_upstream_content_type() {
+    let item = serde_json::json!({"type":"image_generation_call","id":"image-231","status":"completed","result":"SU1H","output_format":"png"});
+    let completed = serde_json::json!({"type":"response.completed","response":{"id":"response-231","created_at":17,"status":"completed","output":[item]}});
+    let partial = serde_json::json!({"type":"response.image_generation_call.partial_image","partial_image_index":0,"partial_image_b64":"UEFSVA==","output_format":"png"});
+    let head = format!("data: {partial}\n\n");
+    let tail = format!("data: {completed}\n\n");
+    let path = "/v1/images/generations";
+    let images = |stream: bool| {
+        let body = serde_json::json!({"prompt":"paint","partial_images":1}).to_string();
+        let mut req = image_request(body.into_bytes(), "gpt-5.4", stream, path);
+        req.headers.insert("content-type", "application/json".parse().unwrap());
+        req
+    };
+    for mime in STREAM_TYPES {
+        let what = format!("MIME={mime:?}");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let url = crate::providers::codex_testkit::held(mime, head.clone(), tail.clone(), release.clone()).await;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor().images(&oauth_credential(&url), images(true), path, &Config::default()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the response waited for the upstream's end"))
+        .unwrap();
+        let ResponseBody::Stream(mut stream) = response.body else {
+            panic!("{what}: a stream");
+        };
+        let early = before_release(&mut stream, "image_generation.partial_image", &what).await;
+        assert!(early.contains("UEFSVA=="), "{what}: {early}");
+        release.notify_one();
+        let out = rest(stream).await;
+        assert!(
+            out.contains("image_generation.completed") && out.contains("SU1H"),
+            "{what}: {out}"
+        );
+        let mock = Mock::start().await;
+        mock.script(
+            "/responses",
+            vec![Reply {
+                status: 200,
+                headers: mime
+                    .map(|mime| vec![("content-type".into(), mime.into())])
+                    .unwrap_or_default(),
+                body: format!("{head}{tail}"),
+            }],
+        );
+        let response = executor()
+            .images(&oauth_credential(&mock.url), images(false), path, &Config::default())
+            .await
+            .unwrap();
+        let ResponseBody::Buffered(body) = response.body else {
+            panic!("{what}: a buffered client gets a body");
+        };
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"][0]["b64_json"], "SU1H", "{what}");
+    }
+}
+
 #[tokio::test]
 async fn image_tool_refuses_unrepresentable_inputs_and_reports_upstream_or_incomplete_output() {
     use crate::providers::codex_testkit::json;
@@ -1804,9 +1984,9 @@ async fn through_sse(sse: &str, stream: bool, buffering: bool) -> Result<(Vec<St
             None,
         ));
     }
-    let upstream = crate::providers::codex::events(ResponseBody::Stream(crate::providers::upstream::framed(
+    let upstream = crate::providers::upstream::framed(
         futures_util::stream::iter([Ok::<_, ExecError>(Bytes::from(sse.to_owned()))]).boxed(),
-    )));
+    );
     let mut body = if buffering {
         match bootstrap(upstream, processor, None, Instant::now()).await {
             Bootstrap::Reject(error) => return Err(error),

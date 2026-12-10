@@ -18,6 +18,7 @@ use crate::gateway::claude::{alt, peek, read_failed};
 use crate::gateway::dispatch::{self, Call, Done};
 use crate::gateway::errors;
 use crate::gateway::gojson;
+use crate::gateway::request_body;
 use crate::gateway::respond::{self, Writer};
 use crate::protocol::json_output::Object;
 use crate::runtime::Runtime;
@@ -59,70 +60,6 @@ fn call(
     }
 }
 
-/// Go `handlers.ReadRequestBody`: `Content-Encoding` is decoded (zstd, applied last
-/// first; identity is a no-op) before the JSON is read. A body that fails to decode
-/// but is valid JSON is used as sent; otherwise the handler answers 400. A decoded body
-/// over `limit` (`server.max-request-body-bytes`) answers 413 instead.
-// ponytail: decode errors carry the zstd crate's reason, not klauspost/compress's, and
-// the decoded size is bounded by MAX_REQUEST_BYTES (Go reads it unbounded).
-pub(crate) fn read_body(headers: &HeaderMap, raw: Bytes, limit: Option<u64>) -> Result<Bytes, Box<Response>> {
-    decode_body(headers, raw, limit).map_err(|(status, reason)| {
-        Box::new(respond::error_detail(
-            status,
-            &format!("Invalid request: {reason}"),
-            "invalid_request_error",
-        ))
-    })
-}
-
-/// [`read_body`]'s decoding, failing with the status and Go's error text, for handlers
-/// that render the failure in their own shape.
-pub(crate) fn decode_body(headers: &HeaderMap, raw: Bytes, limit: Option<u64>) -> Result<Bytes, (u16, String)> {
-    let encoding = headers
-        .get(axum::http::header::CONTENT_ENCODING)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned())
-        .unwrap_or_default();
-    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
-        return Ok(raw);
-    }
-    let decode = || -> Result<Bytes, Option<String>> {
-        let mut body = raw.clone();
-        for part in encoding.split(',').rev() {
-            match part.trim().to_ascii_lowercase().as_str() {
-                "" | "identity" => {}
-                "zstd" => body = decode_zstd(&body, limit)?,
-                other => return Err(Some(format!("unsupported request content encoding: {other}"))),
-            }
-        }
-        Ok(body)
-    };
-    match decode() {
-        Ok(body) => Ok(body),
-        // Go returns the limit error before its valid-JSON fallback.
-        Err(None) => Err((413, crate::gateway::body_limit::MESSAGE.to_owned())),
-        Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(&raw).is_ok() => Ok(raw),
-        Err(Some(e)) => Err((400, e)),
-    }
-}
-
-/// `Err(None)` when the decoded body passes `limit`.
-fn decode_zstd(raw: &[u8], limit: Option<u64>) -> Result<Bytes, Option<String>> {
-    use std::io::Read;
-    let fail = |e: std::io::Error| Some(format!("failed to decode zstd request body: {e}"));
-    let decoder = zstd::stream::read::Decoder::new(raw)
-        .map_err(|e| Some(format!("failed to create zstd request decoder: {e}")))?;
-    let cap = limit.unwrap_or(u64::MAX).min(crate::gateway::MAX_REQUEST_BYTES as u64);
-    let mut out = Vec::new();
-    decoder.take(cap + 1).read_to_end(&mut out).map_err(fail)?;
-    if limit.is_some_and(|limit| out.len() as u64 > limit) {
-        return Err(None);
-    }
-    if out.len() > crate::gateway::MAX_REQUEST_BYTES {
-        return Err(fail(std::io::Error::other("decoded body too large")));
-    }
-    Ok(Bytes::from(out))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn chat_completions(
     State(rt): State<Arc<Runtime>>,
@@ -130,12 +67,12 @@ pub async fn chat_completions(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let mut body = match body {
-        Ok(body) => match read_body(&headers, body, limit.0) {
+        Ok(body) => match request_body::read(&mut headers, body, limit.0) {
             Ok(body) => body,
             Err(response) => return *response,
         },
@@ -145,12 +82,16 @@ pub async fn chat_completions(
     let mut stream = fields.get("stream") == Some(&Value::Bool(true));
     // Go converts Responses-shaped payloads sent to this route into Chat Completions.
     // Like Go, the handler ignores the conversion's refusal of an emptied user turn and
-    // sends the converted body.
+    // sends the converted body; a tool output the Chat body cannot carry is refused
+    // before any upstream request, as a translation refusal is on every route.
     if responses_shaped(&body) {
         let model = gojson::gjson_string(fields.get("model"));
-        body = Bytes::from(crate::translation::responses_to_chat_completions_body(
-            &model, &body, stream,
-        ));
+        body = match crate::translation::responses_to_chat_completions_body(&model, &body, stream) {
+            Ok(converted) => Bytes::from(converted),
+            Err(refused) => {
+                return respond::json(400, "application/json", errors::openai_body(400, &refused.0));
+            }
+        };
         stream = peek(&body)
             .get("stream")
             .is_some_and(|v| v.as_bool() == Some(true) || truthy(v));
@@ -212,12 +153,12 @@ pub async fn completions(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     original: OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
-        Ok(body) => match read_body(&headers, body, limit.0) {
+        Ok(body) => match request_body::read(&mut headers, body, limit.0) {
             Ok(body) => body,
             Err(response) => return *response,
         },
@@ -478,12 +419,12 @@ pub async fn responses(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     original: OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
-        Ok(body) => match read_body(&headers, body, limit.0) {
+        Ok(body) => match request_body::read(&mut headers, body, limit.0) {
             Ok(body) => body,
             Err(response) => return *response,
         },
@@ -1100,12 +1041,12 @@ pub async fn compact(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     original: OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
-        Ok(body) => match read_body(&headers, body, limit.0) {
+        Ok(body) => match request_body::read(&mut headers, body, limit.0) {
             Ok(body) => body,
             Err(response) => return *response,
         },

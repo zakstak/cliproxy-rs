@@ -25,6 +25,7 @@ struct Seen {
     authorization: String,
     beta: String,
     accept_encoding: String,
+    content_encoding: String,
     client_key_leaked: bool,
     body: Bytes,
 }
@@ -46,6 +47,7 @@ async fn upstream(State(log): State<Log>, req: Request) -> Response {
         authorization: header("authorization"),
         beta: header("anthropic-beta"),
         accept_encoding: header("accept-encoding"),
+        content_encoding: header("content-encoding"),
         client_key_leaked: parts.headers.values().any(|v| v.as_bytes() == b"client-key-1"),
         body: body.clone(),
     });
@@ -290,6 +292,96 @@ data: {"type":"error","error":{"type":"api_error","message":"unexpected EOF"#
     );
     let health = client.get(format!("{proxy}/healthz")).send().await.unwrap();
     assert_eq!(health.text().await.unwrap(), r#"{"status":"ok"}"#);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A `gzip` or `x-gzip` request body (Go 6e7a1b29, issue #238) reaches Claude exactly as
+/// the same body sent plain would: Messages buffered and streamed, and count_tokens. The
+/// OpenAI routes are covered by `gateway_codex_native_request`. The upstream never sees the
+/// client's `Content-Encoding`. A body that neither decodes nor is JSON gets 400 and
+/// nothing is sent.
+#[tokio::test]
+async fn compressed_request_bodies_reach_claude_as_their_plain_form() {
+    use std::io::Write as _;
+    let gzip = |data: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
+    let log: Log = Arc::default();
+    let upstream_url = serve(axum::Router::new().fallback(upstream).with_state(log.clone())).await;
+    let dir = auth_dir(
+        "encoded",
+        &[(
+            "claude-a.json",
+            r#"{"type":"claude","access_token":"tok-A","email":"a@example.com"}"#,
+        )],
+    );
+    let proxy = proxy(&dir, &upstream_url).await;
+    let client = wreq::Client::new();
+    let send = |path: &str, encoding: Option<&str>, body: Vec<u8>| {
+        let mut request = client
+            .post(format!("{proxy}{path}"))
+            .header("x-api-key", "client-key-1")
+            .header("content-type", "application/json");
+        if let Some(encoding) = encoding {
+            request = request.header("content-encoding", encoding);
+        }
+        request.body(body).send()
+    };
+    let pop = || log.lock().unwrap().pop();
+    let messages =
+        r#"{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"héllo 1.50 é"}]}"#;
+    let streamed = r#"{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    // (path, body, upstream request expected)
+    let cases = [
+        ("/v1/messages", messages, true),
+        ("/v1/messages", streamed, true),
+        // Whether count_tokens reaches the upstream is the plain request's business;
+        // the compressed one must do the same.
+        ("/v1/messages/count_tokens", messages, false),
+    ];
+    for (path, body, upstream) in cases {
+        let plain = send(path, None, body.as_bytes().to_vec()).await.unwrap();
+        let plain_status = plain.status().as_u16();
+        let plain_answer = plain.text().await.unwrap();
+        assert_eq!(plain_status, 200, "{path}: {plain_answer}");
+        let expected = pop();
+        assert!(!upstream || expected.is_some(), "{path}: one upstream request");
+        for encoding in ["gzip", "x-gzip", "identity, gzip"] {
+            let res = send(path, Some(encoding), gzip(body.as_bytes())).await.unwrap();
+            assert_eq!(res.status().as_u16(), plain_status, "{path} {encoding}");
+            let answer = res.text().await.unwrap();
+            assert_eq!(answer, plain_answer, "{path} {encoding}");
+            let seen = pop();
+            assert_eq!(seen.is_some(), expected.is_some(), "{path} {encoding}");
+            if let (Some(seen), Some(expected)) = (seen, &expected) {
+                assert_eq!(seen.uri, expected.uri, "{path} {encoding}");
+                assert_eq!(seen.body, expected.body, "{path} {encoding}: the plain request's bytes");
+                assert_eq!(
+                    seen.content_encoding, "",
+                    "{path} {encoding}: no client coding upstream"
+                );
+                assert!(expected.content_encoding.is_empty());
+                assert!(!seen.client_key_leaked);
+            }
+        }
+    }
+    // Neither decodable nor JSON: refused before any upstream request.
+    for (encoding, body) in [
+        ("gzip", b"\x1f\x8b not gzip".to_vec()),
+        ("br", gzip(messages.as_bytes())),
+    ] {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let res = send(path, Some(encoding), body.clone()).await.unwrap();
+            assert_eq!(res.status().as_u16(), 400, "{path} {encoding}");
+            let error: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error", "{path} {encoding}");
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("Invalid request: "), "{path} {encoding}: {message}");
+        }
+    }
+    assert!(log.lock().unwrap().is_empty(), "refused bodies never reach upstream");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -839,7 +931,7 @@ async fn claude_cache_telemetry_is_final_content_free_and_observational() {
                 let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap();
                 log.lock().unwrap().push(Seen {
                     uri: String::new(), authorization: String::new(), beta: String::new(),
-                    accept_encoding: String::new(), client_key_leaked: false, body: body.clone(),
+                    accept_encoding: String::new(), content_encoding: String::new(), client_key_leaked: false, body: body.clone(),
                 });
                 if serde_json::from_slice::<serde_json::Value>(&body).unwrap()["stream"] == true {
                     let sse = format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{REPLY}}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":7}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n");

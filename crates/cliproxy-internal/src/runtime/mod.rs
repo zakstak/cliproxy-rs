@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::config::credentials::{AuthFile, Unsettled};
 use crate::credential::{Credential, MetadataPatch, Source};
-use crate::execution::{ExecError, ExecStream, FailureScope};
+use crate::execution::{ExecError, ExecStream, FailureScope, RenewalRejection};
 use crate::providers::{Executors, Readiness};
 use crate::text::GoStr;
 use bytes::Bytes;
@@ -555,6 +555,25 @@ impl Runtime {
                     "credential removed or disabled during preparation",
                 )
             })?;
+        // A terminal Claude renewal rejection is tied to its refresh token. Do not send
+        // the grant again, even for management refresh or a subsequent upstream 401.
+        if let Some(reason) = self.store.claude_renewal(&current) {
+            if reason == RenewalRejection::RefreshTokenExpired
+                && refused.is_some_and(|old| active_tokens_changed(old, &current))
+                && !self.store.tokens_rejected(&current)
+            {
+                return Ok(current);
+            }
+            if let Some(refused) = refused
+                && reason == RenewalRejection::RefreshTokenExpired
+            {
+                self.store.reject_refused(refused, registered.registration, true);
+            }
+            if !management && failed.is_none() && !self.store.tokens_rejected(&current) {
+                return Ok(current);
+            }
+            return Err(claude_renewal_error(reason));
+        }
         // Go `refreshAuthForRequestAtEpoch` under its refresh lock: tokens refused for good
         // are not refreshed again, except by a management refresh.
         if !management && self.store.tokens_rejected(&current) {
@@ -617,12 +636,37 @@ impl Runtime {
             None => self.executors.prepare(&view, cfg).await,
         };
         // Still under the preparation lock, so a refresh queued behind this one sees it.
-        let patch = prepared.inspect_err(|e| {
-            if let Some(refused) = &refused {
-                let terminal = crate::runtime::classify::is_invalid_grant(e.status, &String::from_utf8_lossy(&e.body));
-                self.store.reject_refused(refused, registered.registration, terminal);
+        let patch = match prepared {
+            Ok(patch) => patch,
+            Err(error) => {
+                if let Some(refused) = &refused {
+                    let terminal = error.renewal_rejection == Some(RenewalRejection::RefreshTokenExpired)
+                        || crate::runtime::classify::is_invalid_grant(
+                            error.status,
+                            &String::from_utf8_lossy(&error.body),
+                        );
+                    self.store.reject_refused(refused, registered.registration, terminal);
+                }
+                if let Some(reason) = error.renewal_rejection
+                    && current.provider == "claude"
+                    && self.store.note_claude_renewal(&current, registered, reason)
+                    && reason == RenewalRejection::AccountOnHold
+                {
+                    let store = self.store.clone();
+                    // The hold is already effective in memory. Keep the preparation lock
+                    // through the durable disable, even if the caller is cancelled.
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        store.persist_claude_hold(&current, registered)
+                    })
+                    .await;
+                    if !matches!(outcome, Ok(Ok(()))) {
+                        tracing::warn!("could not persist Claude account hold; credential remains blocked in memory");
+                    }
+                }
+                return Err(error);
             }
-        })?;
+        };
         let store = self.store.clone();
         let fence = RefreshFence { registered };
         let committed = tokio::task::spawn_blocking({
@@ -677,6 +721,10 @@ impl Runtime {
                 // the upstream refused is still current. The credential is neither
                 // selected nor refreshed again until its tokens change. Preparation
                 // recorded that, or refused because another 401 had.
+                if error.renewal_rejection.is_some() {
+                    warn_refresh_failed(credential, " after an upstream 401", &error, None);
+                    return None;
+                }
                 if self.store.tokens_rejected(credential) {
                     if error.status == 401 && error.body.starts_with(b"credential tokens were refused") {
                         return None;
@@ -811,6 +859,9 @@ async fn refresh_loop(weak: std::sync::Weak<Runtime>) {
             // Go `shouldRefresh`: tokens refused for good wait for new ones.
             let refused = rt.store.rejected_ids(&snapshot);
             for original in snapshot.iter().filter(|c| !refused.contains(&c.id)) {
+                if rt.store.claude_renewal(original).is_some() {
+                    continue;
+                }
                 // Scheduled on what can still renew: a refresh token refused for good is
                 // never due, so a partition left without one stops here, at any time.
                 let renewable = rt.store.renewable(original);
@@ -1004,8 +1055,13 @@ async fn run_refresh_job(
     let ineffective = result.is_ok() && rt.readiness(&rt.store.renewable(&current), &cfg) != Readiness::Ready;
     let now = Instant::now();
     let retry = reservation.end(|state| {
-        state.finish(&current, result.as_ref().err(), ineffective, now);
-        state.retry_at(&current)
+        if result.as_ref().is_err_and(|e| e.renewal_rejection.is_some()) {
+            state.release(&current.id);
+            None
+        } else {
+            state.finish(&current, result.as_ref().err(), ineffective, now);
+            state.retry_at(&current)
+        }
     });
     match &result {
         Err(error) => {
@@ -1087,8 +1143,10 @@ const REFRESH_LOOP_RESTART: Duration = Duration::from_secs(if cfg!(test) { 0 } e
 /// and token endpoint bodies never reach the error text.
 fn warn_refresh_failed(c: &Credential, trigger: &str, error: &ExecError, next: Option<Duration>) {
     let text = crate::runtime::sanitize::summary(&String::from_utf8_lossy(&error.body));
-    let next = match next {
-        Some(after) if !after.is_zero() => format!("next attempt in {}s", ceil_secs(after)),
+    let next = match (error.renewal_rejection, next) {
+        (Some(RenewalRejection::RefreshTokenExpired), _) => "sign in again; renewal stopped".to_owned(),
+        (Some(RenewalRejection::AccountOnHold), _) => "account restricted; renewal stopped".to_owned(),
+        (None, Some(after)) if !after.is_zero() => format!("next attempt in {}s", ceil_secs(after)),
         _ => "next attempt when it is next due".to_owned(),
     };
     tracing::warn!(
@@ -1542,6 +1600,9 @@ pub(crate) struct Rejections {
 }
 
 pub struct CredentialStore {
+    /// Serializes direct management/watcher disk operations with account-hold writes.
+    /// Take before moving into the credential writer or reload gate.
+    pub(crate) management_disk: Arc<Mutex<()>>,
     inner: RwLock<Inner>,
     policy: RwLock<Arc<Policy>>,
     scheduler: Mutex<Scheduler>,
@@ -1682,6 +1743,7 @@ impl CredentialStore {
         let registrations = crate::runtime::registrations::Registrations::default();
         crate::runtime::registrations::register(&registrations, &[], &inner.creds);
         Arc::new(Self {
+            management_disk: Arc::default(),
             inner: RwLock::new(inner),
             policy: RwLock::new(Arc::new(Policy::default())),
             scheduler: Mutex::default(),
@@ -2172,6 +2234,109 @@ impl CredentialStore {
             .unwrap_or_else(PoisonError::into_inner)
             .reject_tokens(current.clone());
         true
+    }
+
+    /// Records a terminal renewal only for the registration and token set that
+    /// actually made the exchange. Never inherit a stale failure on a new login.
+    fn note_claude_renewal(
+        &self,
+        original: &Credential,
+        registered: crate::runtime::registrations::Registered,
+        reason: RenewalRejection,
+    ) -> bool {
+        let inner = self.read();
+        let Some(current) = inner.creds.iter().find(|c| c.id == original.id) else {
+            return false;
+        };
+        let now = self.registered(&current.id);
+        if current.disabled
+            || now.registration != registered.registration
+            || now.credential_version != registered.credential_version
+            || credentials_changed(original, current)
+        {
+            return false;
+        }
+        self.scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note_claude_renewal(current.clone(), reason);
+        true
+    }
+
+    pub(crate) fn claude_renewal(&self, c: &Credential) -> Option<RenewalRejection> {
+        if c.provider == "claude" && c.disabled && c.str("disabled_reason") == Some("account_on_hold") {
+            return Some(RenewalRejection::AccountOnHold);
+        }
+        self.scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .claude_renewal(c)
+    }
+
+    /// The file carries only the fixed restriction code, never the OAuth error body.
+    /// The registration fence prevents a late failure from disabling a new login.
+    fn persist_claude_hold(
+        &self,
+        original: &Credential,
+        registered: crate::runtime::registrations::Registered,
+    ) -> Result<(), PatchError> {
+        // A managed login, upload or deletion uses this same lock, including its
+        // raw file write before the watcher publishes the new credential.
+        let _disk = self.management_disk.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut patch = MetadataPatch::default();
+        patch.set.insert("disabled".into(), true.into());
+        patch
+            .set
+            .insert("disabled_reason".into(), RenewalRejection::AccountOnHold.code().into());
+        loop {
+            let (current, now) = self.get_registered(&original.id).ok_or(PatchError::NotFound)?;
+            if current.disabled
+                || now.registration != registered.registration
+                || now.credential_version != registered.credential_version
+                || credentials_changed(original, &current)
+            {
+                return Ok(());
+            }
+            let Source::File(path) = &current.source else {
+                return Err(PatchError::ConfigBacked);
+            };
+            let disk = std::fs::read(path).map_err(|e| PatchError::Io(e.to_string()))?;
+            let held = sha256(&disk);
+            // A login may have written the file before the watcher publishes it.
+            // Do not overwrite those bytes with the old credential.
+            let disk_matches = match self.provenance(&current.id).filter(|p| p.revision == current.revision) {
+                Some(provenance) => provenance.sha256 == held,
+                None => serde_json::from_slice::<Map<String, Value>>(&disk).is_ok_and(|m| m == current.metadata),
+            };
+            if !disk_matches {
+                return Err(PatchError::Io(
+                    "auth file changed before account hold could be saved".into(),
+                ));
+            }
+            let mut next = Credential::clone(&current);
+            patch.apply(&mut next.metadata);
+            next.refresh_derived();
+            let mut bytes = serde_json::to_vec(&next.metadata).map_err(|e| PatchError::Io(e.to_string()))?;
+            bytes.push(b'\n');
+            let commit = Commit {
+                bytes,
+                write: true,
+                disk: Some(Some(held)),
+                doc: None,
+            };
+            // The revision check also fences a removed and re-imported registration.
+            match self.commit_file_backed(&current.id, current.revision, commit, Some(next)) {
+                Err(PatchError::Stale { current: revision }) if revision != current.revision => continue,
+                Ok(()) => {
+                    self.scheduler
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear_claude_hold(&current);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The refresh tokens of `c` refused for good that it still holds.
@@ -4037,6 +4202,16 @@ fn effective_access_token(c: &Credential) -> &str {
         return crate::providers::codex_siwc::access_token(c);
     }
     c.str("access_token").map_or("", str::trim)
+}
+
+fn claude_renewal_error(reason: RenewalRejection) -> ExecError {
+    let mut error = ExecError::local(
+        400,
+        FailureScope::Credential,
+        format!("Claude OAuth acquisition failed: {}", reason.code()),
+    );
+    error.renewal_rejection = Some(reason);
+    error
 }
 
 fn refresh_candidate(c: &Credential) -> bool {
@@ -7717,6 +7892,211 @@ pub(crate) mod tests {
         serde_json::json!({"type": "claude", "access_token": access, "refresh_token": "fake-rt-1",
             "expired": (chrono::Utc::now() + expires_in).to_rfc3339(), "disabled": disabled,
             "account_uuid": "acct-fake", "claude_device_ids": ["b".repeat(64)]})
+    }
+
+    #[tokio::test]
+    async fn explicit_claude_refresh_expiry_stops_renewal_but_preserves_valid_access() {
+        let name = "claude-expired-renewal";
+        let id = format!("{name}.json");
+        let (rt, dir, calls) = claude_refusing(
+            name,
+            claude_file("sk-ant-oat-old-fake", chrono::Duration::hours(1), false),
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#,
+            ),
+        )
+        .await;
+        let cfg = rt.config();
+        let c = rt.store.get(&id).unwrap();
+        let registered = rt.store.registered(&id);
+        let error = rt.prepare_credential(&id, &cfg, None).await.unwrap_err();
+        assert_eq!(error.renewal_rejection, Some(RenewalRejection::RefreshTokenExpired));
+        assert_eq!(rt.store.claude_renewal(&c), Some(RenewalRejection::RefreshTokenExpired));
+        assert!(!rt.store.tokens_rejected(&c));
+        let selection = || Selection {
+            provider: "claude".into(),
+            ..Selection::default()
+        };
+        assert!(rt.store.select(selection()).is_some());
+        assert!(rt.prepare_credential(&id, &cfg, None).await.is_ok());
+        assert!(rt.refresh_credential(&id).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Unknown or differently encoded expiry does not reject a usable access token.
+        for alias in [None, Some("2099-01-01T00:00:00Z")] {
+            let mut next = Credential::clone(&c);
+            next.metadata.insert("expired".into(), "unparseable".into());
+            if let Some(alias) = alias {
+                next.metadata.insert("expires_at".into(), alias.into());
+            }
+            rt.store.reconcile(vec![next]);
+            assert!(rt.store.select(selection()).is_some());
+        }
+        // Confirmed expiration, including a supported alternate metadata field,
+        // changes eligibility without forgetting the dead grant.
+        let mut next = Credential::clone(&c);
+        next.metadata.remove("expired");
+        next.metadata.insert("expires_at".into(), "2000-01-01T00:00:00Z".into());
+        rt.store.reconcile(vec![next]);
+        assert!(rt.store.select(selection()).is_none());
+        assert!(rt.refresh_credential(&id).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A new token set has no inherited refusal, even if a late result tries to
+        // report the old one.
+        let mut new = Credential::clone(&c);
+        new.metadata.insert("access_token".into(), "sk-ant-oat-new-fake".into());
+        new.metadata.insert("refresh_token".into(), "new-refresh".into());
+        rt.store.reconcile(vec![new]);
+        let current = rt.store.get(&id).unwrap();
+        assert_eq!(rt.store.claude_renewal(&current), None);
+        assert!(
+            !rt.store
+                .note_claude_renewal(&c, registered, RenewalRejection::AccountOnHold)
+        );
+        assert!(rt.store.select(selection()).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_claude_refresh_expiry_then_401_rejects_access_without_resending_grant() {
+        let name = "claude-expired-renewal-401";
+        let id = format!("{name}.json");
+        let (rt, dir, calls) = claude_refusing(
+            name,
+            claude_file("sk-ant-oat-old-fake", chrono::Duration::hours(1), false),
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#,
+            ),
+        )
+        .await;
+        let cfg = rt.config();
+        let c = rt.store.get(&id).unwrap();
+        assert!(rt.prepare_credential(&id, &cfg, None).await.is_err());
+        assert!(!rt.store.tokens_rejected(&c));
+        assert!(rt.refresh_after_unauthorized(&c, &cfg).await.is_none());
+        assert!(rt.store.tokens_rejected(&c));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_account_hold_disables_and_persists_only_the_safe_reason() {
+        let name = "claude-held";
+        let id = format!("{name}.json");
+        let (rt, dir, calls) = claude_refusing(
+            name,
+            claude_file("sk-ant-oat-old-fake", chrono::Duration::hours(1), false),
+            (
+                400,
+                r#"{"error":"invalid_grant","error_uri":"https://claude.ai/restricted?ref=PRIVATE"}"#,
+            ),
+        )
+        .await;
+        let cfg = rt.config();
+        let error = rt.prepare_credential(&id, &cfg, None).await.unwrap_err();
+        assert_eq!(error.renewal_rejection, Some(RenewalRejection::AccountOnHold));
+        let c = rt.store.get(&id).unwrap();
+        assert!(c.disabled);
+        assert_eq!(rt.store.claude_renewal(&c), Some(RenewalRejection::AccountOnHold));
+        assert!(
+            rt.store
+                .select(Selection {
+                    provider: "claude".into(),
+                    ..Selection::default()
+                })
+                .is_none()
+        );
+        let file = std::fs::read_to_string(dir.join(&id)).unwrap();
+        assert!(!file.contains("PRIVATE"));
+        let saved: Value = serde_json::from_str(&file).unwrap();
+        assert_eq!(saved["disabled"], true);
+        assert_eq!(saved["disabled_reason"], "account_on_hold");
+        assert_eq!(saved["refresh_token"], "fake-rt-1");
+        assert_eq!(saved["access_token"], "sk-ant-oat-old-fake");
+        let restarted = CredentialStore::new(crate::config::credentials::from_auth_dir(&cfg));
+        let loaded = restarted.get(&id).unwrap();
+        assert!(loaded.disabled);
+        assert_eq!(restarted.claude_renewal(&loaded), Some(RenewalRejection::AccountOnHold));
+        assert!(rt.refresh_credential(&id).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_hold_and_managed_login_share_the_file_publication_lock() {
+        let name = "claude-held-managed-write";
+        let id = format!("{name}.json");
+        let (rt, dir, _) = claude_refusing(
+            name,
+            claude_file("sk-ant-oat-old-fake", chrono::Duration::hours(1), false),
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"account_on_hold"}"#,
+            ),
+        )
+        .await;
+        let management = crate::gateway::management::Management::new(rt.clone(), dir.join("config.yaml"));
+        let old = rt.store.get(&id).unwrap();
+        let registered = rt.store.registered(&id);
+        assert!(
+            rt.store
+                .note_claude_renewal(&old, registered, RenewalRejection::AccountOnHold)
+        );
+        let (entered, release) = stall_next_write(&dir.join(&id));
+        let store = rt.store.clone();
+        let hold = spawn_bounded(move || store.persist_claude_hold(&old, registered));
+        entered.recv_timeout(BOUND).unwrap();
+        // At this point the hold writer has checked the disk hash and is about to
+        // rename. No managed login/upload/delete may enter its disk section.
+        assert!(matches!(
+            management.disk.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        release.send(()).unwrap();
+        hold.recv_timeout(BOUND).unwrap().unwrap();
+        assert!(rt.store.get(&id).unwrap().disabled);
+        assert!(management.disk.try_lock().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_hold_never_overwrites_an_unloaded_relogin() {
+        let name = "claude-held-file-replaced";
+        let id = format!("{name}.json");
+        let (rt, dir, _) = claude_refusing(
+            name,
+            claude_file("sk-ant-oat-old-fake", chrono::Duration::hours(1), false),
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"account_on_hold"}"#,
+            ),
+        )
+        .await;
+        let old = rt.store.get(&id).unwrap();
+        let registered = rt.store.registered(&id);
+        assert!(
+            rt.store
+                .note_claude_renewal(&old, registered, RenewalRejection::AccountOnHold)
+        );
+        let mut new = claude_file("sk-ant-oat-new-fake", chrono::Duration::hours(8), false);
+        new["refresh_token"] = "new-refresh-token".into();
+        let new_bytes = new.to_string();
+        std::fs::write(dir.join(&id), &new_bytes).unwrap();
+        // The watcher has not published this sign-in yet.
+        assert!(rt.store.persist_claude_hold(&old, registered).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(&id)).unwrap(), new_bytes);
+        assert!(
+            rt.store.tokens_rejected(&old),
+            "failed disk write must not unblock the old account"
+        );
+        rt.store
+            .reconcile(crate::config::credentials::from_auth_dir(&rt.config()));
+        let c = rt.store.get(&id).unwrap();
+        assert!(!c.disabled);
+        assert_eq!(rt.store.claude_renewal(&c), None);
+        assert!(!rt.store.tokens_rejected(&c));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Go `refreshAuthForRequestAtEpoch`: when the refresh after an upstream 401 is

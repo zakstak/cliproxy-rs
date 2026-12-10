@@ -34,6 +34,19 @@ pub const DENY_PROXY: &str = "http://127.0.0.1:9";
 /// Attribute set by [`local`].
 const LOCAL: &str = "cpa_test_local";
 
+/// Attribute set by [`fixture_models`].
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const FIXTURE_MODELS: &str = "cpa_test_fixture_models";
+
+/// Registers `models` from the provider's static catalog for `credential`, besides the
+/// models its catalog section gives it. Historical fixtures keep their bytes when they
+/// name a model the section no longer lists, such as GPT-5.5 on a ChatGPT login (#235).
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_models(mut credential: Credential, models: &[&str]) -> Credential {
+    credential.attributes.insert(FIXTURE_MODELS.into(), models.join(","));
+    credential
+}
+
 /// [`Runtime::new`] whose executor calls cannot leave the machine.
 pub fn runtime(config: Config, credentials: Vec<Credential>, executors: Executors) -> Runtime {
     let rt = Runtime::new(config, credentials, executors);

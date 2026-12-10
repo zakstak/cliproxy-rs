@@ -321,6 +321,11 @@ async fn unmatched_methods_have_no_route_and_matched_routes_require_authenticati
         (wreq::Method::POST, "/v1/models/gpt-5"),
         (wreq::Method::HEAD, "/"),
         (wreq::Method::POST, "/healthz"),
+        // Only Claude Code's HEAD probe is registered on `/api/hello` (#232).
+        (wreq::Method::GET, "/api/hello"),
+        (wreq::Method::POST, "/api/hello"),
+        (wreq::Method::HEAD, "/api/hello/"),
+        (wreq::Method::HEAD, "/api/nothing"),
         (wreq::Method::GET, "/v2/nothing"),
     ] {
         let res = client
@@ -366,6 +371,30 @@ async fn unmatched_methods_have_no_route_and_matched_routes_require_authenticati
             .await
             .unwrap();
         assert_eq!(res.status().as_u16(), 200, "{method} {path}");
+    }
+}
+
+/// Claude Code sends `HEAD /api/hello` to `ANTHROPIC_BASE_URL` when it starts and ignores
+/// the answer. api.anthropic.com answers an empty 200 without asking for a key, so the
+/// proxy does too, with or without a client key (#232). Go v8.0.35 answers 404.
+#[tokio::test]
+async fn claude_code_startup_probe_gets_an_empty_200() {
+    let p = proxy("", Vec::new()).await;
+    let client = wreq::Client::new();
+    for key in [None, Some("Bearer client-key"), Some("Bearer wrong-key")] {
+        let mut request = client.head(format!("{}/api/hello", p.url));
+        if let Some(key) = key {
+            request = request.header("authorization", key);
+        }
+        let res = request.send().await.unwrap();
+        assert_eq!(res.status().as_u16(), 200, "{key:?}");
+        assert!(
+            res.headers().get("content-type").is_none(),
+            "{key:?}: {:?}",
+            res.headers()
+        );
+        assert!(res.headers().get("allow").is_none(), "{key:?}: {:?}", res.headers());
+        assert_eq!(res.text().await.unwrap(), "", "{key:?}");
     }
 }
 

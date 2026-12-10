@@ -9,6 +9,9 @@
 //! images at 720p; `grok-imagine-video-1.5-lite` 1080p for text- and image-to-video by
 //! upscaling 720p, reference images "Not supported". xAI's request has no upscale field.
 //! Native routes forward the client's body as sent apart from the canonical model.
+//!
+//! Form submissions to the compatibility route (issue #250) are here too: their
+//! reference URLs reach the same mock generation endpoint.
 
 use std::sync::{Arc, Mutex};
 
@@ -51,7 +54,8 @@ async fn read_request(conn: &mut TcpStream) -> (String, String, Vec<u8>) {
 }
 
 /// An xAI video upstream: generations answer `{"request_id": "<tag>-job"}`, and a poll
-/// answers `poll` (the job's status payload).
+/// answers `poll` (the job's status payload). Video bindings are process-wide and the
+/// tests run in parallel, so each test needs its own tags.
 async fn upstream(tag: &'static str, poll: Value) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -127,13 +131,18 @@ async fn proxy(upstreams: &[&str]) -> Proxy {
 }
 
 async fn send(addr: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
-    let mut conn = TcpStream::connect(addr).await.unwrap();
     let payload = body.map(Value::to_string).unwrap_or_default();
+    send_typed(addr, method, path, "application/json", payload.as_bytes()).await
+}
+
+async fn send_typed(addr: &str, method: &str, path: &str, content_type: &str, payload: &[u8]) -> (u16, Value) {
+    let mut conn = TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer client-key\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer client-key\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         payload.len()
     );
     conn.write_all(head.as_bytes()).await.unwrap();
+    conn.write_all(payload).await.unwrap();
     let mut out = Vec::new();
     conn.read_to_end(&mut out).await.unwrap();
     let text = String::from_utf8_lossy(&out).into_owned();
@@ -176,7 +185,7 @@ type Case = (&'static str, Value, Result<(&'static str, &'static str), &'static 
 /// (model, resolution); `Err(message)` a 400 that names the documented limit.
 #[tokio::test]
 async fn openai_route_resolutions_follow_each_model() {
-    let (up, seen) = upstream("a", json!({})).await;
+    let (up, seen) = upstream("o", json!({})).await;
     let p = proxy(&[&up]).await;
     let image = json!({"image_url": CAT});
     let references = json!([{"url": CAT}]);
@@ -481,7 +490,7 @@ async fn send_raw(addr: &str, path: &str, payload: &str) -> u16 {
 /// `reference_images` all pass unchanged, on every native path and vendor prefix.
 #[tokio::test]
 async fn native_routes_forward_bodies_byte_for_byte() {
-    let (up, seen) = upstream("b", json!({})).await;
+    let (up, seen) = upstream("y", json!({})).await;
     let p = proxy(&[&up]).await;
     let models = [
         ("grok-imagine-video-1.5-lite", "grok-imagine-video-1.5-lite"),
@@ -531,4 +540,60 @@ async fn compatibility_route_still_builds_url_references() {
     let (status, out) = send(&p.addr, "POST", "/openai/v1/videos", Some(&references)).await;
     assert_eq!(status, 200, "{out}");
     assert_eq!(last_sent(&seen)["reference_images"], json!([{"url": CAT}]));
+}
+
+/// Form submissions to `/openai/v1/videos` (issue #250): repeated multipart fields, the
+/// `[]` spelling, and a urlencoded comma list with a data URL and a CDN URL that contain
+/// commas all reach xAI as `reference_images`, whole and in the order sent. A single
+/// comma-separated value of plain URLs is split as before.
+#[tokio::test]
+async fn form_reference_urls_reach_xai_whole_and_in_order() {
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    const SVG: &str = "data:image/svg+xml,<svg>a,b</svg>";
+    const CDN: &str = "https://cdn.example.invalid/cdn-cgi/image/w=800,q=80/a.png";
+    const B: &str = "https://example.invalid/b.png";
+    let (up, seen) = upstream("f", json!({})).await;
+    let p = proxy(&[&up]).await;
+
+    let mut multipart = String::new();
+    for (name, value) in [
+        ("model", "grok-imagine-video"),
+        ("prompt", "a cat"),
+        ("reference_image_urls", CAT),
+        ("reference_image_urls", SVG),
+        ("reference_image_urls[]", PNG),
+    ] {
+        multipart.push_str(&format!(
+            "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        ));
+    }
+    multipart.push_str("--XBOUNDARY--\r\n");
+    let urlencoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("model", "grok-imagine-video")
+        .append_pair("prompt", "a cat")
+        .append_pair("reference_image_urls", &format!("{PNG},{CDN}, {B}"))
+        .finish();
+    let single = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("model", "grok-imagine-video")
+        .append_pair("prompt", "a cat")
+        .append_pair("reference_image_urls", &format!("{CAT}, {B}"))
+        .finish();
+    let cases = [
+        (
+            "multipart/form-data; boundary=XBOUNDARY",
+            multipart,
+            vec![CAT, SVG, PNG],
+        ),
+        ("application/x-www-form-urlencoded", urlencoded, vec![PNG, CDN, B]),
+        ("application/x-www-form-urlencoded", single, vec![CAT, B]),
+    ];
+    for (content_type, body, want) in cases {
+        let (status, out) = send_typed(&p.addr, "POST", "/openai/v1/videos", content_type, body.as_bytes()).await;
+        assert_eq!(status, 200, "{body}: {out}");
+        let sent = last_sent(&seen);
+        let want: Vec<Value> = want.into_iter().map(|url| json!({"url": url})).collect();
+        assert_eq!(sent["reference_images"], Value::Array(want), "{body}: {sent}");
+        assert_eq!(sent["model"], "grok-imagine-video", "{sent}");
+        assert!(sent.get("image").is_none(), "{sent}");
+    }
 }

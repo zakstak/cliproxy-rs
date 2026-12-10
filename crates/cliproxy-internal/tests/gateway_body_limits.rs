@@ -312,6 +312,73 @@ async fn a_reload_during_a_request_keeps_its_limit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `server.max-request-body-bytes` bounds a compressed body's decoded size on every route
+/// that decodes it (Go 6e7a1b29, issue #238): a gzip body under the limit on the wire
+/// that decodes past it gets 413, and one that decodes to exactly the limit is read.
+#[tokio::test]
+async fn the_configured_limit_bounds_decoded_gzip_bodies() {
+    use std::io::Write as _;
+    let gzip = |data: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
+    let dir = std::env::temp_dir().join(format!("cpa-body-limit-gzip-{}", std::process::id()));
+    let limit = 256;
+    let yaml = format!(
+        "config-version: 8\nserver:\n  max-request-body-bytes: {limit}\naccess:\n  api-keys:\n    - test-key\n"
+    );
+    let (app, _rt) = app(&dir, &yaml);
+    // A JSON body of exactly `len` bytes.
+    let body = |len: usize| {
+        let head = r#"{"model":"gpt-5","messages":[],"input":""#;
+        let pad = len - head.len() - 2;
+        format!(r#"{head}{}"}}"#, "z".repeat(pad))
+    };
+    let routes = [
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/v1/chat/completions",
+        "/v1/responses",
+    ];
+    for route in routes {
+        for encoding in ["gzip", "x-gzip"] {
+            for (len, too_large) in [(limit, false), (limit + 1, true), (4 * limit, true)] {
+                let plain = body(len);
+                assert_eq!(plain.len(), len);
+                let compressed = gzip(plain.as_bytes());
+                assert!(compressed.len() < limit, "the wire size alone passes");
+                let request = axum::http::Request::post(route)
+                    .header("authorization", "Bearer test-key")
+                    .header("content-type", "application/json")
+                    .header("content-encoding", encoding)
+                    .body(Body::from(compressed))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                let case = format!("{route} {encoding} {len}: {text}");
+                if too_large {
+                    assert_eq!(status, 413, "{case}");
+                    let error: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+                    assert_eq!(
+                        error["error"]["message"], "Invalid request: http: request body too large",
+                        "{case}"
+                    );
+                } else {
+                    // Decoded and read: the request fails later, at the model lookup
+                    // (no credentials), never at the limit.
+                    assert_ne!(status, 413, "{case}");
+                    assert!(!text.contains("too large"), "{case}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A v8 config write checks its `If-Match` before it reads the body: a stale write
 /// fails at once, even while the body is still arriving.
 #[tokio::test]

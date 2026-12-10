@@ -22,7 +22,7 @@ use chrono::{DateTime, Local, SecondsFormat};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::gateway::management::Management;
-use crate::gateway::observability::{RequestId, hide_key, mask_query};
+use crate::gateway::observability::{RequestId, hide_key, mask_query, mask_upstream_query, redact_upstream_query};
 use crate::runtime::Runtime;
 
 const SMALL_BODY: u64 = 1 << 20;
@@ -633,7 +633,7 @@ impl RequestLog {
                     if info.url.is_empty() {
                         String::from("<unknown>")
                     } else {
-                        logged_url(info.url)
+                        logged_url(&sent.scrub_str(info.url))
                     }
                 )
                 .unwrap();
@@ -697,7 +697,7 @@ impl RequestLog {
                 if record.upstream.error {
                     part.push(b'\n');
                 }
-                writeln!(part, "Error: {error}").unwrap();
+                writeln!(part, "Error: {}", logged_text(&sent.scrub_str(error))).unwrap();
                 record.api_response.append(&record.state.dir, &sent.scrub(&part));
                 record.upstream.error = true;
             }
@@ -733,7 +733,7 @@ impl RequestLog {
             WebsocketRequest(info) => {
                 let mut part = websocket_event("api.websocket.request");
                 if !info.url.is_empty() {
-                    writeln!(part, "Upstream URL: {}", logged_url(info.url)).unwrap();
+                    writeln!(part, "Upstream URL: {}", logged_url(&sent.scrub_str(info.url))).unwrap();
                 }
                 upstream_auth(&mut part, &info);
                 part.extend_from_slice(b"Headers:\n");
@@ -769,7 +769,7 @@ impl RequestLog {
                 if !stage.is_empty() {
                     writeln!(part, "Stage: {stage}").unwrap();
                 }
-                writeln!(part, "Error: {error}").unwrap();
+                writeln!(part, "Error: {}", logged_text(&sent.scrub_str(error))).unwrap();
                 if let Some(cause) = cause.filter(|c| !c.trim().is_empty()) {
                     writeln!(part, "Cause: {}", logged_cause(cause)).unwrap();
                 }
@@ -1531,20 +1531,34 @@ fn cookie(name: &str) -> bool {
 }
 
 /// Deliberate difference: Go prints upstream URLs unchanged, and a configured
-/// base-url can carry credentials. The logged copy replaces any userinfo and
-/// masks sensitive query values the way the downstream URL is masked; the
+/// base-url can carry credentials. The logged copy replaces any userinfo, also in a
+/// scheme-relative `//` URL, and masks sensitive query values the way the downstream
+/// URL is masked, with the wider upstream names of [`mask_upstream_query`]; the
 /// request itself still goes to the URL as configured.
 fn logged_url(url: &str) -> String {
+    logged_url_by(url, mask_upstream_query)
+}
+
+/// [`logged_url`] with `mask` for the query.
+fn logged_url_by(url: &str, mask: fn(&str) -> String) -> String {
     let mut out = String::new();
     let mut rest = url;
-    if let Some(i) = url.find("://")
-        && i > 0
-        && url[..i]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        out.push_str(&url[..i + 3]);
-        rest = &url[i + 3..];
+    // The authority starts after `scheme://`, or after a scheme-relative `//`.
+    let authority_start = if url.starts_with("//") {
+        Some(2)
+    } else {
+        url.find("://")
+            .filter(|&i| {
+                i > 0
+                    && url[..i]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            })
+            .map(|i| i + 3)
+    };
+    if let Some(start) = authority_start {
+        out.push_str(&url[..start]);
+        rest = &url[start..];
         // Look for '@' up to the first '/', even past a '?' or '#': a
         // password with those characters unescaped still counts as userinfo,
         // and dropping too much is safer than printing a secret.
@@ -1560,11 +1574,62 @@ fn logged_url(url: &str) -> String {
         Some((base, query)) => {
             out.push_str(base);
             out.push('?');
-            out.push_str(&mask_query(query));
+            out.push_str(&mask(query));
         }
         None => out.push_str(rest),
     }
     out.push_str(fragment);
+    out
+}
+
+/// The text of an upstream `Error:` line, with every URL in it masked like
+/// [`logged_url`], except that a sensitive query value becomes `<redacted>` whole
+/// ([`redact_upstream_query`]): error texts can quote the upstream URL, query key
+/// included. A URL
+/// starts at its scheme before `://`, or at a `//` that starts a word (a
+/// scheme-relative URL), and runs to the next whitespace, quote, angle bracket or
+/// backtick, so punctuation after the URL is masked with it. A span that
+/// holds a second `//` after its authority (another URL glued to it) is replaced whole.
+/// The caller scrubs the values the request carried first, since masking would
+/// otherwise leave pieces of them that the scrub no longer recognises. Walks the text
+/// once.
+fn logged_text(text: &str) -> String {
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("//") {
+        let before = rest[..i].chars().next_back();
+        let start = if before == Some(':') {
+            // The scheme ends at the `:`; it starts after the last non-scheme character.
+            rest[..i - 1]
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !scheme_char(c))
+                .map_or(0, |(j, c)| j + c.len_utf8())
+        } else if before.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '<' | '`' | '=')) {
+            i
+        } else {
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+            continue;
+        };
+        let after = i + 2;
+        let end = rest[after..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
+            .map_or(rest.len(), |j| after + j);
+        out.push_str(&rest[..start]);
+        let masked = logged_url_by(&rest[start..end], redact_upstream_query);
+        // Another URL glued to this one (`https://a/x,https://b/y?token=t`) was not
+        // masked as a URL of its own, so the whole span goes.
+        let head = masked.find("//").map_or(masked.len(), |j| j + 2);
+        if masked[head..].contains("//") {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(&masked);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1943,7 +2008,9 @@ fn unique_file(dir: &Path, filename: &str) -> io::Result<File> {
         };
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+        // Deliberate difference: Go creates request logs 0644. They hold prompts and
+        // responses, so only the owner may read them, like the spool files above.
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         match options.open(dir.join(name)) {
             Ok(file) => return Ok(file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -2064,7 +2131,9 @@ async fn decode_body(
                 decoder.multiple_members(true);
                 Box::pin(decoder)
             }
-            "gzip" if !request => {
+            // Requests and responses; only a request may use the `x-gzip` alias, as the
+            // handler's decoder accepts it (a response allows the exact list above).
+            "gzip" | "x-gzip" => {
                 let mut decoder = GzipDecoder::new(body.as_slice());
                 decoder.multiple_members(true);
                 Box::pin(decoder)
@@ -2726,6 +2795,10 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"original");
         let second = dir.join("error-v1-responses-2026-10-03T040506_1-a1b2c3d4.log");
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        for log in [dir.join(name), second.clone()] {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&log).unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600, "{}", log.display());
+        }
         File::options()
             .write(true)
             .open(&second)
@@ -2815,6 +2888,59 @@ mod tests {
             );
             let name = first[0].file_name().unwrap().to_string_lossy().into_owned();
             assert_eq!(name.starts_with("error-"), !enabled, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Claude Code's start-up `HEAD /api/hello` (#232) is a routed 200: it writes no forced
+    /// error log with `request-log` off and an ordinary request log with it on, like any
+    /// other answered request.
+    #[tokio::test]
+    async fn claude_code_hello_probe_is_logged_as_a_success() {
+        for enabled in [false, true] {
+            let dir = scratch();
+            let state = management(&dir, enabled, false);
+            let mut app = router(
+                &state,
+                crate::gateway::app(state.rt.clone(), crate::gateway::management::router(state.clone())),
+            );
+            let response = app
+                .call(
+                    HttpRequest::builder()
+                        .method("HEAD")
+                        .uri("/api/hello")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "enabled={enabled}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(body.is_empty(), "enabled={enabled}: {body:?}");
+            // Control: a routed refusal after the probe shows that capture ran.
+            assert_eq!(
+                send(&mut app, "POST", "/v1beta/models/m:generateContent").await,
+                StatusCode::GONE
+            );
+            settle().await;
+            let mut names = logs(&dir)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            if enabled {
+                assert_eq!(names.len(), 2, "{names:?}");
+                assert!(names[0].starts_with("api-hello-"), "{names:?}");
+                assert!(names[1].starts_with("v1beta-models-m-generateContent-"), "{names:?}");
+                let probe = std::fs::read_to_string(dir.join(&names[0])).unwrap();
+                assert!(probe.contains("Status: 200\n"), "{probe}");
+            } else {
+                assert_eq!(names.len(), 1, "{names:?}");
+                assert!(
+                    names[0].starts_with("error-v1beta-models-m-generateContent-"),
+                    "{names:?}"
+                );
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -3230,15 +3356,53 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The log's copy of a gzip request body is decoded like the handler's (Go 6e7a1b29),
+    /// and stops at the request's configured limit.
     #[tokio::test]
-    async fn undecodable_sdp_bodies_never_reach_the_log_raw() {
+    async fn gzip_request_logs_decode_within_the_configured_limit() {
         use async_compression::tokio::bufread::GzipEncoder;
         let dir = scratch();
-        let sdp = b"v=0\r\na=ice-ufrag:SECRETUFRAG\r\na=ice-pwd:SECRETPASSWORD0123456789\r\n".repeat(64);
+        let text = sample_text(64 << 10);
         let mut gzip = Vec::new();
-        GzipEncoder::new(sdp.as_slice()).read_to_end(&mut gzip).await.unwrap();
-        // gzip is never decoded for a captured request; the 16 MiB window is refused.
-        for (encoding, body) in [("gzip", gzip), ("zstd", zstd_frame(&sdp, 24, false))] {
+        GzipEncoder::new(text.as_slice()).read_to_end(&mut gzip).await.unwrap();
+        for encoding in ["gzip", "x-gzip", "identity, GZIP"] {
+            let (forwarded, log) = logged_post(&dir, true, encoding, gzip.clone(), None, false).await;
+            assert_eq!(forwarded, gzip, "{encoding}: the handler reads the bytes as sent");
+            assert!(find(&log, &text), "{encoding}: decoded in the log");
+            assert!(!find(&log, b"[DECOMPRESSED REQUEST BODY TRUNCATED]"), "{encoding}");
+        }
+        let limit = 16u64 << 10;
+        for enabled in [false, true] {
+            let (forwarded, log) = logged_post(&dir, enabled, "gzip", gzip.clone(), Some(limit), false).await;
+            assert_eq!(forwarded, gzip);
+            assert!(
+                find(&log, &text[..limit as usize]),
+                "enabled={enabled}: the permitted prefix"
+            );
+            assert!(
+                !find(&log, &text[..limit as usize + 1]),
+                "enabled={enabled}: nothing past it"
+            );
+            assert!(
+                find(&log, b"[DECOMPRESSED REQUEST BODY TRUNCATED]"),
+                "enabled={enabled}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn undecodable_sdp_bodies_never_reach_the_log_raw() {
+        use async_compression::tokio::bufread::BrotliEncoder;
+        let dir = scratch();
+        let sdp = b"v=0\r\na=ice-ufrag:SECRETUFRAG\r\na=ice-pwd:SECRETPASSWORD0123456789\r\n".repeat(64);
+        let mut brotli = Vec::new();
+        BrotliEncoder::new(sdp.as_slice())
+            .read_to_end(&mut brotli)
+            .await
+            .unwrap();
+        // br is never decoded for a captured request; the 16 MiB window is refused.
+        for (encoding, body) in [("br", brotli), ("zstd", zstd_frame(&sdp, 24, false))] {
             for enabled in [false, true] {
                 let (forwarded, log) = logged_post(&dir, enabled, encoding, body.clone(), None, true).await;
                 assert_eq!(forwarded, body);
@@ -3259,7 +3423,7 @@ mod tests {
         let mut gzip = Vec::new();
         GzipEncoder::new(sdp.as_slice()).read_to_end(&mut gzip).await.unwrap();
         let cases = [
-            vec![HeaderValue::from_static("identity"), HeaderValue::from_static("gzip")],
+            vec![HeaderValue::from_static("gzip"), HeaderValue::from_static("br")],
             vec![HeaderValue::from_bytes(b"gzip\xff").unwrap()],
             vec![
                 HeaderValue::from_static("identity"),
@@ -3282,15 +3446,26 @@ mod tests {
             }
         }
         // A valid repeated list is decoded in reverse field order, then redacted.
-        let zstd = zstd_frame(&sdp, 20, false);
-        let encodings = [HeaderValue::from_static("identity"), HeaderValue::from_static("zstd")];
-        for enabled in [false, true] {
-            let (forwarded, log) =
-                logged_post_headers(&dir, enabled, &encodings, zstd.clone(), None, true, enabled).await;
-            assert_eq!(forwarded, zstd);
-            assert!(!find(&log, b"SECRET"));
-            assert!(!find(&log, b"[REQUEST BODY OMITTED"), "supported coding decoded");
-            assert!(find(&log, b"v=0"));
+        let zstd_gzip = zstd_frame(&gzip, 20, false);
+        let valid = [
+            (["identity", "zstd"], zstd_frame(&sdp, 20, false)),
+            (["identity", "gzip"], gzip.clone()),
+            (["identity", "x-gzip"], gzip.clone()),
+            (["gzip", "zstd"], zstd_gzip),
+        ];
+        for (names, body) in valid {
+            let encodings = names.map(HeaderValue::from_static);
+            for enabled in [false, true] {
+                let (forwarded, log) =
+                    logged_post_headers(&dir, enabled, &encodings, body.clone(), None, true, enabled).await;
+                assert_eq!(forwarded, body, "{names:?}");
+                assert!(!find(&log, b"SECRET"), "{names:?} enabled={enabled}");
+                assert!(
+                    !find(&log, b"[REQUEST BODY OMITTED"),
+                    "{names:?} enabled={enabled}: supported coding decoded"
+                );
+                assert!(find(&log, b"v=0"), "{names:?} enabled={enabled}");
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3824,6 +3999,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(content.trim_ascii_end().ends_with(b"\ndone"), "no complete log");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&logs(&dir)[0]).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600, "request logs are owner-only");
         drop(app);
         drop(state);
         // A spool removes its file when dropped, after its section was copied into the
@@ -4017,11 +4194,46 @@ mod tests {
                 &[],
                 b"",
             )));
+            // A scheme-relative base-url is captured before the transport refuses it.
+            sink.record(Request(upstream_request("//carol:pw3-h1dden@relay.example/v1", &[], b"")));
+            sink.record(ResponseError(
+                "error sending request for uri (https://proxy.example/v1?key=AIza-h1dden-err-1): client error (Connect)",
+            ));
+            sink.record(WebsocketError {
+                stage: "dial",
+                error: "dial failed: error sending request for uri (ws://127.0.0.1:9/v1?key=QUERY-h1dden-err-2/responses)",
+                cause: None,
+            });
+            // A value the request carried is scrubbed before the URL is masked, so no
+            // piece of it survives the masking.
+            let sent = crate::execution::SentCredentials::new(["bound-placeholder-0007"]);
+            sink.record_sent(
+                Request(upstream_request(
+                    "https://proxy.example/v1?auth=bound-placeholder-0007",
+                    &[],
+                    b"",
+                )),
+                &sent,
+            );
+            sink.record_sent(
+                ResponseError("uri (https://proxy.example/v1?auth=bound-placeholder-0007): closed"),
+                &sent,
+            );
         })
         .await;
         let content = String::from_utf8(content).unwrap();
         assert!(!content.contains("h1dden"), "{content}");
-        assert!(!content.contains("alice") && !content.contains("bob:"), "{content}");
+        assert!(!content.contains("bound-") && !content.contains("0007"), "{content}");
+        assert!(
+            !content.contains("alice") && !content.contains("bob:") && !content.contains("carol"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "Error: error sending request for uri (https://proxy.example/v1?key=<redacted> client error (Connect)"
+            ),
+            "{content}"
+        );
         let line = |prefix: &str| {
             content
                 .lines()
@@ -4048,6 +4260,86 @@ mod tests {
         assert_eq!(
             logged_url("https://user@host.example/x"),
             "https://<redacted>@host.example/x"
+        );
+        assert_eq!(
+            logged_url("//u:p@relay.example/v1?key=SENTINEL-0006"),
+            "//<redacted>@relay.example/v1?key=SENT...0006"
+        );
+        // Upstream URLs also mask signed and other credential-like names; the client
+        // query masking keeps Go's names.
+        let signed = "https://h.example/v1?sig=SIGNATURE-0001&X-Amz-Signature=abcdef-0002&password=hunter-0003&auth=bearer-0004&mykey=keyval-0005&model=gpt";
+        assert_eq!(
+            logged_url(signed),
+            "https://h.example/v1?sig=SIGN...0001&X-Amz-Signature=abcd...0002&password=hunt...0003&auth=bear...0004&mykey=keyv...0005&model=gpt"
+        );
+        assert_eq!(
+            mask_query("sig=SIGNATURE-0001&model=gpt"),
+            "sig=SIGNATURE-0001&model=gpt"
+        );
+    }
+
+    /// `Error:` lines pass every URL they quote through the upstream URL masking and keep
+    /// the rest of the text. The values are synthetic.
+    #[test]
+    fn error_lines_mask_the_urls_they_quote() {
+        // A short value is not partly shown, however much text follows the URL.
+        assert_eq!(
+            logged_text("uri (https://h.example/v1?key=abcdefgh): x"),
+            "uri (https://h.example/v1?key=<redacted> x"
+        );
+        assert_eq!(
+            logged_text("uri (https://h.example/v1?key=AIza-0123456789): client error (Connect)"),
+            "uri (https://h.example/v1?key=<redacted> client error (Connect)"
+        );
+        assert_eq!(
+            logged_text("a http://u:p@h.example/x b \"wss://h.example/y?token=abcdefghijkl\" c"),
+            "a http://<redacted>@h.example/x b \"wss://h.example/y?token=<redacted>\" c"
+        );
+        assert_eq!(logged_text("no url: status 500"), "no url: status 500");
+        assert_eq!(
+            logged_text("Post \"https://h.example/v1?alt=sse\": EOF."),
+            "Post \"https://h.example/v1?alt=sse\": EOF."
+        );
+        // Punctuation does not end the URL: it is masked with the value it may belong to.
+        assert_eq!(
+            logged_text("(https://h.example/a)b?key=SENTINEL-0001)"),
+            "(https://h.example/a)b?key=<redacted>"
+        );
+        assert_eq!(
+            logged_text("https://u:p)w@h.example/x"),
+            "https://<redacted>@h.example/x"
+        );
+        // A URL glued to another is not masked on its own: the span goes whole.
+        for glued in [
+            "https://a.example/x,https://u:pw@b.example/y",
+            "https://a.example/x?alt=sse,https://b.example/y?token=SENTINEL-0002",
+            "https://a.example/x#f,https://b.example/y?key=SENTINEL-0003",
+            "https://a.example/x,//u:pw@b.example/y",
+        ] {
+            assert_eq!(logged_text(&format!("({glued}): x")), "(<redacted> x", "{glued}");
+        }
+        // Multibyte text around a URL.
+        assert_eq!(
+            logged_text("\u{e9}https://h.example/v?token=abcdefghijkl \u{e9}"),
+            "\u{e9}https://h.example/v?token=<redacted> \u{e9}"
+        );
+        assert_eq!(logged_text("\u{e9}://x"), "\u{e9}://x");
+        // A scheme-relative URL that starts a word is a URL too; a `//` inside a word
+        // is not.
+        assert_eq!(
+            logged_text("refused (//u:p@relay.example/v1?key=SENTINEL-0004): x"),
+            "refused (//<redacted>@relay.example/v1?key=<redacted> x"
+        );
+        assert_eq!(logged_text("a//b c // d"), "a//b c // d");
+        assert_eq!(logged_text("https://a.example/x//u:p@b.example/y: x"), "<redacted> x");
+        assert_eq!(
+            logged_text("(https://h.example/v1?alt=sse). x"),
+            "(https://h.example/v1?alt=sse). x"
+        );
+        // A scheme-like text inside a query value is masked with the value.
+        assert_eq!(
+            logged_text("https://h.example/v1?token=abc://SENTINEL-0001"),
+            "https://h.example/v1?token=<redacted>"
         );
     }
 

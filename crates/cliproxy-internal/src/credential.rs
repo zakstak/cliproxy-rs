@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
 
@@ -118,4 +119,76 @@ impl MetadataPatch {
             metadata.insert(key.clone(), value.clone());
         }
     }
+}
+
+pub(crate) fn jwt_claims(token: &str) -> Option<Value> {
+    use base64::Engine;
+    let parts: Vec<&str> = token.trim().split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let payload = parts[1].trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Go `parseTimeValue`.
+pub(crate) fn parse_time(v: &Value) -> Option<SystemTime> {
+    let unix = |n: i64| -> Option<SystemTime> {
+        // normaliseUnix: millisecond values are scaled down.
+        let secs = if n > 1_000_000_000_000 { n / 1000 } else { n };
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs.max(0) as u64))
+    };
+    match v {
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+                return Some(t.into());
+            }
+            for layout in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+                if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, layout) {
+                    return Some(t.and_utc().into());
+                }
+            }
+            s.parse::<i64>().ok().and_then(unix)
+        }
+        Value::Number(n) => n.as_f64().and_then(|f| unix(f as i64)),
+        _ => None,
+    }
+}
+
+/// Go `Auth.AccessTokenExpirationTime`: JWT `exp`, then the expiry metadata keys.
+pub(crate) fn access_token_expiry(c: &Credential) -> Option<SystemTime> {
+    let token = c
+        .str("access_token")
+        .or_else(|| c.str("accessToken"))
+        .or_else(|| c.metadata.get("token")?.get("access_token")?.as_str())
+        .filter(|t| !t.trim().is_empty())?;
+    if let Some(exp) = jwt_claims(token).and_then(|claims| claims.get("exp").and_then(parse_time)) {
+        return Some(exp);
+    }
+    expiry_from(&c.metadata)
+}
+
+pub(crate) fn expiry_from(meta: &Map<String, Value>) -> Option<SystemTime> {
+    for key in ["expired", "expire", "expires_at", "expiresAt", "expiry", "expires"] {
+        if let Some(t) = meta.get(key).and_then(parse_time) {
+            return Some(t);
+        }
+    }
+    let seconds = ["expires_in", "expiresIn"]
+        .iter()
+        .find_map(|k| meta.get(*k)?.as_i64().filter(|s| *s > 0));
+    let issued = ["timestamp", "issued_at", "issuedAt"]
+        .iter()
+        .find_map(|k| meta.get(*k).and_then(parse_time));
+    if let (Some(seconds), Some(issued)) = (seconds, issued) {
+        return issued.checked_add(Duration::from_secs(seconds as u64));
+    }
+    ["token", "Token"]
+        .iter()
+        .find_map(|k| meta.get(*k)?.as_object().and_then(expiry_from))
 }

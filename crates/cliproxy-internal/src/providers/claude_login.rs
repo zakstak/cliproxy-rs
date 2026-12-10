@@ -524,7 +524,11 @@ pub(crate) fn credential_file_name(email: &str, organization: &str, account: &st
 
 /// `MergeExistingAuthMetadata`: fills keys the new credential lacks.
 fn merge_existing(target: &mut BTreeMap<String, Value>, existing: &serde_json::Map<String, Value>) {
+    let held = existing.get("disabled_reason").and_then(Value::as_str) == Some("account_on_hold");
     for (key, value) in existing {
+        if held && matches!(key.as_str(), "disabled" | "disabled_reason") {
+            continue;
+        }
         if !is_token_payload_key(&key.trim().go_lower()) && !target.contains_key(key) {
             target.insert(key.clone(), value.clone());
         }
@@ -679,6 +683,19 @@ fn write_canonical(
     }
     let name = credential_file_name(&email, &string("organization_uuid"), &string("account_uuid"));
     let path = target.map_or_else(|| directory.join(&name), Path::to_path_buf);
+    // A targeted re-login confirmed its file's account before this save.
+    if target.is_none()
+        && crate::providers::login::other_account_file(
+            &path,
+            &email,
+            &[
+                ("account_uuid", &string("account_uuid")),
+                ("organization_uuid", &string("organization_uuid")),
+            ],
+        )
+    {
+        return Err(login_error(crate::providers::login::OTHER_ACCOUNT_FILE));
+    }
     let mut metadata: BTreeMap<String, Value> = patch.set.clone().into_iter().collect();
     for key in &patch.remove {
         metadata.remove(key);
