@@ -752,8 +752,8 @@ fn stream_events(
         ready: VecDeque<Result<Bytes, ExecError>>,
         done: bool,
         responses_client: bool,
-        /// A `response.completed` or `response.incomplete` event was relayed: the blank
-        /// line that ends it ends the stream.
+        /// A `response.completed` or `response.incomplete` event was relayed: it ends the
+        /// stream.
         terminal: bool,
     }
     fn bridge_error() -> ExecError {
@@ -825,15 +825,7 @@ fn stream_events(
 
         fn line(&mut self, line: &[u8]) {
             let Some(event) = data_payload(line) else {
-                self.emit(line.to_vec());
-                // #262: the terminal event ends the response. The stream ends with it
-                // instead of waiting for the upstream to close its body, so the attempt
-                // settles with the event's usage even when the client leaves as soon
-                // as it has the event (Go `terminalDelivered`).
-                if !self.done && self.terminal && go_trim_space(line).is_empty() {
-                    self.end(None);
-                }
-                return;
+                return self.emit(line.to_vec());
             };
             if let Some(error) = stream_event_error(event) {
                 crate::providers::helpers::capture_error(&self.capture, &error);
@@ -857,6 +849,17 @@ fn stream_events(
             let mut out = b"data: ".to_vec();
             out.extend_from_slice(&event);
             self.emit(out);
+            // #262: the terminal event ends the response. The stream ends on its data
+            // line, before any later read, so the attempt settles with the event's usage
+            // even when the client leaves as soon as it has the event (Go
+            // `terminalDelivered`).
+            if self.terminal && !self.done {
+                if self.responses_client {
+                    let frames = self.translator.flush_frames();
+                    self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok));
+                }
+                self.end(None);
+            }
         }
 
         /// The end of the upstream lines: `FinishStream`, then the scan error or a clean end.

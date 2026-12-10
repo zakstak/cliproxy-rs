@@ -632,10 +632,16 @@ async fn a_failure_event_ends_the_stream_as_one_failure() {
             "object": "response", "status": "failed",
             "error": {"type": "server_error", "code": "server_error", "message": MESSAGE}}}),
         );
-        let pieces = vec![responses::created(provider.model()), responses::delta(), failed];
-        for client in CLIENTS {
-            let case = format!("{provider:?}/{client:?}");
-            let mut p = proxy(provider, Upstream::Sse(pieces.clone(), After::Open)).await;
+        // A named event whose data is plain text is a failure by its name.
+        let plain = format!("event: error\ndata: {MESSAGE}\n\n");
+        let endings = match provider {
+            Provider::Xai => vec![failed, plain],
+            _ => vec![failed],
+        };
+        for (ending, client) in endings.into_iter().flat_map(|e| CLIENTS.map(|c| (e.clone(), c))) {
+            let pieces = vec![responses::created(provider.model()), responses::delta(), ending];
+            let case = format!("{provider:?}/{client:?}/{}", pieces[2].lines().next().unwrap());
+            let mut p = proxy(provider, Upstream::Sse(pieces, After::Open)).await;
             let mut conn = p.request(client).await;
             let body = read_all(&mut conn, &case).await;
             assert!(body.starts_with("HTTP/1.1 200"), "{case}: {body}");
@@ -646,5 +652,53 @@ async fn a_failure_event_ends_the_stream_as_one_failure() {
             assert_eq!((failed, status), (true, 502), "{case}");
             assert!(text.contains(MESSAGE), "{case}: {text}");
         }
+    }
+}
+
+/// A Grok or Muse terminal event ends the stream on its data line: the upstream sends no
+/// blank line after it and keeps its body open, and the client's response still ends
+/// with the event once, as one completed attempt with the event's usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_event_ends_the_stream_before_its_blank_line() {
+    for provider in [Provider::Xai, Provider::Meta] {
+        let whole = complete(provider);
+        let open = whole.strip_suffix('\n').unwrap().to_owned();
+        for client in CLIENTS {
+            let case = format!("{provider:?}/{client:?}");
+            let mut p = proxy(provider, Upstream::Sse(vec![open.clone()], After::Open)).await;
+            let mut conn = p.request(client).await;
+            let body = read_all(&mut conn, &case).await;
+            assert_eq!(body.matches(client.terminal_marker()).count(), 1, "{case}: {body}");
+            p.upstream_closed(&case).await;
+            p.settled(stats(1, 0, 0), &case).await;
+            assert_eq!(
+                outcome(&p.record(&case).await),
+                (false, 200, String::new(), 7, 10),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A Grok stream whose body ends cleanly after its first events but before a terminal
+/// event is the request-scoped fault a buffered Grok answer reports for it: one failure,
+/// and the credential stays available.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncated_grok_stream_fails_once() {
+    const TEXT: &str = "stream closed before response.completed or response.incomplete";
+    for client in CLIENTS {
+        let case = format!("{client:?}");
+        let p = proxy(Provider::Xai, Upstream::Sse(vec![partial(Provider::Xai)], After::End)).await;
+        let mut conn = p.request(client).await;
+        let body = read_all(&mut conn, &case).await;
+        assert!(body.contains(TEXT), "{case}: {body}");
+        p.settled(stats(0, 1, 0), &case).await;
+        let (failed, status, text, _, _) = outcome(&p.record(&case).await);
+        assert_eq!((failed, status), (true, 502), "{case}");
+        assert!(text.contains(TEXT), "{case}: {text}");
+        assert!(
+            p.rt.store().cooldowns(&p.rt.store().snapshot()[0].id).is_empty(),
+            "{case}"
+        );
     }
 }

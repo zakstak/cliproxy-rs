@@ -425,7 +425,11 @@ whether the scheduler counts a success, a failure or a cancellation
   for `server_error`), and the credential cools as for that upstream status. Go reads on
   and counts such a stream as a success. Before, cliproxy-rs did the same for Chat
   Completions and Messages clients and counted a Responses client's stream as a client
-  that left.
+  that left. A Grok stream whose body ends cleanly after some events but before
+  `response.completed` or `response.incomplete` fails with the request-scoped 502 a
+  buffered answer gets (`xai stream error: stream closed before response.completed or
+  response.incomplete`), which cools no credential. Go and earlier cliproxy-rs counted it
+  as a success.
 
 ## Compatibility policy
 

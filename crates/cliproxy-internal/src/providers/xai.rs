@@ -1072,9 +1072,14 @@ struct Pipeline {
     usage: crate::execution::UsageSink,
     /// A completed or incomplete event carried usage (`StreamUsageBuffer.ok`).
     usage_seen: bool,
-    /// A `response.completed` or `response.incomplete` event was relayed: its blank
-    /// line ends the stream.
+    /// A `response.completed` or `response.incomplete` event was relayed: it ends the
+    /// stream.
     terminal_seen: bool,
+    /// A data line arrived: a clean end without a terminal event truncated a response.
+    saw_data: bool,
+    /// The attempt's record if the consumer drops the stream before it ends, also
+    /// between polls.
+    outcome: crate::providers::cancel::StreamOutcome,
     capture: wire::Capture,
     /// The upstream response head, which a failure event's error carries.
     headers: HeaderMap,
@@ -1115,6 +1120,8 @@ impl Pipeline {
             usage: req.usage.clone(),
             usage_seen: false,
             terminal_seen: false,
+            saw_data: false,
+            outcome: crate::providers::cancel::StreamOutcome::new(req.usage.clone()),
             capture,
             headers,
         }
@@ -1123,6 +1130,7 @@ impl Pipeline {
     /// Ends the stream: a Responses client first gets the frame its Go framer flushes.
     fn terminal(&mut self, error: ExecError) {
         wire::publish_failure(&self.usage, &error);
+        self.outcome.settled();
         let flushed = self.translator.flush_frames();
         self.ready.extend(flushed.into_iter().filter(|f| !f.is_empty()).map(Ok));
         self.ready.push_back(Err(error));
@@ -1203,8 +1211,15 @@ impl Pipeline {
             return true;
         }
         if let Some(rest) = line.strip_prefix(b"data:") {
+            self.saw_data |= trim_space(rest) != b"[DONE]";
             let events = response::normalize_summary_data_events(trim_space(rest).to_vec());
             let had_pending = self.pending.is_some();
+            // The SSE event name, which names a failure whose data has no type.
+            let sse_name = self
+                .pending
+                .as_deref()
+                .map(|line| trim_space(line.strip_prefix(b"event:").unwrap_or_default()).to_vec())
+                .unwrap_or_default();
             for (i, event) in events.into_iter().enumerate() {
                 // TTFT at the first upstream event with output (#178).
                 if self.usage.enabled() {
@@ -1248,12 +1263,26 @@ impl Pipeline {
                 // attempt ends with the failure it names, classified like an upstream
                 // error status, instead of reading on to a clean end it would count as
                 // a success.
-                if let Some((status, doc)) = sse::terminal_failure(name.as_bytes(), &event) {
+                let sse_name = if i == 0 && !sse_name.is_empty() {
+                    &sse_name[..]
+                } else {
+                    name.as_bytes()
+                };
+                if let Some((status, doc)) = sse::terminal_failure(sse_name, &event) {
                     let mut error = response::status_error(status, &doc);
                     error.headers = Box::new(self.headers.clone());
                     self.terminal(error);
                     return false;
                 }
+            }
+            // #262: the terminal event ends the response. The stream ends on its data
+            // line, before any later read, so the attempt settles with the event's usage
+            // even when the client leaves as soon as it has the event (Codex does, Go
+            // v8.0.35 `claude_executor_stream_terminal_test.go`).
+            if self.terminal_seen {
+                self.flush_responses();
+                self.end(None);
+                return false;
             }
             return true;
         }
@@ -1268,24 +1297,24 @@ impl Pipeline {
         // A blank line ends the upstream event. The Responses translator joins its lines
         // into frames but never sees that line, so an `event:` line that starts the next
         // event would join this one (#114). Close the frame here, as meta does.
-        if line.is_empty() && self.responses {
-            let frames = self.translator.flush_frames();
-            self.ready.extend(
-                frames
-                    .into_iter()
-                    .filter(|f| !f.is_empty())
-                    .map(|f| Ok(Bytes::from(ensure_responses_usage_details(&f)))),
-            );
-        }
-        // #262: the terminal event ends the response. The stream ends with it instead of
-        // waiting for the upstream to close its body, so the attempt settles with the
-        // terminal event's usage even when the client leaves as soon as it has the
-        // event (Codex does, Go v8.0.35 `claude_executor_stream_terminal_test.go`).
-        if line.is_empty() && self.terminal_seen {
-            self.end(None);
-            return false;
+        if line.is_empty() {
+            self.flush_responses();
         }
         true
+    }
+
+    /// A Responses client's frame the translator is still joining.
+    fn flush_responses(&mut self) {
+        if !self.responses {
+            return;
+        }
+        let frames = self.translator.flush_frames();
+        self.ready.extend(
+            frames
+                .into_iter()
+                .filter(|f| !f.is_empty())
+                .map(|f| Ok(Bytes::from(ensure_responses_usage_details(&f)))),
+        );
     }
 
     /// The end of the scan: a pending event line, the bridge's closing events, then the
@@ -1311,7 +1340,14 @@ impl Pipeline {
             self.capture.error(&error);
             return self.terminal(error);
         }
+        // #262: a clean end after data but before a terminal event truncated the
+        // response: the request-scoped fault a buffered answer reports for it.
+        if !self.terminal_seen && self.saw_data {
+            self.flush_responses();
+            return self.terminal(stream_fault(sse::INCOMPLETE_STREAM));
+        }
         self.done = true;
+        self.outcome.settled();
         match self.translator.finish() {
             Ok(out) => self.ready.extend(out.into_iter().filter(|f| !f.is_empty()).map(Ok)),
             Err(e) => {
@@ -1339,7 +1375,8 @@ impl Pipeline {
                 if st.done {
                     return None;
                 }
-                match fail_if_canceled(&st.usage, lines.next()).await {
+                // A drop here or between polls is the client leaving (`st.outcome`).
+                match lines.next().await {
                     Some(Ok(line)) => {
                         // AppendAPIResponseChunk per scanned line.
                         st.capture.chunk(&line);

@@ -4124,6 +4124,8 @@ pub struct Completing {
 
 struct Slot {
     inner: ExecStream,
+    /// The item after the one last returned, when the inner stream already had it.
+    peeked: Option<Option<Result<Bytes, ExecError>>>,
     lease: Option<Lease>,
     /// The watcher ended the lease; the next poll yields the cancellation error.
     cancelled: bool,
@@ -4135,6 +4137,7 @@ impl Completing {
         let cancelled = lease.remote_cancelled();
         let slot = Arc::new(Mutex::new(Slot {
             inner,
+            peeked: None,
             lease: Some(lease),
             cancelled: false,
             waker: None,
@@ -4185,9 +4188,22 @@ impl Stream for Completing {
         if self.watcher.is_some() {
             s.waker = Some(cx.waker().clone());
         }
-        let item = ready!(s.inner.poll_next_unpin(cx));
+        let item = match s.peeked.take() {
+            Some(item) => item,
+            None => ready!(s.inner.poll_next_unpin(cx)),
+        };
         match &item {
-            Some(Ok(_)) => {}
+            // #262: an end the stream already reached is the outcome now, before the
+            // client has this item, so a client that leaves as soon as it has the
+            // stream's last event does not turn a completed attempt into a cancelled one.
+            Some(Ok(_)) => {
+                if let Poll::Ready(next) = s.inner.poll_next_unpin(cx) {
+                    if next.is_none() {
+                        s.lease.take().unwrap().complete(Outcome::Success);
+                    }
+                    s.peeked = Some(next);
+                }
+            }
             None => s.lease.take().unwrap().complete(Outcome::Success),
             Some(Err(e)) => {
                 // The upstream body closes before the lease ends: a remote lease's release
