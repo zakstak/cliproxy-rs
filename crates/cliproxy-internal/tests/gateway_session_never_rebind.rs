@@ -1,4 +1,5 @@
-//! `routing.session-affinity-rebind-on: never` (#97): client -> cliproxy-rs -> loopback
+//! `routing.session-affinity-rebind-on: never` (#97) and its per-model form
+//! `session-affinity-rebind-on-models` (#255): client -> cliproxy-rs -> loopback
 //! mock Anthropic upstream, two fake Claude API keys, private `auth-dir`s, under a
 //! network-denied runtime.
 //!
@@ -131,7 +132,11 @@ async fn post(url: &str, session: Option<&str>) -> Reply {
 }
 
 async fn post_to(url: &str, path: &str, session: Option<&str>) -> Reply {
-    let body = json!({"model": "claude-opus-4-6", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+    post_model(url, path, "claude-opus-4-6", session).await
+}
+
+async fn post_model(url: &str, path: &str, model: &str, session: Option<&str>) -> Reply {
+    let body = json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
     let mut request = wreq::Client::new()
         .post(format!("{url}{path}"))
         .header("x-api-key", "client-key")
@@ -290,5 +295,48 @@ async fn a_removed_bound_account_fails_the_session_until_the_pin_expires() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(post(&url, Some(SESSION)).await.status, 200, "the pin expired");
     assert_eq!(*calls.lock().unwrap(), ["sk-fake-a", "sk-fake-b"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #255: with `session-affinity-rebind-on-models`, a session on a listed model is kept
+/// on its key and refused while that key is cooling, with a message naming the setting;
+/// the same session on an unlisted model moves to the other key as by default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_model_never_moves_while_unlisted_models_do() {
+    let dir = auth_dir("models");
+    let a = statuses(&[200]);
+    let (upstream, calls) = mock(a.clone()).await;
+    let routing = "  session-affinity-rebind-on-models: [Claude-Opus-4-6]\n";
+    let (rt, url) = start(config(&dir, &upstream, routing)).await;
+    let (listed, unlisted) = ("claude-opus-4-6", "claude-sonnet-4-6");
+    for model in [listed, unlisted] {
+        assert_eq!(post_model(&url, "/v1/messages", model, Some(SESSION)).await.status, 200);
+    }
+    set(&a, &[429]);
+    let limited = post_model(&url, "/v1/messages", listed, Some(SESSION)).await;
+    assert_eq!(limited.status, 429, "the bound key's own error: {}", limited.body);
+    let refused = post_model(&url, "/v1/messages", listed, Some(SESSION)).await;
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_anonymous(&refused, &rt);
+    assert!(
+        refused.body.contains("session-affinity-rebind-on-models"),
+        "{}",
+        refused.body
+    );
+    assert!(refused.retry_after.is_some());
+    let moved = post_model(&url, "/v1/messages", unlisted, Some(SESSION)).await;
+    assert_eq!(moved.status, 200, "an unlisted model moves: {}", moved.body);
+    assert_eq!(
+        post_model(&url, "/v1/messages", unlisted, Some(SESSION)).await.status,
+        200
+    );
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls[..3], ["sk-fake-a"; 3], "{calls:?}");
+    assert_eq!(calls[calls.len() - 2..], ["sk-fake-b"; 2], "{calls:?}");
+    assert_eq!(
+        calls.iter().filter(|k| *k == "sk-fake-b").count(),
+        2,
+        "the listed session never reached sk-fake-b; the unlisted one moved there: {calls:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

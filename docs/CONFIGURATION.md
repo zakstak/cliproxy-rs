@@ -111,6 +111,7 @@ How the server picks an account for each request. [MULTI-ACCOUNT.md](MULTI-ACCOU
 | `session-affinity` | `true` keeps a conversation on the account that served its first request. If omitted, the server default is `false`, as in Go. |
 | `session-affinity-ttl` | How long a conversation stays bound to its account, `"1h"` by default. |
 | `session-affinity-rebind-on` | `any` (default) moves a conversation to another account when its account cools down, fails or is disabled. `never` keeps it on its account and fails its requests while that account is unavailable. Needs `session-affinity: true`. [Never move a conversation](MULTI-ACCOUNT.md#never-move-a-conversation) explains it. |
+| `session-affinity-rebind-on-models` | A list of models whose conversations are never moved, as with `never`, while other models follow `session-affinity-rebind-on`. Name the model as clients request it; letter case and a thinking suffix such as `(high)` are ignored. Empty by default. Needs `session-affinity: true`. |
 | `retry.request-retry` | Extra rounds over the accounts after a failed attempt, `0` by default. |
 | `retry.max-retry-credentials` | At most this many accounts tried per round; `0` means all of them. |
 | `retry.max-retry-interval` | The longest wait, in seconds, for an account to come out of cooldown before retrying; `0` means do not wait. |

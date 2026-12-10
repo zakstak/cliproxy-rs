@@ -275,12 +275,10 @@ pub struct Policy {
     /// routing.session-affinity-ttl: duration string, default 1h.
     pub session_affinity_ttl: Duration,
     pub session_affinity_subagents: bool,
-    /// routing.session-affinity-rebind-on: `never` (with affinity on). A bound session
-    /// stays on its credential: while that one cannot serve, the session's requests fail
-    /// ([`NoPick::Bound`]) instead of moving, and failures, removals and cooldown resets
-    /// keep the binding. Bindings still end when they expire or the routing policy
-    /// changes. Default false (Go's `any`).
-    pub session_affinity_never_rebind: bool,
+    /// routing.session-affinity-rebind-on and routing.session-affinity-rebind-on-models
+    /// (with affinity on): which bound sessions never move ([`Rebind::never`]). Default
+    /// [`Rebind::Any`].
+    pub session_affinity_rebind: Rebind,
     /// routing.cooldown.save-cooldown-status: persist cooldowns as `.cds` files in
     /// `auth-dir` (cooldown_store.rs), never in credential files.
     pub save_cooldown_status: bool,
@@ -305,7 +303,7 @@ impl Default for Policy {
             session_affinity: false,
             session_affinity_ttl: Duration::from_secs(3600),
             session_affinity_subagents: true,
-            session_affinity_never_rebind: false,
+            session_affinity_rebind: Rebind::Any,
             save_cooldown_status: false,
             max_trusted_cooldown: DEFAULT_TRUSTED_COOLDOWN,
             force_model_prefix: false,
@@ -323,6 +321,7 @@ pub struct RawRouting<'a> {
     pub session_affinity_ttl: &'a str,
     pub session_affinity_subagents: Option<bool>,
     pub session_affinity_rebind_on: &'a str,
+    pub session_affinity_rebind_on_models: &'a [String],
     pub request_retry: i64,
     pub max_retry_credentials: i64,
     pub max_retry_interval: i64,
@@ -343,6 +342,7 @@ impl From<&crate::config::RoutingConfig> for Policy {
             session_affinity_ttl: &r.session_affinity_ttl,
             session_affinity_subagents: r.session_affinity_subagents,
             session_affinity_rebind_on: &r.session_affinity_rebind_on,
+            session_affinity_rebind_on_models: &r.session_affinity_rebind_on_models,
             request_retry: r.retry.request_retry,
             max_retry_credentials: r.retry.max_retry_credentials,
             max_retry_interval: r.retry.max_retry_interval,
@@ -371,7 +371,13 @@ pub fn normalize(raw: RawRouting<'_>) -> Policy {
         session_affinity: raw.session_affinity,
         session_affinity_ttl: ttl,
         session_affinity_subagents: !raw.session_affinity || raw.session_affinity_subagents.unwrap_or(true),
-        session_affinity_never_rebind: raw.session_affinity && never_rebind(raw.session_affinity_rebind_on),
+        session_affinity_rebind: if !raw.session_affinity {
+            Rebind::Any
+        } else if never_rebind(raw.session_affinity_rebind_on) {
+            Rebind::Never
+        } else {
+            Rebind::models(raw.session_affinity_rebind_on_models)
+        },
         request_retry: raw.request_retry.max(0) as usize,
         max_retry_credentials: raw.max_retry_credentials.max(0) as usize,
         max_retry_interval: Duration::from_secs(raw.max_retry_interval.max(0) as u64),
@@ -384,6 +390,74 @@ pub fn normalize(raw: RawRouting<'_>) -> Policy {
 }
 
 const DEFAULT_TRUSTED_COOLDOWN: Duration = Duration::from_secs(3600);
+
+/// Which bound sessions never move to another credential (#97, #255). A session that
+/// never moves stays on its credential: while that one cannot serve, the session's
+/// requests fail ([`NoPick::Bound`]) instead of moving, and failures, removals and
+/// cooldown resets keep the binding. Bindings still end when they expire or the routing
+/// policy changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Rebind {
+    /// `session-affinity-rebind-on: any` (Go's default): every bound session moves.
+    #[default]
+    Any,
+    /// `session-affinity-rebind-on: never`: no bound session moves.
+    Never,
+    /// `session-affinity-rebind-on-models` under `any`: sessions of these route models
+    /// never move; the others do. Keys are [`rebind_model_key`]s; never empty.
+    Models(std::sync::Arc<std::collections::BTreeSet<String>>),
+}
+
+impl Rebind {
+    /// `session-affinity-rebind-on-models` under the global `any`: the listed models,
+    /// or [`Rebind::Any`] when none is named.
+    fn models(raw: &[String]) -> Self {
+        let keys: std::collections::BTreeSet<String> = raw
+            .iter()
+            .map(|m| rebind_model_key(m))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keys.is_empty() {
+            Rebind::Any
+        } else {
+            Rebind::Models(std::sync::Arc::new(keys))
+        }
+    }
+
+    /// The setting that keeps a refused session on its credential.
+    pub fn rule(&self) -> NeverRule {
+        match self {
+            Rebind::Models(_) => NeverRule::Model,
+            Rebind::Any | Rebind::Never => NeverRule::Global,
+        }
+    }
+
+    /// Whether a session bound on route model `model` stays on its credential.
+    pub fn never(&self, model: &str) -> bool {
+        match self {
+            Rebind::Any => false,
+            Rebind::Never => true,
+            Rebind::Models(keys) => keys.contains(&rebind_model_key(model)),
+        }
+    }
+}
+
+/// Which setting kept a session on its unavailable credential ([`NoPick::Bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeverRule {
+    /// `session-affinity-rebind-on: never`.
+    Global,
+    /// The route model is listed in `session-affinity-rebind-on-models`.
+    Model,
+}
+
+/// The key `session-affinity-rebind-on-models` matches route models by: without a
+/// thinking suffix (`model(high)` is `model`) and ASCII case-insensitive, since model
+/// IDs are protocol tokens. A provider prefix or an alias is part of the route model and
+/// is not resolved: list the name clients request.
+pub fn rebind_model_key(model: &str) -> String {
+    canonical_model(model).to_ascii_lowercase()
+}
 
 /// `session-affinity-rebind-on`: `never` keeps bound sessions; empty and `any` move them.
 /// Go's `quota` mode is not implemented and, like any other value, reads as `any`, with
@@ -785,9 +859,9 @@ pub(crate) struct Scheduler {
     /// The live policy turned session affinity off: results of leases picked while it
     /// was on no longer bind anything (Go's replacement selector has no affinity).
     affinity_off: bool,
-    /// The live policy never rebinds sessions ([`Policy::session_affinity_never_rebind`]):
-    /// removing a credential or resetting its cooldowns keeps its bindings.
-    never_rebind: bool,
+    /// The live rebind policy ([`Policy::session_affinity_rebind`]): removing a credential
+    /// or resetting its cooldowns keeps its bindings of models that never move.
+    rebind: Rebind,
     /// Bounded windows opened, probes reserved and key migrations; each lease carries
     /// the value at its pick ([`Trust::generation`]).
     generation: u32,
@@ -897,7 +971,7 @@ fn transient(policy: &Policy, hint: Option<Duration>, disabled: bool) -> Option<
 impl Scheduler {
     pub fn configure(&mut self, previous: &Policy, next: &Policy) {
         self.affinity_off = !next.session_affinity;
-        self.never_rebind = next.session_affinity_never_rebind;
+        self.rebind = next.session_affinity_rebind.clone();
         if previous.strategy != next.strategy
             || previous.session_affinity != next.session_affinity
             || previous.session_affinity_ttl != next.session_affinity_ttl
@@ -1104,7 +1178,7 @@ impl Scheduler {
     /// [`Self::pick_ranked`], with the LCP binding of a request without an explicit
     /// session (Go `pickLCP`): its session identity, lineage and access generation.
     ///
-    /// Under [`Policy::session_affinity_never_rebind`], a session bound to a credential
+    /// When [`Policy::session_affinity_rebind`] never moves the model, a session bound to a credential
     /// that is not among `candidates` (which may then be empty) is refused with
     /// [`NoPick::Bound`] and keeps its binding. Forks and subagents that would only
     /// inherit their parent's binding are new sessions and pick as usual.
@@ -1116,7 +1190,7 @@ impl Scheduler {
         ranks: &Ranks<'_>,
         now: Instant,
     ) -> Result<(&'a Credential, Option<crate::gateway::lcp::Match>), NoPick> {
-        let never = self.affinity(policy) && policy.session_affinity_never_rebind;
+        let never = self.affinity(policy) && policy.session_affinity_rebind.never(&selection.model);
         if candidates.is_empty() && !never {
             return Err(NoPick::Empty);
         }
@@ -1251,7 +1325,7 @@ impl Scheduler {
         let success = match outcome {
             Outcome::Success => true,
             // Under `never`, a failure keeps the session on its credential.
-            Outcome::Failure(_) if policy.session_affinity_never_rebind => return,
+            Outcome::Failure(_) if policy.session_affinity_rebind.never(&selection.model) => return,
             Outcome::Failure(error) if policy.error_action(c, error).cooldown => false,
             _ => return,
         };
@@ -1985,10 +2059,9 @@ impl Scheduler {
             .map(|(_, m)| m.clone())
             .collect();
         self.cooldowns.retain(|(cid, _), _| cid != id);
-        if !self.never_rebind {
-            self.affinity.invalidate(id);
-            self.lcp.invalidate(id);
-        }
+        let rebind = &self.rebind;
+        self.affinity.retain(|auth, model| auth != id || rebind.never(model));
+        self.lcp.retain(|auth, model| auth != id || rebind.never(model));
         self.probes.remove(id);
         models.sort();
         models
@@ -2411,10 +2484,10 @@ impl Scheduler {
         self.moved.retain(|(id, _), _| credentials.iter().any(|c| c.id == *id));
         // A session bound to a removed credential fails until its binding expires (or the
         // credential returns under the same ID) instead of moving.
-        if !self.never_rebind {
-            self.affinity.retain(|id| credentials.iter().any(|c| c.id == id));
-            self.lcp.retain(|id| credentials.iter().any(|c| c.id == id));
-        }
+        let rebind = &self.rebind;
+        let keep = |id: &str, model: &str| rebind.never(model) || credentials.iter().any(|c| c.id == id);
+        self.affinity.retain(keep);
+        self.lcp.retain(keep);
         self.probes.retain(|id, _| credentials.iter().any(|c| c.id == *id));
         self.rejected.retain(|id, _| credentials.iter().any(|c| c.id == *id));
         self.claude_renewal.retain(|id, (old, _)| {
@@ -3097,7 +3170,7 @@ mod tests {
         Policy {
             strategy: Strategy::FillFirst,
             session_affinity: true,
-            session_affinity_never_rebind: true,
+            session_affinity_rebind: Rebind::Never,
             session_affinity_ttl: Duration::from_secs(ttl),
             ..Default::default()
         }
@@ -3113,7 +3186,8 @@ mod tests {
                 session_affinity_rebind_on: raw,
                 ..Default::default()
             })
-            .session_affinity_never_rebind
+            .session_affinity_rebind
+                == Rebind::Never
         };
         assert!(read(true, "never"));
         assert!(read(true, " NEVER "));
@@ -3121,7 +3195,7 @@ mod tests {
         for other in ["", "any", "quota", "sometimes"] {
             assert!(!read(true, other), "{other}");
         }
-        assert!(!Policy::default().session_affinity_never_rebind);
+        assert_eq!(Policy::default().session_affinity_rebind, Rebind::Any);
     }
 
     /// #97: under `never`, a session whose account is unavailable (cooling, exhausted,
@@ -3162,7 +3236,7 @@ mod tests {
         );
 
         let any = Policy {
-            session_affinity_never_rebind: false,
+            session_affinity_rebind: Rebind::Any,
             ..p.clone()
         };
         let mut s = Scheduler::default();
@@ -3227,7 +3301,7 @@ mod tests {
         assert_eq!(s.pick(&tag(&[&a, &b]), &sel, &p, now).unwrap().id, "a", "re-added");
 
         let any = Policy {
-            session_affinity_never_rebind: false,
+            session_affinity_rebind: Rebind::Any,
             ..p.clone()
         };
         let mut s = Scheduler::default();
@@ -3255,7 +3329,7 @@ mod tests {
             ..selection(model)
         };
         let any = Policy {
-            session_affinity_never_rebind: false,
+            session_affinity_rebind: Rebind::Any,
             ..never_policy(60)
         };
         let p = never_policy(60);
@@ -3385,6 +3459,150 @@ mod tests {
             "b",
             "expired"
         );
+    }
+
+    /// The policy `routing` YAML-equivalent values normalize to, with affinity on.
+    fn rebind(rebind_on: &str, models: &[&str]) -> Rebind {
+        let models: Vec<String> = models.iter().map(|m| (*m).to_owned()).collect();
+        normalize(RawRouting {
+            session_affinity: true,
+            session_affinity_rebind_on: rebind_on,
+            session_affinity_rebind_on_models: &models,
+            ..Default::default()
+        })
+        .session_affinity_rebind
+    }
+
+    /// #255: `session-affinity-rebind-on-models` makes the listed route models never
+    /// move, matched without a thinking suffix and ASCII case-insensitively. Unlisted
+    /// models keep the global policy; the global `never` covers every model; empty
+    /// entries and an empty list change nothing; without affinity it is ignored.
+    #[test]
+    fn rebind_on_models_names_route_models_that_never_move() {
+        let listed = rebind("", &[" Claude-Opus-4-6 ", "gpt-5(high)", ""]);
+        for model in [
+            "claude-opus-4-6",
+            "CLAUDE-OPUS-4-6",
+            "claude-opus-4-6(max)",
+            "gpt-5",
+            "GPT-5(low)",
+        ] {
+            assert!(listed.never(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-4-6",
+            "team/claude-opus-4-6",
+            "claude-opus-4-6-thinking",
+            "",
+        ] {
+            assert!(!listed.never(model), "{model}: unlisted keeps the global any");
+        }
+        assert_eq!(listed.rule(), NeverRule::Model);
+        assert_eq!(rebind("any", &["claude-opus-4-6"]), listed_only("claude-opus-4-6"));
+        let global = rebind("never", &["claude-opus-4-6"]);
+        assert_eq!(global, Rebind::Never, "the global never covers every model");
+        assert!(global.never("claude-sonnet-4-6"));
+        assert_eq!(global.rule(), NeverRule::Global);
+        assert_eq!(rebind("", &["", " "]), Rebind::Any);
+        assert_eq!(rebind("", &[]), Rebind::Any);
+        let off = normalize(RawRouting {
+            session_affinity: false,
+            session_affinity_rebind_on_models: &["claude-opus-4-6".to_owned()],
+            ..Default::default()
+        });
+        assert_eq!(off.session_affinity_rebind, Rebind::Any, "ignored without affinity");
+    }
+
+    fn listed_only(model: &str) -> Rebind {
+        Rebind::Models(std::sync::Arc::new([model.to_owned()].into_iter().collect()))
+    }
+
+    /// #255: a session on a listed model is refused instead of moving and keeps its
+    /// binding through a failure, a credential removal and a cooldown reset, like the
+    /// global `never`; the same session on an unlisted model moves and loses those
+    /// bindings. The list names the route model: an alias clients request is matched,
+    /// the upstream model behind it is not. Changing the list keeps every binding.
+    #[test]
+    fn listed_models_never_move_and_unlisted_models_still_do() {
+        use std::sync::Arc;
+        let (a, b) = (cred("a", serde_json::json!({})), cred("b", serde_json::json!({})));
+        let ranks = |_: &Credential| Windows::default();
+        let now = Instant::now();
+        let session = |model: &str| Selection {
+            session: Some("s1".into()),
+            ..selection(model)
+        };
+        let (pinned, free, alias) = (session("pinned"), session("free"), session("pinned-alias"));
+        let idle = Selection {
+            session: Some("s2".into()),
+            ..selection("free")
+        };
+        let p = Policy {
+            session_affinity_rebind: rebind("any", &["pinned", "pinned-alias"]),
+            ..affinity_policy(60)
+        };
+        let mut s = Scheduler::default();
+        s.configure(&Policy::default(), &p);
+        for sel in [&pinned, &free, &alias, &idle] {
+            assert_eq!(s.pick(&tag(&[&a, &b]), sel, &p, now).unwrap().id, "a");
+        }
+        let failure = Outcome::Failure(ExecError::local(500, FailureScope::Credential, "upstream failure"));
+        for sel in [&pinned, &alias] {
+            s.session_result(&a, sel, &failure, &p, None, now);
+        }
+        assert_eq!(
+            s.pick_session(&tag(&[&b]), &pinned, &p, &ranks, now).unwrap_err(),
+            NoPick::Bound("a".into()),
+            "a listed model keeps its binding through a failure"
+        );
+        assert_eq!(
+            s.pick_session(&tag(&[&b]), &alias, &p, &ranks, now).unwrap_err(),
+            NoPick::Bound("a".into()),
+            "a listed alias is a listed route model"
+        );
+        assert_eq!(s.pick(&tag(&[&b]), &free, &p, now).unwrap().id, "b", "unlisted moves");
+        s.session_result(&b, &free, &failure, &p, None, now);
+        assert!(
+            s.affinity.get(&session_keys(&free).unwrap().primary, now).is_none(),
+            "an unlisted failure releases"
+        );
+
+        // Removal and a reset keep the listed models' bindings only.
+        s.reconcile(&[Arc::new(b.clone())]);
+        s.reset("a");
+        assert_eq!(
+            s.pick_session(&tag(&[&b]), &pinned, &p, &ranks, now).unwrap_err(),
+            NoPick::Bound("a".into())
+        );
+        assert!(s.affinity.get(&session_keys(&idle).unwrap().primary, now).is_none());
+
+        // Listing the upstream model behind an alias does not protect the alias.
+        let upstream_only = Policy {
+            session_affinity_rebind: rebind("any", &["claude-opus-4-6"]),
+            ..affinity_policy(60)
+        };
+        let routed = session("opus-alias");
+        let mut s = Scheduler::default();
+        s.configure(&Policy::default(), &upstream_only);
+        assert_eq!(s.pick(&tag(&[&a, &b]), &routed, &upstream_only, now).unwrap().id, "a");
+        assert_eq!(s.pick(&tag(&[&b]), &routed, &upstream_only, now).unwrap().id, "b");
+
+        // Changing the list, or switching to the global never, keeps the bindings.
+        let mut s = Scheduler::default();
+        s.configure(&Policy::default(), &p);
+        assert_eq!(s.pick(&tag(&[&a, &b]), &free, &p, now).unwrap().id, "a");
+        let global = Policy {
+            session_affinity_rebind: Rebind::Never,
+            ..p.clone()
+        };
+        s.configure(&p, &global);
+        assert_eq!(
+            s.pick_session(&tag(&[&b]), &free, &global, &ranks, now).unwrap_err(),
+            NoPick::Bound("a".into()),
+            "existing global never sessions keep their binding"
+        );
+        s.configure(&global, &p);
+        assert_eq!(s.pick(&tag(&[&a, &b]), &free, &p, now).unwrap().id, "a", "still bound");
     }
 
     fn affinity_policy(ttl: u64) -> Policy {

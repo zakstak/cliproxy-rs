@@ -92,6 +92,18 @@ With `never`, a bound conversation is served only by its account:
 
 To leave a stuck conversation, start a new session in the client. `any` is the default. CLIProxyAPI's `quota` value is not supported and works as `any`. Home mode picks accounts remotely and ignores this setting.
 
+To keep only some models' conversations in place, list them instead. Other models then follow `session-affinity-rebind-on`:
+
+```yaml
+routing:
+  session-affinity: true
+  session-affinity-rebind-on: any
+  session-affinity-rebind-on-models:
+    - claude-opus-4-6
+```
+
+A listed model behaves as under `never`, including when its account is removed or its cooldown is reset; other models' conversations move as usual. Name the model as clients request it: for a model alias, list the alias, not the upstream model behind it. Letter case and a thinking suffix such as `claude-opus-4-6(high)` are ignored. Changing the list keeps existing bindings. With `session-affinity-rebind-on: never`, the list changes nothing. Home mode ignores the list too.
+
 ## Cooldowns and limits
 
 When a provider answers 429 (too many requests, or a used-up limit), the proxy rests that account for that model and sends the request to the next ready account:

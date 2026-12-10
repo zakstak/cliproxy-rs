@@ -309,7 +309,7 @@ fn generated_matcher_histories_agree_with_unindexed_reference_model() {
                     );
                 }
                 10 => {
-                    matcher.retain(|a| a != auth);
+                    matcher.retain(|a, _| a != auth);
                     reference.entries.retain(|e| e.auth != auth);
                 }
                 11 if step % 7 == 0 => {

@@ -297,9 +297,13 @@ pub enum Failure {
         cause: Option<String>,
         retry_after: Option<Duration>,
     },
-    /// Under `session-affinity-rebind-on: never`, the session's account cannot serve it
+    /// Under `session-affinity-rebind-on: never` or a model listed in
+    /// `session-affinity-rebind-on-models`, the session's account cannot serve it
     /// ([`AcquireError::Bound`]). Names no account.
-    Bound { retry_after: Option<Duration> },
+    Bound {
+        retry_after: Option<Duration>,
+        rule: crate::runtime::scheduler::NeverRule,
+    },
     /// Every candidate is cooling down for this model.
     Cooldown {
         model: String,
@@ -352,8 +356,8 @@ impl Failure {
             } => unavailable_text(code, "no auth available", providers, model, cause.as_deref()),
             // JSON, like `Cooldown`: OpenAI-shaped routes pass the code through, Claude
             // routes keep the message (which starts with the code).
-            Failure::Bound { .. } => gojson::sorted(&serde_json::json!({
-                "error": { "code": "session_auth_unavailable", "message": BOUND_TEXT }
+            Failure::Bound { rule, .. } => gojson::sorted(&serde_json::json!({
+                "error": { "code": "session_auth_unavailable", "message": bound_text(*rule) }
             })),
             Failure::Cooldown {
                 model,
@@ -401,6 +405,7 @@ impl Failure {
             }
             | Failure::Bound {
                 retry_after: Some(wait),
+                ..
             } if !wait.is_zero() => Some(ceil_seconds(*wait).max(1)),
             _ => None,
         }
@@ -418,9 +423,20 @@ impl Failure {
 
 /// [`Failure::Bound`]'s message: why the request failed and what the client can do, without
 /// naming the account.
-const BOUND_TEXT: &str = "session_auth_unavailable: the account this session is bound to is unavailable, and \
-     routing.session-affinity-rebind-on is never, so the session is not moved to another account; \
-     retry later or start a new session";
+fn bound_text(rule: crate::runtime::scheduler::NeverRule) -> &'static str {
+    match rule {
+        crate::runtime::scheduler::NeverRule::Global => {
+            "session_auth_unavailable: the account this session is bound to is unavailable, and \
+             routing.session-affinity-rebind-on is never, so the session is not moved to another account; \
+             retry later or start a new session"
+        }
+        crate::runtime::scheduler::NeverRule::Model => {
+            "session_auth_unavailable: the account this session is bound to is unavailable, and \
+             routing.session-affinity-rebind-on-models lists this model, so the session is not moved to \
+             another account; retry later or start a new session"
+        }
+    }
+}
 
 /// Go `enrichAuthSelectionError`: a selection error's `code: message` text with the
 /// providers, the model and the last upstream error.
@@ -1237,9 +1253,9 @@ async fn run_routed(
                         signals: Box::new(signals),
                     });
                 }
-                Err(AcquireError::Bound { id, retry_after }) => {
+                Err(AcquireError::Bound { id, retry_after, rule }) => {
                     bound = Some(id);
-                    break Some(Failure::Bound { retry_after });
+                    break Some(Failure::Bound { retry_after, rule });
                 }
                 Err(AcquireError::Unavailable { retry_after, cause }) => {
                     break Some(Failure::Unavailable {
@@ -1255,7 +1271,9 @@ async fn run_routed(
                     });
                 }
             };
-            if policy.session_affinity_never_rebind && (selection.session.is_some() || selection.lcp.is_some()) {
+            if policy.session_affinity_rebind.never(&selection.model)
+                && (selection.session.is_some() || selection.lcp.is_some())
+            {
                 bound = Some(lease.credential.id.clone());
             }
             selection.exclude.push(lease.credential.id.clone());

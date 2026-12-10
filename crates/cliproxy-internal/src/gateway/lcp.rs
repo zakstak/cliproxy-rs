@@ -806,7 +806,7 @@ impl Request {
     /// the mixed-provider picker, so the provider is `mixed`.
     pub fn namespace(&self, model: &str) -> String {
         format!(
-            "lcp:v1::mixed::{}::{}",
+            "{NAMESPACE_PREFIX}{}::{}",
             crate::runtime::scheduler::canonical_model(model),
             self.caller_scope
         )
@@ -845,6 +845,17 @@ fn nests_deeper(body: &[u8], limit: usize) -> bool {
         }
     }
     false
+}
+
+const NAMESPACE_PREFIX: &str = "lcp:v1::mixed::";
+
+/// The canonical model a [`Request::namespace`] was made for: between the fixed prefix
+/// and the caller scope, which is hex or empty and so never holds `::`.
+fn namespace_model(namespace: &str) -> &str {
+    namespace
+        .strip_prefix(NAMESPACE_PREFIX)
+        .and_then(|rest| rest.rsplit_once("::"))
+        .map_or("", |(model, _)| model)
 }
 
 /// Go `MerklePrefixMatch` (and `MerklePrefixBindResult`, which has no credential or
@@ -1128,9 +1139,10 @@ impl Matcher {
         });
     }
 
-    /// Drops the bindings of credentials `keep` rejects (removed credentials).
-    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        let ids = self.ordered_ids(|g| !keep(&g.auth));
+    /// Drops the bindings `keep` rejects, by credential and canonical model (removed
+    /// credentials).
+    pub fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        let ids = self.ordered_ids(|g| !keep(&g.auth, namespace_model(&g.namespace)));
         ids.into_iter().for_each(|id| {
             self.remove_group(id);
         });

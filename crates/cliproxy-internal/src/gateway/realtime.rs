@@ -381,8 +381,8 @@ async fn select_oauth(
                 text: String::from_utf8_lossy(&error.body).into_owned(),
                 retry_after: None,
             },
-            AcquireError::Bound { retry_after, .. } => {
-                let failure = crate::gateway::dispatch::Failure::Bound { retry_after };
+            AcquireError::Bound { retry_after, rule, .. } => {
+                let failure = crate::gateway::dispatch::Failure::Bound { retry_after, rule };
                 Rejection {
                     status: failure.status(),
                     text: failure.text(),
