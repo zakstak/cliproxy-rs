@@ -700,6 +700,42 @@ async fn the_semantic_checks_reject_a_mutated_capture() {
     );
 }
 
+/// #263: Go v8.1.19 (`7fd90c7a`) serves `/muse-code/*` beside `/v1` for the Muse Code
+/// CLI and relays three of them to Meta with a pooled Meta credential. This fork does not
+/// adopt them (docs/NOT-ADOPTED.md, "Muse Code client routes"): each answers the plain
+/// 404 of an unknown path, even with a valid client key and a Meta credential configured,
+/// and nothing reaches the Meta upstream.
+#[tokio::test]
+async fn muse_code_client_routes_are_not_relayed() {
+    let proxy = proxy(Provider::Meta, vec![]).await;
+    let client = wreq::Client::new();
+    for (method, path) in [
+        ("GET", "/muse-code/models"),
+        ("GET", "/muse-code/config?channel=public"),
+        ("POST", "/muse-code/search"),
+        ("POST", "/muse-code/browser_open"),
+        ("POST", "/muse-code/key"),
+        ("GET", "/v1/muse-code/models"),
+    ] {
+        let response = client
+            .request(method.parse().unwrap(), format!("{}{path}", proxy.url))
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .header("content-type", "application/json")
+            .body(r#"{"query":"local question"}"#)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert!(!body.contains(META_KEY), "{method} {path} leaked the Meta key");
+    }
+    assert!(
+        proxy.upstream.http().is_empty(),
+        "a /muse-code request reached the Meta upstream"
+    );
+}
+
 /// Removed providers (#49) stay refused: their client routes answer 410 with migration
 /// guidance through the real router, their settings fail to load, and their model names
 /// never reach a retained upstream.
