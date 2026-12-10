@@ -11,6 +11,7 @@ use crate::protocol::json::{self as gj, Kind, Res};
 
 use crate::translation::codex_claude::{short_to_original, shorten_call_id};
 use crate::translation::common::{sanitize_claude_tool_id, sse_event, trim_space};
+use crate::translation::message_items::MessageItems;
 use crate::translation::stream::GoStream;
 use crate::translation::{Error, ResponseCtx};
 
@@ -38,7 +39,7 @@ struct State {
     short_to_original: HashMap<Vec<u8>, Vec<u8>>,
     has_emitted_tool_use: bool,
     block_index: i64,
-    has_text_delta: bool,
+    messages: MessageItems,
     text_open: bool,
     thinking_open: bool,
     thinking_signature: Vec<u8>,
@@ -600,7 +601,9 @@ impl State {
                 }
             }
             b"response.output_text.delta" => {
-                self.has_text_delta = true;
+                if !root.get("delta").bytes().is_empty() {
+                    self.messages.streamed(&root);
+                }
                 self.finalize_thinking(&mut out);
                 self.start_text(&mut out);
                 self.text_delta(&root.get("delta").bytes(), &mut out);
@@ -642,6 +645,7 @@ impl State {
                         }
                         self.run_queue(&mut out);
                     }
+                    b"message" => self.messages.added(&root, &item),
                     b"reasoning" => {
                         self.stop_text(&mut out);
                         // An earlier reasoning item without output_item.done must not leak
@@ -659,28 +663,24 @@ impl State {
                 let item = root.get("item");
                 match item.get("type").bytes().as_ref() {
                     b"message" => {
-                        if self.has_text_delta {
-                            return vec![out];
-                        }
-                        let content = item.get("content");
-                        if !content.is_array() {
-                            return vec![out];
-                        }
-                        let mut text = vec![];
-                        content.each(|_, part| {
-                            if part.get("type").bytes().as_ref() == b"output_text" {
-                                text.extend_from_slice(&part.get("text").bytes());
-                            }
-                            true
-                        });
-                        if text.is_empty() {
-                            return vec![out];
-                        }
-                        self.finalize_thinking(&mut out);
-                        self.start_text(&mut out);
-                        self.text_delta(&text, &mut out);
+                        // A message's text ends with its item, so the next message's
+                        // text is a block of its own.
                         self.stop_text(&mut out);
-                        self.has_text_delta = true;
+                        // Text that did not stream: each output_text part as a block of
+                        // its own, as a buffered answer shows it.
+                        let content = item.get("content");
+                        if !self.messages.done(&root, &item) && content.is_array() {
+                            for part in content.array() {
+                                let text = part.get("text").bytes();
+                                if part.get("type").bytes().as_ref() != b"output_text" || text.is_empty() {
+                                    continue;
+                                }
+                                self.finalize_thinking(&mut out);
+                                self.start_text(&mut out);
+                                self.text_delta(&text, &mut out);
+                                self.stop_text(&mut out);
+                            }
+                        }
                     }
                     b"function_call" => {
                         self.finalize_thinking(&mut out);

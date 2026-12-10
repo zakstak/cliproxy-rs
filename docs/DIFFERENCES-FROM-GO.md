@@ -223,6 +223,30 @@ to every retained conversion, including the xAI and Meta executors.
   the upstream cannot read are also refused. Go drops these parts or sends them as
   JSON text.
 
+## Tool results and answer messages in Codex translation
+
+These rules apply to the Chat Completions and Claude Messages conversions into Codex,
+including the xAI and Meta executors that share them (#244).
+
+- **Tool results after other messages.** A Chat `tool` message answers the call its
+  `tool_call_id` names even when user, system or assistant messages come between the
+  call and the result. The output is sent where the client placed it. Go v8.0.35 forgets
+  unanswered calls at the next message: it drops such a result, so the upstream gets a
+  call without its output. A tool message without an ID still answers only the latest
+  assistant message's calls. An ID that two unanswered calls of different assistant
+  messages share is not paired after the second one's batch ends; the translated route
+  refuses it. Client call IDs are reserved across the whole request, so a synthesized or
+  shortened ID no longer duplicates an ID that a later message uses.
+- **Message text.** A streamed answer shows every assistant message once. A message
+  whose text arrives only on its `response.output_item.done` is shown from that item,
+  and whether a message already streamed is tracked per output item. Go v8.0.35 shows
+  no such text to a streaming Chat client, and shows it to a streaming Claude client
+  only until any message has streamed text. A streaming Claude client also gets a
+  separate text block for each message. Go's later commentary handling (CLIProxyAPI
+  93ee0b48) moves `commentary` text into `reasoning_content` and puts a blank line
+  between messages. cliproxy-rs does neither, so text stays visible and unchanged
+  ([Codex contract](codex/CONTRACT.md#responses)).
+
 ## IPv4-mapped trusted proxy addresses
 
 A bare IPv4-mapped address in `server.trusted-proxies`, such as

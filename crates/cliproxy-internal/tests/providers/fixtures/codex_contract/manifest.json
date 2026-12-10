@@ -628,6 +628,51 @@
       ],
       "contract": "A first response.create and a continuation naming previous_response_id. Both go on one upstream socket of one account, unchanged.",
       "notes": "Read 2026-11-14; the page shows no revision date. The frame bodies follow the HTTP requirements above; the documented app-server setup itself uses HTTP (supports_websockets false)."
+    },
+    {
+      "name": "sse-messages-done-only",
+      "file": "sse/messages_done_only.sse",
+      "format": "sse",
+      "transport": "http",
+      "direction": "to-client",
+      "endpoints": ["chatgpt", "api-key"],
+      "evidence": "first-party-test",
+      "sources": [
+        "codex-rs/codex-api/src/sse/responses.rs:821-888 parses_items_and_completed: two assistant messages that arrive only as output_item.done, the first with phase commentary"
+      ],
+      "contract": "A message whose text arrives only on its output_item.done is shown once, and each distinct message is shown in order (#244).",
+      "notes": "The first-party test's items in its order; the response ID and usage are placeholders."
+    },
+    {
+      "name": "sse-message-deltas-then-done-only",
+      "file": "sse/message_deltas_then_done_only.sse",
+      "format": "sse",
+      "transport": "http",
+      "direction": "to-client",
+      "endpoints": ["chatgpt", "api-key"],
+      "evidence": "first-party-test",
+      "sources": [
+        "codex-rs/codex-api/src/sse/responses.rs:780-820 partial_answer_phase_survives_item_start_and_completion: output_item.added, an output_text.delta that names no item, then output_item.done",
+        "codex-rs/codex-api/src/sse/responses.rs:394-398 the first-party reader takes output_text.delta without its item_id",
+        "codex-rs/codex-api/src/sse/responses.rs:835-843 a done-only assistant message"
+      ],
+      "contract": "Streamed text belongs to the message it streamed in: a later message without deltas still shows its done text, and the streamed message's done text is not repeated (#244).",
+      "notes": "Combines the first-party partial-answer stream with the second done-only message of parses_items_and_completed; the response ID and usage are placeholders."
+    },
+    {
+      "name": "sse-overlapping-messages",
+      "file": "sse/overlapping_messages.sse",
+      "format": "sse",
+      "transport": "http",
+      "direction": "to-client",
+      "endpoints": ["chatgpt", "api-key"],
+      "evidence": "contract-probe",
+      "sources": [
+        "https://developers.openai.com/api/reference/resources/responses/streaming-events response.output_text.delta: item_id is the ID of the output item that the text delta was added to, and output_index the index of that output item",
+        "https://developers.openai.com/api/reference/resources/responses/streaming-events response.output_item.added and response.output_item.done carry the item and its output_index"
+      ],
+      "contract": "Text deltas belong to the output item they name: while two messages are open, the second message's deltas do not hide the first message's done-only text, and the second message's text is not repeated (#244).",
+      "notes": "Hand-authored probe of per-item attribution, read 2026-12-10. No source shows the ChatGPT backend opening two message items at once."
     }
   ]
 }
