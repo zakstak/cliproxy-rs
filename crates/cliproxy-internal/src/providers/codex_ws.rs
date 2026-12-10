@@ -2685,7 +2685,9 @@ impl CodexExecutor {
         *secrets = socket_secrets.clone();
         if let Some((input, initial)) = steering {
             // The socket now belongs to this connection; bootstrap buffering does not apply.
-            let stream = duplex::Duplex::start(turn, input, initial, req, view, settings.image_generation).await;
+            let activity = exec_session.activity.clone();
+            let stream =
+                duplex::Duplex::start(turn, input, initial, req, view, settings.image_generation, activity).await;
             return socket_secrets.guard_response(Ok(ExecResponse {
                 status: 200,
                 headers: returned,

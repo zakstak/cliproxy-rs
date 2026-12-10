@@ -1567,6 +1567,8 @@ impl Connection {
                 id: self.session.clone(),
                 continuation: ctx.native && ctx.requires_current,
                 lease: None,
+                // Dispatch binds each attempt to the turn's in-flight count.
+                activity: None,
             },
             pinned: (!self.pinned.is_empty()).then(|| self.pinned.clone()),
             on_selected: Some(on_selected),

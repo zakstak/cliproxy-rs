@@ -1021,6 +1021,36 @@ pub struct ExecSession {
     /// `Options.ExecutionLifecycle`). An executor that pools the upstream socket hands
     /// the pick to it; the pick then lasts as long as the socket.
     pub lease: Option<SessionLease>,
+    /// The turn's place in the standalone in-flight counts (`crate::runtime::in_flight`).
+    /// The turn counts as running until its response stream ends. An executor whose
+    /// stream outlives the requests it answers (Codex response steering) reports through
+    /// it when one runs; `None` when nothing counts (Home mode, tests).
+    pub activity: Option<TurnActivity>,
+}
+
+/// Whether a request runs on a response stream that outlives the requests it answers.
+pub trait StreamActivity: Send + Sync {
+    /// `running`: the stream owes its client a reply, or holds one the client has not
+    /// taken yet. Reported on each change.
+    fn running(&self, running: bool);
+}
+
+/// A shared [`StreamActivity`], compared by identity.
+#[derive(Clone)]
+pub struct TurnActivity(pub std::sync::Arc<dyn StreamActivity>);
+
+impl PartialEq for TurnActivity {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TurnActivity {}
+
+impl fmt::Debug for TurnActivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TurnActivity")
+    }
 }
 
 /// A Home pick a pooled upstream socket can keep beyond the turn (Go

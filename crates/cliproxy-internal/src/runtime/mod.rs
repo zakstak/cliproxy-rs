@@ -11,6 +11,7 @@ pub(crate) mod classify;
 pub mod config_diff;
 pub(crate) mod error_events;
 pub mod history;
+pub mod in_flight;
 pub mod quota;
 pub mod refresh;
 pub(crate) mod registrations;
@@ -76,6 +77,8 @@ pub struct Runtime {
     catalogs: Mutex<Option<crate::gateway::model_updater::Session>>,
     /// Config revision, serialized through catalog reconfigure and fallback publication.
     config_commit: Arc<Mutex<u64>>,
+    /// Standalone in-flight requests ([`Runtime::begin_request`]).
+    in_flight: Arc<in_flight::InFlight>,
 }
 
 /// A fallback read's config revision. Publication holds the same lock as config
@@ -159,6 +162,7 @@ impl Runtime {
             codex_refreshes: CodexRefreshes::default(),
             catalogs: Mutex::default(),
             config_commit: Arc::default(),
+            in_flight: Arc::default(),
         };
         rt.publish_policy(policy);
         rt.store
@@ -431,6 +435,21 @@ impl Runtime {
             }
         }
         Ok(lease)
+    }
+
+    /// Opens a dispatched request in the standalone in-flight counts; `None` in Home
+    /// mode, whose execution registry tracks its executions (Go `beginInFlight`).
+    pub(crate) fn begin_request(&self) -> Option<in_flight::Scope> {
+        self.remote_dispatch().is_none().then(|| self.in_flight.begin())
+    }
+
+    /// The standalone in-flight request counts; empty in Home mode (Go
+    /// `InFlightSnapshot`).
+    pub fn in_flight(&self) -> in_flight::Snapshot {
+        if self.remote_dispatch().is_some() {
+            return in_flight::Snapshot::default();
+        }
+        self.in_flight.snapshot()
     }
 
     /// The installed remote dispatcher (Go Home mode), if any.

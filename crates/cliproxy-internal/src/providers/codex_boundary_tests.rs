@@ -144,6 +144,7 @@ async fn refused_bodies_never_reach_the_upstream() {
                 id: "session-FAKE".into(),
                 continuation: false,
                 lease: None,
+                activity: None,
             };
             let error = executor
                 .execute_in_session(&credential, request(source, body.clone(), true, None), &cfg, &session)

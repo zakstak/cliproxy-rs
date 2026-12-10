@@ -769,7 +769,53 @@ fn bootstrap_retries(cfg: &Config) -> usize {
 
 /// Go handlers_stream.go: a stream that failed before its first payload is retried as a
 /// whole request when the status is statusless, auth, quota, timeout or 5xx.
+///
+/// The request counts as in flight (Go b285660f `beginInFlight`) from here, before
+/// credential selection, through every retry, to the end of its response stream or
+/// until the client drops it.
 pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &Trace) -> Result<Done, Failure> {
+    let in_flight = rt.begin_request();
+    if let Some(scope) = &in_flight {
+        let _ = trace.5.set(scope.handle());
+    }
+    let result = bootstrap_retries_counted(rt, call, trace).await;
+    match (result, in_flight) {
+        (Ok(Done::Stream { headers, first, rest }), Some(in_flight)) => Ok(Done::Stream {
+            headers,
+            first,
+            rest: InFlightStream {
+                inner: rest,
+                in_flight: Some(in_flight),
+            }
+            .boxed(),
+        }),
+        (result, _) => result,
+    }
+}
+
+/// A response stream that keeps its request in flight until it ends or is dropped.
+struct InFlightStream {
+    inner: ExecStream,
+    in_flight: Option<crate::runtime::in_flight::Scope>,
+}
+
+impl futures_util::Stream for InFlightStream {
+    type Item = Result<Bytes, ExecError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let item = std::task::ready!(self.inner.poll_next_unpin(cx));
+        if item.is_none() {
+            self.in_flight = None;
+        }
+        std::task::Poll::Ready(item)
+    }
+}
+
+/// [`run_with_bootstrap_retries`] inside its in-flight scope.
+async fn bootstrap_retries_counted(rt: &Arc<Runtime>, call: Call, trace: &Trace) -> Result<Done, Failure> {
     // Go resolves providers before the request runs: an unknown model never starts one.
     let resolved = route(rt, &rt.registry(), &call).map_err(|e| e.failure)?;
     // The usage record's prompt prefix is the client's.
@@ -876,6 +922,9 @@ pub struct Trace(
     Arc<crate::gateway::observability::Clock>,
     /// The client's prompt prefix (`crate::gateway::usage_record::prompt_prefix`).
     std::sync::OnceLock<String>,
+    /// The request's place in the standalone in-flight counts
+    /// ([`run_with_bootstrap_retries`]).
+    std::sync::OnceLock<crate::runtime::in_flight::Handle>,
 );
 
 impl Trace {
@@ -889,6 +938,7 @@ impl Trace {
                 .map(|log| log.capture_sink())
                 .unwrap_or_default(),
             crate::gateway::observability::current_clock(),
+            Default::default(),
             Default::default(),
         );
         if let Some(id) = id.filter(|id| !id.is_empty()) {
@@ -920,6 +970,9 @@ impl Trace {
     }
 
     pub(crate) fn selected(&self, credential: &crate::credential::Credential) {
+        if let Some(in_flight) = self.5.get() {
+            in_flight.selected(&registry::provider_key(credential));
+        }
         let index = crate::config::credentials::auth_index(credential);
         if index.is_empty() {
             return;
@@ -927,6 +980,13 @@ impl Trace {
         let request = self.1.get_or_init(request_id);
         let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{stamp}-{index}-{request}"));
+    }
+
+    /// What a session turn's executor reports the activity of its response stream to
+    /// ([`crate::execution::ExecSession::activity`]): the request's in-flight count.
+    fn activity(&self) -> Option<crate::execution::TurnActivity> {
+        let handle = self.5.get()?.clone();
+        Some(crate::execution::TurnActivity(Arc::new(handle)))
     }
 
     /// The trace ID once a credential was selected.
@@ -1028,6 +1088,7 @@ async fn run_routed(
     let (cfg, policy) = rt.request_snapshot();
     let registry = rt.registry();
     let aliases = registry::global_aliases(&cfg);
+    let activity = trace.activity();
     let (selection_headers, selection_body) = call.selection_inputs();
     let session = crate::gateway::session::resolve(
         call.entry,
@@ -1227,6 +1288,7 @@ async fn run_routed(
                 compact,
                 keep_model: call.selection_model.is_some(),
                 unauthorized: None,
+                activity: activity.as_ref(),
             };
             match attempt(rt, &cfg, &policy, &call, &request, usage.as_ref(), lease, target).await {
                 Attempt::Done(done) => return Ok(done),
@@ -1843,6 +1905,8 @@ async fn remote_round(
                 compact: cx.compact,
                 keep_model: cx.call.selection_model.is_some(),
                 unauthorized,
+                // Home mode counts no in-flight requests here (`Runtime::begin_request`).
+                activity: None,
             };
             let cancelled = lease
                 .remote_cancelled()
@@ -2022,6 +2086,8 @@ struct Target<'a> {
     /// Record an upstream 401 as a Home result (Go `reportHomeUnauthorized` for Home
     /// count-tokens attempts, which no executor reporter records).
     unauthorized: Option<&'a Arc<crate::gateway::usage_record::Facts>>,
+    /// A session turn's [`crate::execution::ExecSession::activity`].
+    activity: Option<&'a crate::execution::TurnActivity>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2125,6 +2191,7 @@ async fn attempt(
         };
         let mut tracker = start(&lease.credential, &mut req);
         let pick = pick.as_ref();
+        let activity = target.activity;
         let execute = |credential: Arc<crate::credential::Credential>, req: ExecRequest| async move {
             let credential = rt.for_executor(&credential);
             match &call.mode {
@@ -2132,6 +2199,7 @@ async fn attempt(
                 CallMode::SessionTurn(turn) => {
                     let session = crate::execution::ExecSession {
                         lease: pick.map(crate::gateway::home_session::Pick::lease),
+                        activity: activity.cloned(),
                         ..turn.session.clone()
                     };
                     rt.executors.execute_in_session(&credential, req, cfg, &session).await

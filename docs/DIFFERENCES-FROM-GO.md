@@ -266,6 +266,38 @@ v8.0.35 sends `""`, and a `usage: null` from the Chat answer is left out. A
 streamed Chat chunk with no text, no finish reason and `usage: null` is dropped,
 as one without `usage` already was.
 
+## In-flight request counts
+
+[#252](https://github.com/zakstak/cliproxy-rs/issues/252) adds
+`GET /v8/management/observability/requests/in-flight`, which Go added after v8.0.35
+(CLIProxyAPI b285660f). It needs the management key and returns counts only, in
+Go's shape:
+
+```json
+{"in_flight": 2, "oldest_started_at": "2026-12-10T06:00:00.123Z", "by_provider": {"claude": 1, "codex": 1}}
+```
+
+As in Go, `oldest_started_at` is left out while nothing runs, and reading the counts
+consumes nothing. The view holds no request data, keys, account identifiers or client
+addresses. A request counts from dispatch, before credential selection, through every
+retry, until its response stream ends or the client leaves. A response that is not
+streamed counts until it is ready. Codex Alpha Search and Realtime calls are not
+counted, as in Go. Home mode serves no Management API, and the counts stay empty
+there because Home's execution registry tracks its executions.
+
+These details differ from Go:
+
+- `by_provider` names the provider of the credential the request selected last. A
+  request still waiting for its first credential counts only in `in_flight`. Go lists
+  it under an empty provider name.
+- Each Responses WebSocket turn counts as one request. A
+  `codex.response-steering` connection keeps one stream open for the rest of the
+  connection. Go counts that stream for as long as the connection lasts. cliproxy-rs
+  counts it only while it serves a request: from the client frame that asks for one,
+  before upstream starts it, or from an automatic successor upstream starts, until
+  the event that ends it has gone out to the client. A frame the proxy answers itself, such as an
+  unsupported frame type, counts until its error event goes out.
+
 ## Compatibility policy
 
 This fork keeps four built-in upstreams: Claude (`claude`), Codex (`codex`), Grok (`xai`) and Muse (`meta`). Functional behaviour is the contract: supported clients, configs and credential files keep working, and provider documentation, first-party clients and verified wire behaviour decide provider behaviour. Go CLIProxyAPI is a source, not an oracle. Go-compatible behaviour stays where a real client, an operator's config or a saved credential needs it, and historical regression inputs retain their original provenance. Active tests specify expected behavior independently. Go parser quirks and Go's exact wire output are not requirements on their own, and no Go comparison or benchmark gates a change ([#45](https://github.com/zakstak/cliproxy-rs/issues/45)). Codex follows its own [contract](codex/CONTRACT.md). A difference that an operator moving from Go would notice is listed on this page.

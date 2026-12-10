@@ -323,6 +323,7 @@ fn session(continuation: bool) -> ExecSession {
         id: "conn-1".into(),
         continuation,
         lease: None,
+        activity: None,
     }
 }
 

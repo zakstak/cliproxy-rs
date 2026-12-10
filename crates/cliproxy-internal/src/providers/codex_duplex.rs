@@ -38,12 +38,17 @@
 //! only records still open settle: as the connection's failure, or as the proxy's
 //! cancellation (`crate::providers::cancel`) when the client left. A frame refused here, or a create
 //! still queued here, never went upstream and gets no record.
+//!
+//! The stream lasts as long as the downstream connection, so the in-flight counts
+//! (`crate::runtime::in_flight`) count its turn only while it serves a request
+//! ([`Duplex::serving`]): from the client frame that asks for one, or the start of an
+//! automatic successor, until the consumer has taken the reply that ends it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::credential::Credential;
-use crate::execution::{ExecError, ExecRequest, ExecStream, FailureScope, UsageSink};
+use crate::execution::{ExecError, ExecRequest, ExecStream, FailureScope, TurnActivity, UsageSink};
 use crate::format::Format;
 use crate::protocol::codex_body::CodexBody;
 use bytes::Bytes;
@@ -310,6 +315,8 @@ pub(super) struct Duplex {
     /// Items for the consumer, in order; `out` takes one at a time.
     outbox: VecDeque<Result<Bytes, ExecError>>,
     out: mpsc::Sender<Result<Bytes, ExecError>>,
+    /// The turn's in-flight count, when it has one.
+    activity: Option<Arc<Activity>>,
     /// The writer task's queue and handle; the task ends with the first write error.
     writes: mpsc::Sender<Outgoing>,
     writer: tokio::task::JoinHandle<Result<(), ExecError>>,
@@ -323,6 +330,51 @@ impl Drop for Duplex {
         self.turn
             .invalidate(&transport("codex websockets executor: duplex closed"), false);
         self.writer.abort();
+    }
+}
+
+/// The in-flight count of the turn this stream serves
+/// ([`crate::execution::ExecSession::activity`]). The turn runs a request while the task
+/// says the stream serves one ([`Duplex::serving`]), and until the consumer is done with
+/// every item handed to it. A consumer asks for the next item only once it handled the
+/// last one (the downstream WebSocket wrote it to the client), so the reply that ends a
+/// request keeps it counted until it went out.
+struct Activity {
+    turn: TurnActivity,
+    state: std::sync::Mutex<ActivityState>,
+}
+
+struct ActivityState {
+    /// [`Duplex::serving`], as the task last saw it.
+    serving: bool,
+    /// Items handed to the consumer that it is not done with.
+    handed: usize,
+    /// What the turn was last told; it runs from dispatch.
+    running: bool,
+}
+
+impl Activity {
+    fn new(turn: TurnActivity) -> Arc<Self> {
+        Arc::new(Self {
+            turn,
+            state: std::sync::Mutex::new(ActivityState {
+                serving: true,
+                handed: 0,
+                running: true,
+            }),
+        })
+    }
+
+    /// Applies `change` and tells the turn when that starts or ends a request. The lock
+    /// orders the reports of the task and the consumer.
+    fn update(&self, change: impl FnOnce(&mut ActivityState)) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut state);
+        let running = state.serving || state.handed > 0;
+        if running != state.running {
+            state.running = running;
+            self.turn.0.running(running);
+        }
     }
 }
 
@@ -386,6 +438,7 @@ impl Duplex {
         req: ExecRequest,
         view: &View<'_>,
         image_generation: crate::protocol::payload::ImageGeneration,
+        activity: Option<TurnActivity>,
     ) -> ExecStream {
         // Turns on a session are serialised, so no other stream holds the frames.
         let frames = input.frames.clone().lock_owned().await;
@@ -407,6 +460,7 @@ impl Duplex {
         ));
         // Go's `out` is unbuffered; one slot lets the task hand over and keep reading.
         let (out, chunks) = mpsc::channel(1);
+        let activity = activity.map(Activity::new);
         let duplex = Self {
             turn,
             observing: None,
@@ -443,6 +497,7 @@ impl Duplex {
             response_active: false,
             outbox: VecDeque::new(),
             out,
+            activity: activity.clone(),
             writes,
             writer,
             done: false,
@@ -450,8 +505,13 @@ impl Duplex {
         // The task runs whether or not the consumer polls, as Go's goroutines do, and
         // ends when the consumer drops the stream.
         tokio::spawn(duplex.run());
-        futures_util::stream::unfold(chunks, |mut chunks| async move {
-            chunks.recv().await.map(|item| (item, chunks))
+        // `handed`: the consumer took an item and now asks for the next, so it is done
+        // with that one.
+        futures_util::stream::unfold((chunks, activity, false), |(mut chunks, activity, handed)| async move {
+            if handed && let Some(activity) = &activity {
+                activity.update(|state| state.handed = state.handed.saturating_sub(1));
+            }
+            chunks.recv().await.map(|item| (item, (chunks, activity, true)))
         })
         .boxed()
     }
@@ -486,6 +546,10 @@ impl Duplex {
             self.turn
                 .conn
                 .set_owed(!self.done && self.observing.is_none() && self.waits_for_upstream());
+            if let Some(activity) = &self.activity {
+                let serving = self.serving();
+                activity.update(|state| state.serving = serving);
+            }
             let deliver = !self.outbox.is_empty();
             if self.done && !deliver {
                 return;
@@ -501,6 +565,9 @@ impl Duplex {
             let step = tokio::select! {
                 permit = self.out.reserve(), if deliver => match permit {
                     Ok(permit) => {
+                        if let Some(activity) = &self.activity {
+                            activity.update(|state| state.handed += 1);
+                        }
                         permit.send(self.outbox.pop_front().expect("an item to deliver"));
                         continue;
                     }
@@ -829,6 +896,17 @@ impl Duplex {
             || self.automatic_active
             || !self.unacknowledged.is_empty()
             || self.accepted.values().any(|parent| *parent != self.waiting_parent)
+    }
+
+    /// Whether the stream serves a request now, for the in-flight counts: the upstream
+    /// owes it a reply ([`Duplex::waits_for_upstream`]), a client request waits here to
+    /// go upstream, or an upstream message or an item for the consumer waits here.
+    fn serving(&self) -> bool {
+        self.waits_for_upstream()
+            || !self.queued_creates.is_empty()
+            || self.deferred_steer.is_some()
+            || self.observing.is_some()
+            || !self.outbox.is_empty()
     }
 
     /// A request about to be sent on a stream that waits for nothing renews the socket's
