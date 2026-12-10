@@ -2111,6 +2111,22 @@ impl Scheduler {
             let Some(force) = force else {
                 return false;
             };
+            let model = canonical_model(record.model.trim());
+            if model.is_empty() && has_model_records && record.quota.reason != "credential_quota" {
+                return false;
+            }
+            // A live cooldown keeps its own failure: the saved hold adds only its forced
+            // deadline, which nothing undercuts (#261).
+            if let Some(live) = self
+                .cooldowns
+                .get_mut(&(c.id.clone(), model.to_owned()))
+                .filter(|s| s.deadline > now)
+            {
+                let force = now + force.duration_since(wall).unwrap_or_default();
+                live.force_until = live.force_until.max(Some(force));
+                live.deadline = live.deadline.max(force);
+                return true;
+            }
             let mut forced = record.clone();
             forced.next_retry_after = Some(record.next_retry_after.map_or(force, |r| r.min(force)));
             forced.quota = crate::persistence::cooldown::Quota {
@@ -2798,6 +2814,45 @@ mod tests {
         // Once the forced portion ends, the entry no longer blocks.
         let ended = start + secs(61);
         assert_eq!(s.wait(&c, "maintained", ended), None);
+    }
+
+    /// #261: restoring an answered saved hold (forced only) onto a live cooldown of the
+    /// same key adds only its forced deadline; the live failure keeps its own status and
+    /// error, so a later recovery still recognizes a live 401.
+    #[test]
+    fn a_forced_only_restore_keeps_the_live_failure() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut s = Scheduler::default();
+        s.record(
+            &c,
+            "m",
+            &Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized")),
+            &p,
+            now,
+        );
+        let saved = crate::persistence::cooldown::Record {
+            auth_id: "a".into(),
+            model: "m".into(),
+            next_retry_after: Some(wall + secs(H)),
+            force_cooldown_until: Some(wall + secs(H)),
+            force_cooldown_evaluated: true,
+            last_error: Some(crate::persistence::cooldown::LastError {
+                message: "unauthorized".into(),
+                http_status: 401,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(s.restore_with(&c, &answered_record(&saved), false, secs(H), now, wall, true));
+        let live = entry(&s, &c, "m");
+        assert_eq!((live.status, live.error.as_str()), (401, "unauthorized"));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
+        // New tokens answer the live 401; the saved hold's forced deadline stays.
+        assert!(s.clear_unauthorized("a", now));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
+        assert_eq!(entry(&s, &c, "m").status, 0);
     }
 
     fn tag<'a>(creds: &[&'a Credential]) -> Vec<(&'a Credential, &'static str)> {

@@ -1655,7 +1655,8 @@ type SessionCloser = Box<dyn Fn(&str) + Send + Sync>;
 
 /// A saved 401 cooldown of `c` that the last refresh of the token set requests use came
 /// after (Go v8.1.19 `restoreCooldownRecordWithOptionsLocked`, #261): the SIWC partition's
-/// while `use_siwc` is on, else the outer tokens'. The new tokens answer it, as
+/// while the executor sends it ([`crate::providers::codex_siwc::enabled`]), else the outer
+/// tokens'. The new tokens answer it, as
 /// [`CredentialStore::recover_unauthorized`] does for a refresh while serving, so only
 /// its forced portion is restored. A quota is never answered by new tokens, and a record
 /// or credential without a time is not known to be older.
@@ -1671,7 +1672,7 @@ fn answered_by_refresh(c: &Credential, record: &crate::persistence::cooldown::Re
         && crate::runtime::scheduler::names_unauthorized(status, &text, record.model.trim().is_empty())
         && record
             .updated_at
-            .zip(if crate::catalog::dynamic::uses_siwc(c) {
+            .zip(if crate::providers::codex_siwc::enabled(c) {
                 crate::providers::codex_siwc::last_refresh(c)
             } else {
                 crate::providers::last_refresh(c)
