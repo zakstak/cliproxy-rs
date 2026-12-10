@@ -1400,10 +1400,24 @@ impl<'a> Ctx<'a> {
         // it and would void it as 5m ones (1h must precede 5m). Upgraded after the
         // four-marker limit, which bounds that work.
         let top = rawjson::get(&body, "cache_control");
-        let top_1h = cpa_owns_cache && cloak::valid_cache_control(&top) && top.get("ttl").str() == "1h";
+        let top_ttl = if cpa_owns_cache && cloak::valid_cache_control(&top) {
+            top.get("ttl").str().trim().to_owned()
+        } else {
+            String::new()
+        };
+        let top_1h = top_ttl == "1h";
         if cpa_owns_cache {
             body = cloak::ensure_cache_control(cloak::materialize_top_level_cache(body));
         }
+        // The caller's TTL choices, read before the four-marker limit can drop an early
+        // breakpoint that carried one (Go bb282dba).
+        // A top-level marker counts too: materializing it may keep a block's own marker.
+        let (caller_5m, caller_1h) = if cpa_owns_cache {
+            let (has_5m, has_1h) = cloak::explicit_ttls(&body);
+            (has_5m || top_ttl == "5m", has_1h || top_1h)
+        } else {
+            (false, false)
+        };
         body = cloak::enforce_cache_limit(body, 4);
         if top_1h {
             body = cloak::upgrade_ttl(body, "1h");
@@ -1411,10 +1425,21 @@ impl<'a> Ctx<'a> {
         body = cloak::strip_prompt_cache_options(body);
         let subagent = signals::subagent(&req.headers, &body);
         let subagent_1h = subagent && signals::subagent_requests_1h(&req.headers, &body);
-        if cpa_owns_cache && self.cli_profile && (!subagent || subagent_1h) && !probe {
-            body = cloak::upgrade_ttl(body, "1h");
-        } else if (probe || (subagent && !subagent_1h)) && !explicit {
-            body = cloak::strip_ttl(body);
+        // `applyClaudeCacheControlTTLPolicy` (Go bb282dba). A caller marker's `ttl` is
+        // never rewritten here. When the caller chose 5m and nowhere 1h, CPA's markers
+        // stay 5m too: a 1h marker before theirs would bill their prefix at the 1h rate.
+        if probe || (subagent && !subagent_1h) {
+            if !explicit {
+                body = cloak::strip_ttl(body);
+            }
+        } else if cpa_owns_cache {
+            let (has_5m, has_1h) = cloak::explicit_ttls(&body);
+            let caller_5m_only = (has_5m || caller_5m) && !has_1h && !caller_1h;
+            if self.cli_profile && !caller_5m_only {
+                body = cloak::upgrade_ttl(body, "1h");
+            } else if has_1h {
+                body = cloak::upgrade_ttl_before_last_1h(body);
+            }
         }
         if !explicit {
             body = cloak::normalize_ttl(body);
