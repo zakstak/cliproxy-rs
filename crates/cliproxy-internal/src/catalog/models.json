@@ -531,7 +531,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Luna",
       "version": "gpt-6.0",
-      "description": "GPT-6 Luna Codex model.",
+      "description": "Fast and affordable model for easier tasks.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -557,73 +557,6 @@
         "web_search": true
       },
       "support_configuration_update": true
-    },
-    {
-      "id": "gpt-6.1-terra",
-      "object": "model",
-      "created": 1792972800,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 6.1 Terra",
-      "version": "gpt-6.0",
-      "description": "GPT-6.1 Terra Codex model.",
-      "context_length": 500000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      },
-      "support_configuration_update": true
-    },
-    {
-      "id": "gpt-5.5",
-      "object": "model",
-      "created": 1776902400,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 5.5",
-      "version": "gpt-5.5",
-      "description": "Frontier model for complex coding, research, and real-world work.",
-      "context_length": 272000,
-      "max_completion_tokens": 128000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      }
     },
     {
       "id": "gpt-5.6-terra",
@@ -633,8 +566,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Terra",
       "version": "gpt-5.6",
-      "description": "Balanced agentic coding model for everyday work.",
-      "context_length": 372000,
+      "description": "Legacy balanced model for agentic coding.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -667,8 +600,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Luna",
       "version": "gpt-5.6",
-      "description": "Fast and affordable agentic coding model.",
-      "context_length": 372000,
+      "description": "Legacy fast model for simpler tasks.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -718,7 +651,8 @@
           "low",
           "medium",
           "high",
-          "xhigh"
+          "xhigh",
+          "max"
         ]
       },
       "supportedInputModalities": [
@@ -805,39 +739,6 @@
       "support_configuration_update": true
     },
     {
-      "id": "gpt-5.5",
-      "object": "model",
-      "created": 1776902400,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 5.5",
-      "version": "gpt-5.5",
-      "description": "Frontier model for complex coding, research, and real-world work.",
-      "context_length": 272000,
-      "max_completion_tokens": 128000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      }
-    },
-    {
       "id": "gpt-6-astra",
       "object": "model",
       "created": 1783616400,
@@ -845,7 +746,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Astra",
       "version": "gpt-6.0",
-      "description": "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in computer use, browsing, software engineering, science, and professional work.",
+      "description": "Previous generation model for complex coding and professional work.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -880,7 +781,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Sol",
       "version": "gpt-6.0",
-      "description": "GPT-6 Sol Codex model.",
+      "description": "Legacy model for coding and everyday work.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -915,8 +816,8 @@
       "type": "openai",
       "display_name": "GPT 6.1 Sol",
       "version": "gpt-6.0",
-      "description": "Latest workhorse model for coding and everyday work.",
-      "context_length": 272000,
+      "description": "Previous generation model for coding and everyday work.",
+      "context_length": 500000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -950,7 +851,7 @@
       "type": "openai",
       "display_name": "GPT 6.1 Terra",
       "version": "gpt-6.0",
-      "description": "GPT-6.1 Terra Codex model.",
+      "description": "Efficient model that excels at visual understanding and computer use.",
       "context_length": 500000,
       "supported_parameters": [
         "tools"
@@ -984,7 +885,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Luna",
       "version": "gpt-6.0",
-      "description": "GPT-6 Luna Codex model.",
+      "description": "Fast and affordable model for easier tasks.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1019,8 +920,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Sol",
       "version": "gpt-5.6",
-      "description": "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research, produce polished documents, and take on your most ambitious work. Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up for harder jobs.",
-      "context_length": 372000,
+      "description": "Legacy model for coding and everyday work.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1053,8 +954,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Terra",
       "version": "gpt-5.6",
-      "description": "Balanced agentic coding model for everyday work.",
-      "context_length": 372000,
+      "description": "Legacy balanced model for agentic coding.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1087,8 +988,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Luna",
       "version": "gpt-5.6",
-      "description": "Fast and affordable agentic coding model.",
-      "context_length": 372000,
+      "description": "Legacy fast model for simpler tasks.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1138,7 +1039,8 @@
           "low",
           "medium",
           "high",
-          "xhigh"
+          "xhigh",
+          "max"
         ]
       },
       "supportedInputModalities": [
@@ -1225,39 +1127,6 @@
       "support_configuration_update": true
     },
     {
-      "id": "gpt-5.5",
-      "object": "model",
-      "created": 1776902400,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 5.5",
-      "version": "gpt-5.5",
-      "description": "Frontier model for complex coding, research, and real-world work.",
-      "context_length": 272000,
-      "max_completion_tokens": 128000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      }
-    },
-    {
       "id": "gpt-6-astra",
       "object": "model",
       "created": 1783616400,
@@ -1265,7 +1134,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Astra",
       "version": "gpt-6.0",
-      "description": "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in computer use, browsing, software engineering, science, and professional work.",
+      "description": "Previous generation model for complex coding and professional work.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1300,7 +1169,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Sol",
       "version": "gpt-6.0",
-      "description": "GPT-6 Sol Codex model.",
+      "description": "Legacy model for coding and everyday work.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1335,8 +1204,8 @@
       "type": "openai",
       "display_name": "GPT 6.1 Sol",
       "version": "gpt-6.0",
-      "description": "Latest workhorse model for coding and everyday work.",
-      "context_length": 272000,
+      "description": "Previous generation model for coding and everyday work.",
+      "context_length": 500000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1370,7 +1239,7 @@
       "type": "openai",
       "display_name": "GPT 6.1 Terra",
       "version": "gpt-6.0",
-      "description": "GPT-6.1 Terra Codex model.",
+      "description": "Efficient model that excels at visual understanding and computer use.",
       "context_length": 500000,
       "supported_parameters": [
         "tools"
@@ -1404,7 +1273,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Luna",
       "version": "gpt-6.0",
-      "description": "GPT-6 Luna Codex model.",
+      "description": "Fast and affordable model for easier tasks.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1439,8 +1308,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Sol",
       "version": "gpt-5.6",
-      "description": "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research, produce polished documents, and take on your most ambitious work. Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up for harder jobs.",
-      "context_length": 372000,
+      "description": "Legacy model for coding and everyday work.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1473,8 +1342,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Terra",
       "version": "gpt-5.6",
-      "description": "Balanced agentic coding model for everyday work.",
-      "context_length": 372000,
+      "description": "Legacy balanced model for agentic coding.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1507,8 +1376,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Luna",
       "version": "gpt-5.6",
-      "description": "Fast and affordable agentic coding model.",
-      "context_length": 372000,
+      "description": "Legacy fast model for simpler tasks.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1558,7 +1427,8 @@
           "low",
           "medium",
           "high",
-          "xhigh"
+          "xhigh",
+          "max"
         ]
       },
       "supportedInputModalities": [
@@ -1652,7 +1522,7 @@
       "type": "openai",
       "display_name": "GPT 5.5",
       "version": "gpt-5.5",
-      "description": "Frontier model for complex coding, research, and real-world work.",
+      "description": "Legacy coding model.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1685,7 +1555,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Astra",
       "version": "gpt-6.0",
-      "description": "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in computer use, browsing, software engineering, science, and professional work.",
+      "description": "Previous generation model for complex coding and professional work.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1720,7 +1590,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Sol",
       "version": "gpt-6.0",
-      "description": "GPT-6 Sol Codex model.",
+      "description": "Legacy model for coding and everyday work.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1755,8 +1625,8 @@
       "type": "openai",
       "display_name": "GPT 6.1 Sol",
       "version": "gpt-6.0",
-      "description": "Latest workhorse model for coding and everyday work.",
-      "context_length": 272000,
+      "description": "Previous generation model for coding and everyday work.",
+      "context_length": 500000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1790,7 +1660,7 @@
       "type": "openai",
       "display_name": "GPT 6.1 Terra",
       "version": "gpt-6.0",
-      "description": "GPT-6.1 Terra Codex model.",
+      "description": "Efficient model that excels at visual understanding and computer use.",
       "context_length": 500000,
       "supported_parameters": [
         "tools"
@@ -1824,7 +1694,7 @@
       "type": "openai",
       "display_name": "GPT 6.0 Luna",
       "version": "gpt-6.0",
-      "description": "GPT-6 Luna Codex model.",
+      "description": "Fast and affordable model for easier tasks.",
       "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
@@ -1859,8 +1729,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Sol",
       "version": "gpt-5.6",
-      "description": "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research, produce polished documents, and take on your most ambitious work. Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up for harder jobs.",
-      "context_length": 921000,
+      "description": "Legacy model for coding and everyday work.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1893,8 +1763,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Terra",
       "version": "gpt-5.6",
-      "description": "Balanced agentic coding model for everyday work.",
-      "context_length": 921000,
+      "description": "Legacy balanced model for agentic coding.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1927,8 +1797,8 @@
       "type": "openai",
       "display_name": "GPT 5.6 Luna",
       "version": "gpt-5.6",
-      "description": "Fast and affordable agentic coding model.",
-      "context_length": 921000,
+      "description": "Legacy fast model for simpler tasks.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -1978,7 +1848,8 @@
           "low",
           "medium",
           "high",
-          "xhigh"
+          "xhigh",
+          "max"
         ]
       },
       "supportedInputModalities": [
@@ -2289,6 +2160,37 @@
     }
   ],
   "meta": [
+    {
+      "id": "muse-ember-1.1",
+      "object": "model",
+      "created": 1796688000,
+      "owned_by": "meta",
+      "type": "meta",
+      "display_name": "Muse Ember 1.1",
+      "name": "muse-ember-1.1",
+      "description": "Meta's smallest multimodal model, built for high-volume agentic workflow execution.",
+      "context_length": 1048576,
+      "max_completion_tokens": 524288,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
     {
       "id": "muse-ember-1.0",
       "object": "model",

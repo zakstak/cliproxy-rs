@@ -152,3 +152,106 @@ fn grok_video_lite_is_a_hidden_video_model() {
     }
     assert!(!image_or_video("grok-imagine-video-2-lite"));
 }
+
+fn template(slug: &str, modalities: Value, extra: Value) -> Value {
+    let mut entry = model();
+    entry["slug"] = json!(slug);
+    entry["display_name"] = json!(slug);
+    entry["input_modalities"] = modalities;
+    entry["supports_image_detail_original"] = json!(true);
+    for (key, value) in extra.as_object().unwrap() {
+        entry[key] = value.clone();
+    }
+    entry
+}
+
+fn build_with(catalog: &Value, ids: &[&str]) -> Vec<Value> {
+    build_with_registry(catalog, ids, &CatalogRegistry)
+}
+
+fn build_with_registry(catalog: &Value, ids: &[&str], registry: &dyn Registry) -> Vec<Value> {
+    let templates = parse_templates(&serde_json::to_vec(catalog).unwrap()).unwrap();
+    let available = ids
+        .iter()
+        .map(|id| GoValue::from_json(&json!({"id": id})).into_object().unwrap())
+        .collect::<Vec<_>>();
+    let models = build_models(&templates, &available, registry, None, None, false, "0.172.0").unwrap();
+    let output = GoValue::Array(models.into_iter().map(GoValue::Object).collect());
+    serde_json::from_slice(&output.marshal()).unwrap()
+}
+
+/// A model this proxy serves but the catalog has no template for is synthesized from
+/// the `gpt-5.5` template. The remote catalog may mark that template `supported_in_api:
+/// false` or hidden; an API-key Codex client would then drop every synthesized model
+/// (openai/codex 44ccf394573c `ModelPreset::filter_by_auth`). Image and video IDs stay
+/// hidden. Go CLIProxyAPI c39b20d4 (issue #8008) fixes the same gap.
+#[test]
+fn synthesized_entries_stay_listed_for_api_key_clients() {
+    let catalog = json!({"models": [
+        template("gpt-5.5", json!(["text", "image"]), json!({"supported_in_api": false, "visibility": "hide"})),
+    ]});
+    // `clip` is an operator alias of a video model.
+    struct Aliased;
+    impl Registry for Aliased {
+        fn lookup(&self, id: &str, _: Option<&str>) -> Option<ModelFacts> {
+            (id == "clip").then(|| ModelFacts {
+                id: id.into(),
+                kind: "xai".into(),
+                metadata_model_id: "grok-imagine-video".into(),
+                ..ModelFacts::default()
+            })
+        }
+        fn providers(&self, _: &str) -> Vec<String> {
+            vec!["xai".into()]
+        }
+        fn web_search(&self, _: &str) -> Option<bool> {
+            Some(false)
+        }
+    }
+    let models = build_with_registry(&catalog, &["gpt-5.5", "custom", "gpt-image-2", "clip"], &Aliased);
+    let find = |slug: &str| models.iter().find(|m| m["slug"] == slug).unwrap();
+    assert_eq!(find("clip")["visibility"], "hide");
+    // The template's own model keeps its first-party flags.
+    assert_eq!(find("gpt-5.5")["supported_in_api"], false);
+    assert_eq!(find("gpt-5.5")["visibility"], "hide");
+    assert_eq!(find("custom")["supported_in_api"], true);
+    assert_eq!(find("custom")["visibility"], "list");
+    assert_eq!(find("gpt-image-2")["visibility"], "hide");
+}
+
+/// Named templates advertise only text and image input, like registry modalities: the
+/// client strips audio from history only when the entry omits it (openai/codex 44ccf394573c
+/// `strip_audio_when_unsupported`). Go CLIProxyAPI 5fec95cf (issue #8036) records a
+/// remote catalog that listed audio for `gpt-6.2-sol`.
+#[test]
+fn named_templates_drop_unsupported_input_modalities() {
+    let catalog = json!({"models": [
+        template("gpt-5.5", json!(["text", "image"]), json!({})),
+        template("audio-vision", json!(["text", "image", "audio"]), json!({})),
+        template("audio-text", json!(["text", "audio"]), json!({})),
+        template("audio-only", json!(["audio"]), json!({})),
+        template("keeps-detail-off", json!(["text", "image"]), json!({"supports_image_detail_original": false})),
+        template("no-input", json!([]), json!({})),
+    ]});
+    let models = build_with(
+        &catalog,
+        &[
+            "audio-vision",
+            "audio-text",
+            "audio-only",
+            "keeps-detail-off",
+            "no-input",
+        ],
+    );
+    let find = |slug: &str| models.iter().find(|m| m["slug"] == slug).unwrap();
+    assert_eq!(find("audio-vision")["input_modalities"], json!(["text", "image"]));
+    assert_eq!(find("audio-vision")["supports_image_detail_original"], true);
+    assert_eq!(find("audio-text")["input_modalities"], json!(["text"]));
+    assert!(find("audio-text").get("supports_image_detail_original").is_none());
+    assert_eq!(find("audio-only")["input_modalities"], json!([]));
+    assert!(find("audio-only").get("supports_image_detail_original").is_none());
+    assert_eq!(find("no-input")["input_modalities"], json!([]));
+    assert!(find("no-input").get("supports_image_detail_original").is_none());
+    // Filtering does not turn on a flag the template left off.
+    assert_eq!(find("keeps-detail-off")["supports_image_detail_original"], false);
+}

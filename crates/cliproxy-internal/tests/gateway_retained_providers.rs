@@ -411,6 +411,55 @@ async fn meta_messages_http_and_stream() {
     round_trip(Provider::Meta, Client::Messages, true).await;
 }
 
+/// #236: Muse Ember 1.1 (dev.meta.ai/docs/muse-ember and /docs/reasoning, read
+/// 2026-12-09) is listed ahead of Ember 1.0, routes to the Meta upstream under its own
+/// ID, and accepts the documented `minimal` to `max` efforts through a model suffix.
+#[tokio::test]
+async fn muse_ember_1_1_is_listed_and_routed() {
+    let models = |proxy: &Proxy| {
+        let url = format!("{}/v1/models", proxy.url);
+        async move {
+            let response = wreq::Client::new()
+                .get(url)
+                .header("authorization", format!("Bearer {CLIENT_KEY}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    for (suffix, effort) in [("(minimal)", "minimal"), ("(max)", "max")] {
+        let proxy = proxy(Provider::Meta, vec![Reply::sse(completed_stream("muse-ember-1.1"))]).await;
+        let ids = models(&proxy).await;
+        let position = |id: &str| {
+            ids.iter()
+                .position(|m| m == id)
+                .unwrap_or_else(|| panic!("{id}: {ids:?}"))
+        };
+        assert!(position("muse-ember-1.1") < position("muse-ember-1.0"), "{ids:?}");
+        assert!(!ids.iter().any(|m| m == "muse-ember-1.1-contributor"), "{ids:?}");
+
+        let model = format!("muse-ember-1.1{suffix}");
+        let answer = send(&proxy, Client::Responses, Client::Responses.body(&model, false)).await;
+        assert_eq!(answer.status, 200, "{model}: {}", answer.body);
+        let [exchange] = proxy
+            .upstream
+            .http()
+            .try_into()
+            .unwrap_or_else(|_| panic!("{model}: one request"));
+        let sent: Value = serde_json::from_slice(&exchange.body).unwrap();
+        assert_eq!(sent["model"], "muse-ember-1.1", "{model}: {sent}");
+        assert_eq!(sent["reasoning"]["effort"], effort, "{model}: {sent}");
+    }
+}
+
 /// Turns on usage statistics for `proxy`.
 fn record_usage(proxy: &Proxy) {
     proxy.rt.usage_queue().configure(

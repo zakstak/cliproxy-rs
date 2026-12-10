@@ -517,9 +517,10 @@ api-keys:
             )
             .unwrap();
             credential.attributes.insert("plan_type".into(), plan.into());
-            let got = resolve(&cfg, &credential, "client-alias", "gpt-5.5(high)").unwrap();
+            // GPT-6 Luna is in every plan section (#235).
+            let got = resolve(&cfg, &credential, "client-alias", "gpt-6-luna(high)").unwrap();
             assert_eq!(got.source, ResolvedSource::CodexOAuth);
-            assert_eq!(got.info.id, "gpt-5.5");
+            assert_eq!(got.info.id, "gpt-6-luna");
             assert!(!got.is_compat());
             assert!(got.info.thinking.is_some());
             assert!(resolve(&cfg, &credential, "client-alias", "nonexistent-codex-model").is_none());
