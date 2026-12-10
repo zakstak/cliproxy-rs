@@ -1428,7 +1428,7 @@ fn ws_error_body(payload: &str) -> Option<(u16, String)> {
 /// `parseCodexWebsocketErrorWithCooling`: an `error` frame that carries an HTTP status,
 /// read as given (also FP2's reading).
 pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecError> {
-    status_frame_error(payload, payload, model_level_cooling)
+    status_frame_error(payload, payload, None, model_level_cooling)
 }
 
 /// [`ws_error`] of the pinned reader's view `payload` of a wrapped frame received as
@@ -1437,7 +1437,15 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
 /// (`responses_websocket.rs:755-806` at 5c3ff1dabf64), so FP2 reads `original` as the body
 /// and the view's `headers`: a positional array has no `/error/code` there, though its
 /// view does (fourth review finding 2). Go's classification reads the view.
-pub(super) fn status_frame_error(payload: &str, original: &str, model_level_cooling: bool) -> Option<ExecError> {
+///
+/// `advice` is the frame's own retry advice (`crate::providers::codex_retry::wrapped`,
+/// #245); a connection limit without any is retried at once.
+pub(super) fn status_frame_error(
+    payload: &str,
+    original: &str,
+    advice: Option<Duration>,
+    model_level_cooling: bool,
+) -> Option<ExecError> {
     let (status, out) = ws_error_body(payload)?;
     let mut headers = HeaderMap::new();
     let raw_headers = rawjson::get(payload, "headers");
@@ -1492,7 +1500,7 @@ pub(super) fn status_frame_error(payload: &str, original: &str, model_level_cool
         )
     };
     let error = response::status_error_raw(status, &out, headers, model_level_cooling);
-    let mut error = response::with_sourced(error, sourced);
+    let mut error = response::advised(response::with_sourced(error, sourced), advice);
     error.addon = addon;
     if error.retry_after.is_none() && connection_limit {
         error.retry_after = Some(Duration::ZERO);
@@ -1511,7 +1519,9 @@ pub(crate) fn upgrade_refusal(status: u16, body: &[u8], handshake: HeaderMap, mo
     }
     let text = String::from_utf8_lossy(body).into_owned();
     let sourced = crate::providers::codex_terminal::reading(status, &text, &handshake);
-    response::with_sourced(response::status_error_raw(status, &text, handshake, false), sourced)
+    let advice = crate::providers::codex_retry::from_headers(&handshake);
+    let error = response::status_error_raw(status, &text, handshake, false);
+    response::advised(response::with_sourced(error, sourced), advice)
 }
 
 /// One upstream message, classified.
@@ -1958,8 +1968,13 @@ pub(super) fn reading(text: &str, event: Option<&crate::providers::codex_event::
     } else {
         None
     };
-    let status_frame =
-        |view: &str| status_frame_error(view, text, cooling).map(|error| Reading::Failure { error, body: None });
+    // Only a frame the pinned reader maps as a wrapped error advises (#245); a status the
+    // wrapped struct refuses leaves the frame to the `error` branch, which reads none.
+    let advises = matches!(wrapped, Some(Wrapped::Status(_) | Wrapped::Retryable(Some(_))));
+    let status_frame = |view: &str| {
+        let advice = advises.then(|| crate::providers::codex_retry::wrapped(text)).flatten();
+        status_frame_error(view, text, advice, cooling).map(|error| Reading::Failure { error, body: None })
+    };
     // The event as received: `response::received_failure` takes the pinned reader's view
     // for Go's classification and FP2's codes from the logical value.
     let terminal = || {
@@ -2302,7 +2317,7 @@ async fn bootstrap(mut turn: Turn, timeout: Option<Duration>, started: Instant) 
                     // Fail over before anything was shown; the downstream session survives.
                     turn.invalidate(&error, false);
                     let body = String::from_utf8_lossy(&error.body).into_owned();
-                    let mut overloaded = response::bootstrap_overload(&body);
+                    let mut overloaded = response::bootstrap_overload(&body, &error);
                     overloaded.delivery = error.delivery;
                     return Err(overloaded);
                 }

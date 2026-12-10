@@ -179,7 +179,11 @@ Failures (`siwc_structured_errors_reach_the_client_unchanged`):
 - A 403 `subscription_sharing_user_not_eligible`, a 429 usage limit and a 503 (usage or
   user unavailable, or admission) keep the status's ordinary handling. The request may try
   another account in the pool once, never the same account again, and each account that
-  answered cools for its status. Credentials are kept. No failure here refuses a token set,
+  answered cools for its status. The 429 `subscription_sharing_usage_limit_exceeded`
+  cools the whole credential, every model, with or without model-level cooling, because
+  the documentation says to pause new requests that use the user's plan and that an
+  app-specific limit can apply (#245); it gets no reset time unless the upstream advises
+  one ([Retry advice](#native-http-route)). Credentials are kept. No failure here refuses a token set,
   so the credential's outer ChatGPT OAuth tokens stay unchanged. Requests never move from
   the SIWC tokens to the outer tokens while `use_siwc` is on (#92). When an operator turns
   `use_siwc` off, the cooldowns the SIWC tokens earned are cleared, and the outer tokens
@@ -597,6 +601,23 @@ The response reaches the client as the upstream sent it:
   retry hint, usage-limit, capacity and overload checks, the #5 context-window
   conversion and the account-failure boundary. The client still receives the event's
   own bytes; #5's converted event embeds the upstream `error` object as sent.
+- Retry advice (#245). The retry time an upstream states with a failure sets the
+  scheduler's cooldown of the account that answered, read as the pinned client reads it
+  (`RetryAfter`, `http-client/src/retry_after.rs`): a delay in ASCII digits or an HTTP
+  date. An HTTP error and a refused WebSocket upgrade advise with their `Retry-After`
+  header, a `response.failed` with its `response.error.headers`
+  (`sse/responses_error.rs:26-31`), and a wrapped WebSocket status frame with its
+  `error.headers`, else its `headers` (`endpoint/responses_websocket.rs:712-731`). A
+  status-less `error` event advises nothing (`sse/responses.rs:375-385`). A usage
+  limit's own reset outranks the advice, and an in-stream overload that fails over keeps
+  it. Headers objects are read as the first-party `Map` holds them: a repeated name
+  keeps its first position and last value, and a later spelling of `Retry-After`
+  replaces an earlier one. The scheduler's per-status rules decide whether
+  it applies. The advice is a reading: the client receives the failure as sent, and
+  nothing is derived the upstream did not send
+  (`crates/cliproxy-internal/src/providers/codex_retry.rs`;
+  `upstream_retry_advice_sets_the_cooldown_on_every_transport` in
+  `crates/cliproxy-internal/tests/gateway_codex_qualify.rs`).
 - An upstream HTTP error keeps its classification for the scheduler, and the client
   receives the upstream's status, body and filtered headers unchanged
   (`ExecError::delivered_status`). The scheduler may classify a usage or capacity limit
