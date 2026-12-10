@@ -46,6 +46,18 @@ updates, and service tiers. The proxy preserves those flags and native request
 bytes. The release's model-specific cloud adapter changes cover Bedrock and
 Vertex, which this fork does not support.
 
+## GPT-6 local token estimates
+
+A local token count for a Codex `gpt-6`, `gpt-6.N` or `gpt-6-*` model, such as
+`gpt-6.2-sol`, uses `o200k_base` instead of `cl100k_base`. Go v8.0.35 falls back to
+`cl100k_base` for these models; Go adopts `o200k_base` in
+[`fff7817b`](https://github.com/router-for-me/CLIProxyAPI/commit/fff7817b744fb438375ec0b4e80755cfb1decf19).
+OpenAI has not published GPT-6's tokenizer, so the count stays an estimate marked
+`x-cliproxy-token-count: local-estimate`. The number can change: the Chinese
+sentence in the GPT-6 token-count test counts as 24 `cl100k_base` tokens and 16
+`o200k_base` tokens. Other models, including names like `gpt-60`,
+keep their current encoding.
+
 ## xAI OAuth expiry limits
 
 Unrepresentable xAI token lifetimes now leave the saved expiry unknown instead of
