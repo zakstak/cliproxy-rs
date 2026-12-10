@@ -1168,21 +1168,25 @@ fn attempted(e: &ExecError) -> bool {
 /// its query (deliberate difference: Go prints the URL). The value is synthetic.
 #[tokio::test]
 async fn dial_failure_omits_the_url() {
-    // A loopback port with nothing listening.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A loopback peer that closes every connection before answering the upgrade.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
     let attrs = serde_json::json!({"api_key": "xai-key"});
     let target = Target::new(
         &credential("xai-dial", &attrs, ""),
         format!("ws://127.0.0.1:{port}/v1/responses?key=placeholder-query-value"),
         &Config::default(),
     );
-    let Err(Dial::Failed(error)) = dial_once(&wreq::Client::new(), &target, &HeaderMap::new()).await else {
-        panic!("dial to a closed port did not fail as a transport error");
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+    let Err(Dial::Failed(error)) = dial_once(&client, &target, &HeaderMap::new()).await else {
+        panic!("a dial the peer closed did not fail as a transport error");
     };
+    peer.abort();
     let text = String::from_utf8_lossy(&error.body);
     assert!(text.starts_with("xai websockets executor: dial failed: "), "{text}");
     assert!(!text.contains("placeholder-query-value"), "{text}");

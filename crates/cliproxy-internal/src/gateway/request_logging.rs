@@ -633,7 +633,7 @@ impl RequestLog {
                     if info.url.is_empty() {
                         String::from("<unknown>")
                     } else {
-                        logged_url(info.url)
+                        logged_url(&sent.scrub_str(info.url))
                     }
                 )
                 .unwrap();
@@ -697,7 +697,7 @@ impl RequestLog {
                 if record.upstream.error {
                     part.push(b'\n');
                 }
-                writeln!(part, "Error: {}", logged_text(error)).unwrap();
+                writeln!(part, "Error: {}", logged_text(&sent.scrub_str(error))).unwrap();
                 record.api_response.append(&record.state.dir, &sent.scrub(&part));
                 record.upstream.error = true;
             }
@@ -733,7 +733,7 @@ impl RequestLog {
             WebsocketRequest(info) => {
                 let mut part = websocket_event("api.websocket.request");
                 if !info.url.is_empty() {
-                    writeln!(part, "Upstream URL: {}", logged_url(info.url)).unwrap();
+                    writeln!(part, "Upstream URL: {}", logged_url(&sent.scrub_str(info.url))).unwrap();
                 }
                 upstream_auth(&mut part, &info);
                 part.extend_from_slice(b"Headers:\n");
@@ -769,7 +769,7 @@ impl RequestLog {
                 if !stage.is_empty() {
                     writeln!(part, "Stage: {stage}").unwrap();
                 }
-                writeln!(part, "Error: {}", logged_text(error)).unwrap();
+                writeln!(part, "Error: {}", logged_text(&sent.scrub_str(error))).unwrap();
                 if let Some(cause) = cause.filter(|c| !c.trim().is_empty()) {
                     writeln!(part, "Cause: {}", logged_cause(cause)).unwrap();
                 }
@@ -1579,21 +1579,34 @@ fn logged_url(url: &str) -> String {
 
 /// The text of an upstream `Error:` line, with every URL in it passed through
 /// [`logged_url`]: error texts can quote the upstream URL, query key included. A URL
-/// runs from its scheme to the next whitespace, quote or angle bracket, less trailing
-/// sentence punctuation; punctuation inside it is masked with it, and a span holding a
-/// second URL is replaced whole. Walks the text once.
+/// starts at its scheme before `://`, or at a `//` that starts a word (a
+/// scheme-relative URL), and runs to the next whitespace, quote or angle bracket, less
+/// trailing sentence punctuation; punctuation inside it is masked with it. A span that
+/// holds a second `//` after its authority (another URL glued to it) is replaced whole.
+/// The caller scrubs the values the request carried first, since masking would
+/// otherwise leave pieces of them that the scrub no longer recognises. Walks the text
+/// once.
 fn logged_text(text: &str) -> String {
     let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(i) = rest.find("://") {
-        // The scheme ends at `i`; it starts after the last non-scheme character.
-        let start = rest[..i]
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !scheme_char(c))
-            .map_or(0, |(j, c)| j + c.len_utf8());
-        let after = i + 3;
+    while let Some(i) = rest.find("//") {
+        let before = rest[..i].chars().next_back();
+        let start = if before == Some(':') {
+            // The scheme ends at the `:`; it starts after the last non-scheme character.
+            rest[..i - 1]
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !scheme_char(c))
+                .map_or(0, |(j, c)| j + c.len_utf8())
+        } else if before.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '<' | '`' | '=')) {
+            i
+        } else {
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+            continue;
+        };
+        let after = i + 2;
         let end = rest[after..]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
             .map_or(rest.len(), |j| after + j);
@@ -1603,8 +1616,8 @@ fn logged_text(text: &str) -> String {
         let masked = logged_url(&rest[start..end]);
         // Another URL glued to this one (`https://a/x,https://b/y?token=t`) was not
         // masked as a URL of its own, so the whole span goes.
-        let head = masked.find("://").map_or(masked.len(), |j| j + 3);
-        if masked[head..].contains("://") {
+        let head = masked.find("//").map_or(masked.len(), |j| j + 2);
+        if masked[head..].contains("//") {
             out.push_str(REDACTED);
         } else {
             out.push_str(&masked);
@@ -4182,10 +4195,26 @@ mod tests {
                 error: "dial failed: error sending request for uri (ws://127.0.0.1:9/v1?key=QUERY-h1dden-err-2/responses)",
                 cause: None,
             });
+            // A value the request carried is scrubbed before the URL is masked, so no
+            // piece of it survives the masking.
+            let sent = crate::execution::SentCredentials::new(["bound-placeholder-0007"]);
+            sink.record_sent(
+                Request(upstream_request(
+                    "https://proxy.example/v1?auth=bound-placeholder-0007",
+                    &[],
+                    b"",
+                )),
+                &sent,
+            );
+            sink.record_sent(
+                ResponseError("uri (https://proxy.example/v1?auth=bound-placeholder-0007): closed"),
+                &sent,
+            );
         })
         .await;
         let content = String::from_utf8(content).unwrap();
         assert!(!content.contains("h1dden"), "{content}");
+        assert!(!content.contains("bound-") && !content.contains("0007"), "{content}");
         assert!(
             !content.contains("alice") && !content.contains("bob:") && !content.contains("carol"),
             "{content}"
@@ -4269,6 +4298,7 @@ mod tests {
             "https://a.example/x,https://u:pw@b.example/y",
             "https://a.example/x?alt=sse,https://b.example/y?token=SENTINEL-0002",
             "https://a.example/x#f,https://b.example/y?key=SENTINEL-0003",
+            "https://a.example/x,//u:pw@b.example/y",
         ] {
             assert_eq!(logged_text(&format!("({glued}): x")), "(<redacted>): x", "{glued}");
         }
@@ -4278,6 +4308,14 @@ mod tests {
             "\u{e9}https://h.example/v?token=abcd...ijkl \u{e9}"
         );
         assert_eq!(logged_text("\u{e9}://x"), "\u{e9}://x");
+        // A scheme-relative URL that starts a word is a URL too; a `//` inside a word
+        // is not.
+        assert_eq!(
+            logged_text("refused (//u:p@relay.example/v1?key=SENTINEL-0004): x"),
+            "refused (//<redacted>@relay.example/v1?key=SENT...0004): x"
+        );
+        assert_eq!(logged_text("a//b c // d"), "a//b c // d");
+        assert_eq!(logged_text("https://a.example/x//u:p@b.example/y: x"), "<redacted>: x");
         // A scheme-like text inside a query value is masked with the value.
         assert_eq!(
             logged_text("https://h.example/v1?token=abc://SENTINEL-0001"),
