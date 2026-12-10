@@ -833,15 +833,16 @@ fn standalone_tool_output(item: &Res<'_>, output: &Res<'_>, drops: &mut common::
     let mut dropped_marker = None;
     if output.is_array() {
         let mut parts: Vec<Vec<u8>> = vec![];
+        // Whether the last kept part holds a marker, tracked rather than read back so a
+        // run of blank parts after a large document does not rescan it each time.
+        let mut last_marked = false;
         output.each(|_, part| {
             let Some(mut p) = tool_output_part(&part, drops) else {
                 return true;
             };
             if !visible(&p) {
                 match parts.last_mut() {
-                    Some(prev) if !gj::get(prev, "cache_control").exists() => {
-                        attach_marker(prev, &part);
-                    }
+                    Some(prev) if !last_marked => last_marked = attach_marker(prev, &part),
                     Some(_) => {}
                     None if common::valid_cache_control(&part.get("cache_control")) => {
                         dropped_marker = Some(part);
@@ -850,12 +851,12 @@ fn standalone_tool_output(item: &Res<'_>, output: &Res<'_>, drops: &mut common::
                 }
                 return true;
             }
-            attach_marker(&mut p, &part);
+            last_marked = attach_marker(&mut p, &part);
             parts.push(p);
             true
         });
         if let Some(last) = parts.last_mut() {
-            if !gj::get(last, "cache_control").exists() {
+            if !last_marked {
                 attach_marker(last, item);
             }
             return parts;
@@ -2354,7 +2355,8 @@ mod cache_marker_tests {
         part
     }
     fn pdf(marker: Option<Value>) -> Value {
-        let mut part = json!({"type":"input_file","filename":"report.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQ="});
+        let mut part =
+            json!({"type":"input_file","filename":"report.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQ="});
         if let Some(marker) = marker {
             part["cache_control"] = marker;
         }
@@ -2401,7 +2403,9 @@ mod cache_marker_tests {
                 let sent = convert(json!([user("q"), call, out]));
                 let result = tool_result(&sent);
                 assert_eq!(result.get("cache_control").cloned(), want, "{name} {kind}: {sent}");
-                let content = result["content"].as_array().unwrap_or_else(|| panic!("{name} {kind}: {sent}"));
+                let content = result["content"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name} {kind}: {sent}"));
                 let kinds: Vec<_> = content.iter().map(|b| b["type"].as_str().unwrap()).collect();
                 let want_kinds: Vec<_> = parts
                     .as_array()
@@ -2467,11 +2471,16 @@ mod cache_marker_tests {
     /// whether the output is paired or not, and whichever part carries the marker.
     #[test]
     fn marked_unsupported_tool_output_media_is_still_refused() {
-        let audio = json!({"type":"input_audio","input_audio":{"data":"aGVsbG8=","format":"wav"},"cache_control":five()});
+        let audio =
+            json!({"type":"input_audio","input_audio":{"data":"aGVsbG8=","format":"wav"},"cache_control":five()});
         let file_id = json!({"type":"input_file","file_id":"file-abc","cache_control":hour()});
         let video = json!({"type":"input_video","video_url":"https://example.test/v.mp4"});
         for (name, parts, refusal) in [
-            ("marked audio", json!([text("a", None), audio]), "input_audio in a tool output"),
+            (
+                "marked audio",
+                json!([text("a", None), audio]),
+                "input_audio in a tool output",
+            ),
             ("marked file id only", json!([file_id]), "input_file in a tool output"),
             (
                 "video before a marked text",

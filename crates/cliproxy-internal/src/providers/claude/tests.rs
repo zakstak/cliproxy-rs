@@ -792,7 +792,10 @@ async fn responses_tool_output_markers_reach_claude() {
             let content = result["content"].as_array().unwrap();
             let got: Vec<_> = content.iter().map(|b| b["type"].as_str().unwrap()).collect();
             assert_eq!(got, kinds, "{name}: {sent}");
-            assert!(content.iter().all(|b| b.get("cache_control").is_none()), "{name}: {sent}");
+            assert!(
+                content.iter().all(|b| b.get("cache_control").is_none()),
+                "{name}: {sent}"
+            );
         }
         assert!(!signals::has_1h_ttl(&prepared.body), "{name}: {sent}");
         assert_ttl_order(&prepared.body, "responses tool output");
