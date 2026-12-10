@@ -2064,7 +2064,9 @@ async fn decode_body(
                 decoder.multiple_members(true);
                 Box::pin(decoder)
             }
-            "gzip" if !request => {
+            // Requests and responses; only a request may use the `x-gzip` alias, as the
+            // handler's decoder accepts it (a response allows the exact list above).
+            "gzip" | "x-gzip" => {
                 let mut decoder = GzipDecoder::new(body.as_slice());
                 decoder.multiple_members(true);
                 Box::pin(decoder)
@@ -3279,15 +3281,53 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The log's copy of a gzip request body is decoded like the handler's (Go 6e7a1b29),
+    /// and stops at the request's configured limit.
     #[tokio::test]
-    async fn undecodable_sdp_bodies_never_reach_the_log_raw() {
+    async fn gzip_request_logs_decode_within_the_configured_limit() {
         use async_compression::tokio::bufread::GzipEncoder;
         let dir = scratch();
-        let sdp = b"v=0\r\na=ice-ufrag:SECRETUFRAG\r\na=ice-pwd:SECRETPASSWORD0123456789\r\n".repeat(64);
+        let text = sample_text(64 << 10);
         let mut gzip = Vec::new();
-        GzipEncoder::new(sdp.as_slice()).read_to_end(&mut gzip).await.unwrap();
-        // gzip is never decoded for a captured request; the 16 MiB window is refused.
-        for (encoding, body) in [("gzip", gzip), ("zstd", zstd_frame(&sdp, 24, false))] {
+        GzipEncoder::new(text.as_slice()).read_to_end(&mut gzip).await.unwrap();
+        for encoding in ["gzip", "x-gzip", "identity, GZIP"] {
+            let (forwarded, log) = logged_post(&dir, true, encoding, gzip.clone(), None, false).await;
+            assert_eq!(forwarded, gzip, "{encoding}: the handler reads the bytes as sent");
+            assert!(find(&log, &text), "{encoding}: decoded in the log");
+            assert!(!find(&log, b"[DECOMPRESSED REQUEST BODY TRUNCATED]"), "{encoding}");
+        }
+        let limit = 16u64 << 10;
+        for enabled in [false, true] {
+            let (forwarded, log) = logged_post(&dir, enabled, "gzip", gzip.clone(), Some(limit), false).await;
+            assert_eq!(forwarded, gzip);
+            assert!(
+                find(&log, &text[..limit as usize]),
+                "enabled={enabled}: the permitted prefix"
+            );
+            assert!(
+                !find(&log, &text[..limit as usize + 1]),
+                "enabled={enabled}: nothing past it"
+            );
+            assert!(
+                find(&log, b"[DECOMPRESSED REQUEST BODY TRUNCATED]"),
+                "enabled={enabled}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn undecodable_sdp_bodies_never_reach_the_log_raw() {
+        use async_compression::tokio::bufread::BrotliEncoder;
+        let dir = scratch();
+        let sdp = b"v=0\r\na=ice-ufrag:SECRETUFRAG\r\na=ice-pwd:SECRETPASSWORD0123456789\r\n".repeat(64);
+        let mut brotli = Vec::new();
+        BrotliEncoder::new(sdp.as_slice())
+            .read_to_end(&mut brotli)
+            .await
+            .unwrap();
+        // br is never decoded for a captured request; the 16 MiB window is refused.
+        for (encoding, body) in [("br", brotli), ("zstd", zstd_frame(&sdp, 24, false))] {
             for enabled in [false, true] {
                 let (forwarded, log) = logged_post(&dir, enabled, encoding, body.clone(), None, true).await;
                 assert_eq!(forwarded, body);
@@ -3308,7 +3348,7 @@ mod tests {
         let mut gzip = Vec::new();
         GzipEncoder::new(sdp.as_slice()).read_to_end(&mut gzip).await.unwrap();
         let cases = [
-            vec![HeaderValue::from_static("identity"), HeaderValue::from_static("gzip")],
+            vec![HeaderValue::from_static("gzip"), HeaderValue::from_static("br")],
             vec![HeaderValue::from_bytes(b"gzip\xff").unwrap()],
             vec![
                 HeaderValue::from_static("identity"),
@@ -3331,15 +3371,26 @@ mod tests {
             }
         }
         // A valid repeated list is decoded in reverse field order, then redacted.
-        let zstd = zstd_frame(&sdp, 20, false);
-        let encodings = [HeaderValue::from_static("identity"), HeaderValue::from_static("zstd")];
-        for enabled in [false, true] {
-            let (forwarded, log) =
-                logged_post_headers(&dir, enabled, &encodings, zstd.clone(), None, true, enabled).await;
-            assert_eq!(forwarded, zstd);
-            assert!(!find(&log, b"SECRET"));
-            assert!(!find(&log, b"[REQUEST BODY OMITTED"), "supported coding decoded");
-            assert!(find(&log, b"v=0"));
+        let zstd_gzip = zstd_frame(&gzip, 20, false);
+        let valid = [
+            (["identity", "zstd"], zstd_frame(&sdp, 20, false)),
+            (["identity", "gzip"], gzip.clone()),
+            (["identity", "x-gzip"], gzip.clone()),
+            (["gzip", "zstd"], zstd_gzip),
+        ];
+        for (names, body) in valid {
+            let encodings = names.map(HeaderValue::from_static);
+            for enabled in [false, true] {
+                let (forwarded, log) =
+                    logged_post_headers(&dir, enabled, &encodings, body.clone(), None, true, enabled).await;
+                assert_eq!(forwarded, body, "{names:?}");
+                assert!(!find(&log, b"SECRET"), "{names:?} enabled={enabled}");
+                assert!(
+                    !find(&log, b"[REQUEST BODY OMITTED"),
+                    "{names:?} enabled={enabled}: supported coding decoded"
+                );
+                assert!(find(&log, b"v=0"), "{names:?} enabled={enabled}");
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -1003,7 +1003,7 @@ pub async fn create(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     client_request: axum::extract::Request,
 ) -> Response {
@@ -1039,7 +1039,7 @@ pub async fn create(
             create_request_from_form(&headers, uri.query(), &body, limit.0).map_err(|e| (400, e))
         }
         // Go `readVideosCreateRequest`: `ReadRequestBody`, then the JSON check.
-        (_, Ok(body)) => crate::gateway::openai::decode_body(&headers, body, limit.0).and_then(|body| {
+        (_, Ok(body)) => crate::gateway::request_body::decode(&mut headers, body, limit.0).and_then(|body| {
             if gj::std_valid(&body) {
                 Ok(body.to_vec())
             } else {
@@ -1098,11 +1098,11 @@ pub async fn native_post(
     peer: dispatch::Peer,
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let body = match body.map(|body| crate::gateway::openai::read_body(&headers, body, limit.0)) {
+    let body = match body.map(|body| crate::gateway::request_body::read(&mut headers, body, limit.0)) {
         Ok(Ok(body)) => body,
         Ok(Err(response)) => return *response,
         Err(rejection) => return read_failed(&rejection),

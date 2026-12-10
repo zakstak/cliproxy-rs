@@ -45,6 +45,7 @@ pub fn ensure_dd(id: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn messages(
     State(rt): State<Arc<Runtime>>,
     Extension(caller): Extension<Caller>,
@@ -52,6 +53,7 @@ pub async fn messages(
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     handle(
@@ -61,12 +63,14 @@ pub async fn messages(
         &uri,
         matched.as_ref(),
         headers,
+        limit,
         body,
         Operation::Generate,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn count_tokens(
     State(rt): State<Arc<Runtime>>,
     Extension(caller): Extension<Caller>,
@@ -74,6 +78,7 @@ pub async fn count_tokens(
     matched: Option<MatchedPath>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     handle(
@@ -83,6 +88,7 @@ pub async fn count_tokens(
         &uri,
         matched.as_ref(),
         headers,
+        limit,
         body,
         Operation::CountTokens,
     )
@@ -141,7 +147,8 @@ async fn handle(
     peer: Option<std::net::SocketAddr>,
     uri: &axum::http::Uri,
     matched: Option<&MatchedPath>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
+    limit: crate::gateway::body_limit::Limit,
     body: Result<Bytes, BytesRejection>,
     operation: Operation,
 ) -> Response {
@@ -149,7 +156,10 @@ async fn handle(
     // enables them.
     tracing::trace!(target: "cpa_latency", stage = "handler");
     let mut body = match body {
-        Ok(body) => body,
+        Ok(body) => match crate::gateway::request_body::read(&mut headers, body, limit.0) {
+            Ok(body) => body,
+            Err(response) => return *response,
+        },
         Err(rejection) => return read_failed(&rejection),
     };
     let fields = peek(&body);
