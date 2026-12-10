@@ -107,13 +107,19 @@ fn bearer(header: &[u8]) -> &[u8] {
 /// `url.ParseQuery(q).Get(name)`: the first value whose decoded name matches. Pairs with
 /// a `;` or a malformed escape in the name or value are skipped, as Go does.
 pub(crate) fn query_get(query: &str, name: &str) -> Option<Vec<u8>> {
+    query_values(query, &[name]).next()
+}
+
+/// Every value whose decoded name is one of `names`, in query order, skipping the pairs
+/// [`query_get`] skips.
+pub(crate) fn query_values<'a>(query: &'a str, names: &'a [&'a str]) -> impl Iterator<Item = Vec<u8>> + 'a {
     query
         .split('&')
         .filter(|p| !p.is_empty() && !p.contains(';'))
-        .find_map(|pair| {
+        .filter_map(move |pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let (k, v) = (unescape(k)?, unescape(v)?);
-            (k == name.as_bytes()).then_some(v)
+            names.iter().any(|name| k == name.as_bytes()).then_some(v)
         })
 }
 

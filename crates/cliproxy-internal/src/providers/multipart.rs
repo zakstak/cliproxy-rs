@@ -40,6 +40,8 @@ impl Part {
 pub struct Form {
     pub values: Vec<(String, Vec<Vec<u8>>)>,
     pub files: Vec<(String, Vec<Part>)>,
+    /// Every text value in arrival order, as indices into `values` and its list.
+    order: Vec<(usize, usize)>,
 }
 
 impl Form {
@@ -51,6 +53,15 @@ impl Form {
             .and_then(|(_, v)| v.first())
             .map(|v| String::from_utf8_lossy(v).into_owned())
             .unwrap_or_default()
+    }
+
+    /// Every value of the fields named `keys`, in arrival order across those fields.
+    pub fn values_in_order(&self, keys: &[&str]) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|&&(key, _)| keys.contains(&self.values[key].0.as_str()))
+            .map(|&(key, value)| String::from_utf8_lossy(&self.values[key].1[value]).into_owned())
+            .collect()
     }
 
     pub fn files(&self, key: &str) -> &[Part] {
@@ -550,7 +561,8 @@ pub fn read_form(body: &[u8], boundary: &str) -> Result<Form, String> {
             continue;
         }
         if part.filename.is_empty() {
-            push(&mut form.values, part.name, part.body);
+            let at = push(&mut form.values, part.name, part.body);
+            form.order.push(at);
         } else {
             let name = part.name.clone();
             push(&mut form.files, name, part);
@@ -610,10 +622,17 @@ pub fn format_media_type(media: &str, params: &BTreeMap<&str, &[u8]>) -> Option<
     Some(out)
 }
 
-fn push<T>(list: &mut Vec<(String, Vec<T>)>, key: String, value: T) {
-    match list.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, values)) => values.push(value),
-        None => list.push((key, vec![value])),
+/// Appends `value` under `key`; its position as (key index, value index).
+fn push<T>(list: &mut Vec<(String, Vec<T>)>, key: String, value: T) -> (usize, usize) {
+    match list.iter().position(|(k, _)| *k == key) {
+        Some(at) => {
+            list[at].1.push(value);
+            (at, list[at].1.len() - 1)
+        }
+        None => {
+            list.push((key, vec![value]));
+            (list.len() - 1, 0)
+        }
     }
 }
 

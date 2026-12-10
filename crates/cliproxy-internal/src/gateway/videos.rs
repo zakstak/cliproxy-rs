@@ -486,14 +486,115 @@ fn create_request_from_form(
     if !value.trim().is_empty() {
         gj::set_str(&mut out, "input_reference.file_id", value.trim());
     }
-    let refs = post_form("reference_image_urls");
-    for reference in refs.trim().split(',') {
-        let reference = reference.trim();
-        if !reference.is_empty() {
-            gj::set_str(&mut out, "reference_image_urls.-1", reference);
-        }
+    // Every value of both field spellings in the order sent. Go v8.1.19 (d3ec7abe)
+    // reads all `reference_image_urls` values before the `[]` ones.
+    const REFERENCE_KEYS: &[&str] = &["reference_image_urls", "reference_image_urls[]"];
+    let values: Vec<String> = match &form {
+        Some(form) => form.values_in_order(REFERENCE_KEYS),
+        None => crate::gateway::access::query_values(&encoded, REFERENCE_KEYS)
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .collect(),
+    };
+    let mut references = Vec::new();
+    for value in &values {
+        form_reference_urls(value, &mut references);
+    }
+    if !references.is_empty() {
+        // One write, so a form with many references stays linear in its size.
+        let list = serde_json::to_string(&references).map_err(|e| e.to_string())?;
+        gj::set_raw(&mut out, "reference_image_urls", list);
     }
     Ok(out)
+}
+
+/// The references one `reference_image_urls` form value names, appended to `out` in
+/// order (Go v8.1.19 `parseReferenceImageURLFormValue`, d3ec7abe).
+///
+/// A value that is a JSON array gives its strings and the `url` or `image_url.url`
+/// string of its objects, as the JSON body's `reference_images` items do; other items
+/// are skipped. Any other value is a comma-separated list in which a comma ends a
+/// reference only before the next `http://`, `https://` or `data:` reference or at the
+/// end of the value. A URL with commas therefore stays whole: a CDN transform path
+/// (`w=800,q=80`), consecutive commas, or a data URL, whose first comma always
+/// separates its media type from its payload. Blank items are dropped, so a list's
+/// trailing comma stays a separator, as it always was; a URL that ends in a comma needs
+/// a JSON array value. Before d3ec7abe, every comma split the value.
+fn form_reference_urls(raw: &str, out: &mut Vec<String>) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    if raw.starts_with('[') && gj::valid(raw.as_bytes()) {
+        let list = gj::parse(raw.as_bytes());
+        if list.is_array() {
+            for item in list.array() {
+                let url = if item.kind == Kind::String {
+                    item.str().trim().to_owned()
+                } else if item.is_object() {
+                    ["url", "image_url.url"]
+                        .into_iter()
+                        .map(|path| item.get(path))
+                        .filter(|url| url.kind == Kind::String)
+                        .map(|url| url.str().trim().to_owned())
+                        .find(|url| !url.is_empty())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if !url.is_empty() {
+                    out.push(url);
+                }
+            }
+            return;
+        }
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i].trim();
+        i += 1;
+        if part.is_empty() {
+            continue;
+        }
+        if !starts_reference_url(part) {
+            out.push(part.to_owned());
+            continue;
+        }
+        let mut reference = part.to_owned();
+        if has_ascii_prefix(part, "data:") && i < parts.len() {
+            reference.push(',');
+            reference.push_str(parts[i].trim_start_matches([' ', '\t', '\r', '\n']));
+            i += 1;
+        }
+        // Take the following items up to the next one that starts a URL. Blank items
+        // before that one, or at the end of the value, are separators.
+        while let Some(next) = (i..parts.len()).find(|&j| !parts[j].trim().is_empty()) {
+            if starts_reference_url(parts[next].trim()) {
+                break;
+            }
+            for part in &parts[i..=next] {
+                reference.push(',');
+                reference.push_str(part);
+            }
+            i = next + 1;
+        }
+        out.push(reference.trim().to_owned());
+    }
+}
+
+/// Whether a form reference item starts a new URL: an `http://`, `https://` or `data:`
+/// prefix in any ASCII case, as URL schemes are compared.
+fn starts_reference_url(item: &str) -> bool {
+    ["http://", "https://", "data:"]
+        .into_iter()
+        .any(|scheme| has_ascii_prefix(item, scheme))
+}
+
+fn has_ascii_prefix(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 // --- responses ----------------------------------------------------------------------------
