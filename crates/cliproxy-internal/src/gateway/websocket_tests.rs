@@ -2272,3 +2272,92 @@ fn a_withheld_failure_is_never_rendered() {
     big.delivery = withheld(r#"{"type":"error","status":413}"#);
     assert!(super::close_code(&super::Failure::from_exec(&big)).is_none());
 }
+
+/// The connection owns its session's executor state: when its task is dropped mid-turn
+/// (cancelled, or unwound by a panic) instead of reaching the end of `run`, the xAI
+/// socket pool and response-ID state for its session are still released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_connection_releases_its_xai_session_state() {
+    use wreq::ws::message::Message as WsMessage;
+    // The upstream takes the turn's frame and never answers, so the turn stays open.
+    let (received_tx, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let upstream = serve(axum::Router::new().fallback(move |ws: WebSocketUpgrade| {
+        let received = received_tx.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                while let Some(Ok(message)) = socket.recv().await {
+                    if matches!(message, AxMessage::Text(_)) {
+                        let _ = received.send(());
+                    }
+                }
+            })
+        }
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cpa-ws-cancel-{}", uuid::Uuid::new_v4()));
+    let cfg = Config::parse(&format!(
+        "auth-dir: {}\nxai-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    websockets: true\n    models:\n      - name: grok-fixture\n",
+        dir.join("auths").display(),
+    ))
+    .unwrap();
+    let credentials = crate::config::credentials::from_config(&cfg);
+    let executors = Executors {
+        claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: crate::providers::codex::CodexExecutor::new().unwrap(),
+        meta: Default::default(),
+        xai: Default::default(),
+    };
+    let rt = Arc::new(crate::gateway::testing::runtime(cfg, credentials, executors));
+
+    // Serves the connection on a task the test holds, so the test can cancel it.
+    let (task_tx, task_rx) = tokio::sync::oneshot::channel::<tokio::task::JoinHandle<()>>();
+    let task_tx = Arc::new(std::sync::Mutex::new(Some(task_tx)));
+    let proxy = {
+        let rt = rt.clone();
+        serve(axum::Router::new().fallback(move |ws: WebSocketUpgrade| {
+            let (rt, task_tx) = (rt.clone(), task_tx.clone());
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    let caller = crate::execution::Caller {
+                        principal: String::new(),
+                        source: "authorization",
+                        provider: String::new(),
+                    };
+                    let mut connection = super::Connection::new(rt, caller, axum::http::HeaderMap::new());
+                    connection.request_path = "/v1/responses".into();
+                    let task = tokio::spawn(connection.run(socket));
+                    if let Some(tx) = task_tx.lock().unwrap().take() {
+                        let _ = tx.send(task);
+                    }
+                })
+            }
+        }))
+        .await
+    };
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let task = task_rx.await.unwrap();
+    let create = r#"{"type":"response.create","model":"grok-fixture","input":[{"type":"message","role":"user","content":"hi"}]}"#;
+    socket.send(WsMessage::text(create)).await.unwrap();
+    let mut received = received;
+    tokio::time::timeout(Duration::from_secs(10), received.recv())
+        .await
+        .expect("upstream received the turn")
+        .unwrap();
+    let xai = &rt.executors.xai.ws;
+    assert_eq!(xai.state_ids().len(), 1, "the turn holds its connection's ID state");
+    assert_eq!(xai.pooled(), 1);
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(xai.state_ids().is_empty(), "{:?}", xai.state_ids());
+    assert_eq!(xai.pooled(), 0);
+    drop(socket);
+    let _ = std::fs::remove_dir_all(&dir);
+}
