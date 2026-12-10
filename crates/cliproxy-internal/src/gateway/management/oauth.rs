@@ -600,7 +600,13 @@ async fn save_if_pending<T: Send + 'static>(
         Ok(Ok(None)) => Outcome::Cancelled,
         Ok(Err(e)) => {
             tracing::error!("failed to save {provider} token: {e}");
-            let refused = [TARGET_MISMATCH, TARGET_UNCONFIRMED, TARGET_GONE].contains(&e.as_str());
+            let refused = [
+                TARGET_MISMATCH,
+                TARGET_UNCONFIRMED,
+                TARGET_GONE,
+                crate::providers::login::OTHER_ACCOUNT_FILE,
+            ]
+            .contains(&e.as_str());
             Outcome::Failed(if refused { e } else { save_error.to_owned() })
         }
         Err(e) => {
@@ -743,7 +749,7 @@ async fn start_claude(state: Arc<Management>, webui: bool, target: Option<Target
                             return ManagedLogin::save_to(&target.path, patch).map_err(|e| exec_text(&e));
                         }
                         let (path, old) = ManagedLogin::save(&dir, patch).map_err(|e| exec_text(&e))?;
-                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = old;
+                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = checked_legacy(old);
                         Ok(path)
                     };
                     let saved = save_if_pending(
@@ -771,21 +777,49 @@ async fn start_claude(state: Arc<Management>, webui: bool, target: Option<Target
     started(url, sid)
 }
 
+/// A legacy credential file that a save merged, with the bytes it held then. Read
+/// while the save still holds the disk lock.
+fn checked_legacy(old: Option<PathBuf>) -> Option<(PathBuf, Vec<u8>)> {
+    old.map(|path| {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        (path, bytes)
+    })
+}
+
 /// Go `saveTokenRecord` after the canonical Claude or xAI credential is stored: the
 /// matching legacy file is deleted. `provider` names the credential in the log;
 /// `failure` is the session error when the removal fails.
-async fn remove_legacy(state: &Arc<Management>, legacy: PathBuf, provider: &str, failure: &str) -> Outcome {
+///
+/// Deliberate difference: Go deletes the file it matched without reading it again. The
+/// disk lock is released between the save and this cleanup, so a file written under
+/// that name in between (an upload) no longer holds the bytes the save merged and is
+/// kept, as is a file that cannot be read.
+async fn remove_legacy(
+    state: &Arc<Management>,
+    (legacy, checked): (PathBuf, Vec<u8>),
+    provider: &str,
+    failure: &str,
+) -> Outcome {
     let worker = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
         let _guard = worker.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::fs::read(&legacy) {
+            Ok(now) if now == checked => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            _ => return Ok(false),
+        }
         match std::fs::remove_file(&legacy) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
+            _ => Ok(true),
         }
     })
     .await;
     match removed {
-        Ok(Ok(())) => Outcome::Saved,
+        Ok(Ok(true)) => Outcome::Saved,
+        Ok(Ok(false)) => {
+            tracing::warn!("legacy {provider} credential changed after the login merged it; kept");
+            Outcome::Saved
+        }
         Ok(Err(e)) => {
             tracing::error!("canonical {provider} credential saved but legacy credential cleanup failed: {e}");
             Outcome::Failed(failure.into())
@@ -1065,7 +1099,7 @@ async fn start_xai(state: Arc<Management>, target: Option<Target>, proxy: Proxy)
                         *refused.lock().unwrap_or_else(PoisonError::into_inner) = public;
                         e.to_string()
                     })?;
-                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = old;
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = checked_legacy(old);
                     Ok(path)
                 };
                 let saved = save_if_pending(&worker, &sid, "xai", record, write, "Failed to save token to file").await;
@@ -1412,6 +1446,51 @@ fn redirect_query(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Claude and xAI legacy cleanup deletes the file the save merged, and keeps a
+    /// file written under that name after the save (an upload between the save's and
+    /// the cleanup's hold of the disk lock).
+    #[tokio::test]
+    async fn legacy_cleanup_keeps_a_file_replaced_after_the_save() {
+        let dir = std::env::temp_dir().join(format!("cpa-legacy-cleanup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, format!("oauth: {{auth-dir: {}}}\n", dir.display())).unwrap();
+        let cfg = crate::config::Config::load(&config).unwrap();
+        let rt = Arc::new(crate::gateway::testing::runtime(
+            cfg.clone(),
+            crate::config::credentials::from_auth_dir(&cfg),
+            crate::providers::Executors {
+                claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+                codex: Default::default(),
+                meta: Default::default(),
+                xai: Default::default(),
+            },
+        ));
+        let state = Management::new(rt, config);
+        let legacy = dir.join("claude-a@example.invalid.json");
+        let saved = |outcome: Outcome| matches!(outcome, Outcome::Saved);
+
+        std::fs::write(&legacy, r#"{"type":"claude","email":"a@example.invalid"}"#).unwrap();
+        let checked = checked_legacy(Some(legacy.clone())).unwrap();
+        let uploaded = r#"{"type":"claude","email":"a@example.invalid","note":"uploaded"}"#;
+        std::fs::write(&legacy, uploaded).unwrap();
+        assert!(saved(remove_legacy(&state, checked, "Claude", "failed").await));
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            uploaded,
+            "a replaced file is kept"
+        );
+
+        let checked = checked_legacy(Some(legacy.clone())).unwrap();
+        assert!(saved(remove_legacy(&state, checked.clone(), "Claude", "failed").await));
+        assert!(!legacy.exists(), "the file the save merged is removed");
+        assert!(
+            saved(remove_legacy(&state, checked, "Claude", "failed").await),
+            "a file already gone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// #90: a targeted save needs the target to still be the provider's credential and
     /// to store the account that signed in: every identity both sides fill matches

@@ -42,6 +42,42 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()>
     result
 }
 
+/// The refusal of a login whose credential file belongs to another account
+/// ([`other_account_file`]).
+pub(crate) const OTHER_ACCOUNT_FILE: &str = "credential file belongs to another account";
+
+/// Whether the credential file at `path` stores another account than the login about to
+/// replace it: its `email` (in any case) or one of the `ids` (stored key and signed-in
+/// value, ASCII case-insensitive) differs where both sides are set. A missing or
+/// unreadable file belongs to no one.
+///
+/// Deliberate difference from Go, which replaces the file whoever it belonged to: a
+/// Claude or Codex file name holds only eight hex digits of the organization or account
+/// ID, so two accounts with one email can share a name. A login is then refused instead
+/// of merging into and replacing the other account's file.
+pub(crate) fn other_account_file(path: &Path, email: &str, ids: &[(&str, &str)]) -> bool {
+    use crate::text::GoStr;
+    let Some(stored) = std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+    else {
+        return false;
+    };
+    let field = |key: &str| {
+        stored
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map_or("", str::trim)
+    };
+    let both = |stored: &str, signed_in: &str| !stored.is_empty() && !signed_in.is_empty();
+    let email = email.trim();
+    (both(field("email"), email) && !field("email").go_eq_fold(email))
+        || ids.iter().any(|&(key, signed_in)| {
+            let signed_in = signed_in.trim();
+            both(field(key), signed_in) && !field(key).eq_ignore_ascii_case(signed_in)
+        })
+}
+
 /// Opens `url` in the desktop browser with `xdg-open`; returns whether it started.
 pub(crate) fn open_browser(url: &str) -> bool {
     std::process::Command::new("xdg-open")

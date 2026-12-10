@@ -319,8 +319,9 @@ mod sys {
             if raw < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: `raw` is a fresh descriptor nobody else owns.
-            let fd = AsyncFd::with_interest(unsafe { OwnedFd::from_raw_fd(raw) }, Interest::READABLE)?;
+            // SAFETY: `raw` is a fresh descriptor nobody else owns, and the `OwnedFd` keeps
+            // it open for as long as the `AsyncFd` holds it.
+            let fd = unsafe { AsyncFd::register_with_interest(OwnedFd::from_raw_fd(raw), Interest::READABLE) }?;
             let mut watch = Self {
                 fd,
                 watches: HashMap::new(),

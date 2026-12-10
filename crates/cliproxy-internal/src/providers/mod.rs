@@ -53,7 +53,7 @@ mod device_fixture;
 mod go_std;
 mod helpers;
 mod home_replay;
-mod login;
+pub(crate) mod login;
 pub mod meta;
 pub mod meta_auth;
 mod meta_codex;

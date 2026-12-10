@@ -1943,7 +1943,9 @@ fn unique_file(dir: &Path, filename: &str) -> io::Result<File> {
         };
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+        // Deliberate difference: Go creates request logs 0644. They hold prompts and
+        // responses, so only the owner may read them, like the spool files above.
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         match options.open(dir.join(name)) {
             Ok(file) => return Ok(file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -2724,6 +2726,10 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"original");
         let second = dir.join("error-v1-responses-2026-10-03T040506_1-a1b2c3d4.log");
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        for log in [dir.join(name), second.clone()] {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&log).unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600, "{}", log.display());
+        }
         File::options()
             .write(true)
             .open(&second)
@@ -3924,6 +3930,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(content.trim_ascii_end().ends_with(b"\ndone"), "no complete log");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&logs(&dir)[0]).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600, "request logs are owner-only");
         drop(app);
         drop(state);
         // A spool removes its file when dropped, after its section was copied into the
