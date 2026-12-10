@@ -251,10 +251,9 @@ pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_l
 
 /// `error` with the upstream's retry advice (`crate::providers::codex_retry`, #245) as its
 /// retry hint, unless it already has one: a usage limit's own reset (`resets_at`,
-/// `resets_in_seconds`) describes when the account's quota recovers and outranks it. A
-/// request fault takes none: no account cools for it and no other account retries it.
+/// `resets_in_seconds`) describes when the account's quota recovers and outranks it.
 pub(crate) fn advised(mut error: ExecError, advice: Option<Duration>) -> ExecError {
-    if error.retry_after.is_none() && error.scope != FailureScope::Request {
+    if error.retry_after.is_none() {
         error.retry_after = advice;
     }
     error
@@ -502,10 +501,9 @@ pub(crate) fn received_failure(event: &str, model_level_cooling: bool) -> Option
     let rejection = crate::providers::codex_terminal::event_rejection_status(&logical);
     // A `response.failed` advises in `response.error.headers`; an `error` event never
     // (`crate::providers::codex_retry`, #245).
-    let advice = if decoded.kind == "response.failed" {
-        crate::providers::codex_retry::failed(&logical)
-    } else {
-        None
+    let advice = match (decoded.kind.as_ref(), decoded.response) {
+        ("response.failed", Some(response)) => crate::providers::codex_retry::failed(response),
+        _ => None,
     };
     failure(body, rejection, model_level_cooling).map(|(error, body)| (advised(error, advice), body))
 }
@@ -2000,8 +1998,8 @@ mod retry_advice_tests {
             (429, RATE_LIMIT, "7", (429, FailureScope::Model, secs(7))),
             // The account's usage limit: its reset, not the generic header.
             (429, USAGE_LIMIT, "5", (429, FailureScope::Credential, secs(3600))),
-            // A request fault cools nothing and takes no advice.
-            (400, INVALID, "9", (400, FailureScope::Request, None)),
+            // A request fault stays one; the scheduler decides what the advice means.
+            (400, INVALID, "9", (400, FailureScope::Request, secs(9))),
         ] {
             let error = status_error(status, body.as_bytes(), retry_after(header), false);
             assert_eq!(

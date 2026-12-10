@@ -485,7 +485,7 @@ fn private_object(raw: &str, start: usize) -> Private {
 /// (`KeyClassifier`, `value/de.rs`). [`decode`] already refused every malformed one, so
 /// an object whose first key is a private token is exactly one of them. `raw` itself,
 /// trimmed, for any other value.
-fn resolved(raw: &str) -> Cow<'_, str> {
+pub(crate) fn resolved(raw: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(raw.trim());
     while let Some(inner) = private_text(&text) {
         text = Cow::Owned(inner.trim().to_owned());
@@ -519,7 +519,7 @@ fn private_text(raw: &str) -> Option<String> {
 /// The member `key` of the object `raw` as the pinned `Value::get` reads it: the last
 /// one, with the private tokens of both resolved. `None` when `raw` is no object or has
 /// no such member.
-fn get(raw: &str, key: &str) -> Option<String> {
+pub(crate) fn get(raw: &str, key: &str) -> Option<String> {
     let object = resolved(raw);
     member(&object, key).map(|value| resolved(value).into_owned())
 }

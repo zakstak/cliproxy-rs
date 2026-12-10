@@ -21,10 +21,11 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
 use http::HeaderMap;
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
-use crate::providers::codex_event::member;
+use crate::providers::codex_event::{get, resolved};
 
 /// `RetryAfter::from_header`: nonnegative delay seconds (ASCII digits only), or an HTTP
 /// date, from now (zero once it has passed). The value is trimmed first. `None` for any
@@ -52,18 +53,15 @@ pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Duration> {
     )
 }
 
-/// The `Retry-After` advice of a JSON object of headers (`json_headers_to_http_headers`,
-/// `responses_headers.rs` at 44ccf394573c, then `RetryAfter::from_headers`). Names compare
-/// as HTTP header names do, ignoring ASCII case. A string, number (as written) or boolean
-/// that is a valid header value replaces the one before it; any other value is skipped.
-/// The value left must be visible ASCII. `None` for anything but an object.
-///
-/// A repeated key keeps its last value, as the first-party `Map` does. ponytail: two
-/// spellings of the name (`Retry-After` and `retry-after`) in one object are read in
-/// the order of their first appearance, `serde_json`'s `preserve_order` map. A build
-/// without that feature sorts them, and a pinned view moves a repeated key to its last
-/// position, so such an object can advise another of its values there; deciding the
-/// pinned build's map order and reading the frame as received would close the gap.
+/// The `Retry-After` advice of a JSON object of headers as received
+/// (`json_headers_to_http_headers`, `responses_headers.rs` at 44ccf394573c, then
+/// `RetryAfter::from_headers`). The object is the first-party `Map`: a repeated key keeps
+/// its first position and its last value (`serde_json`'s `preserve_order` map, which the
+/// Codex binary's crates enable). Names compare as HTTP header names do, ignoring ASCII
+/// case, so a later spelling of `Retry-After` replaces an earlier one. A string, number
+/// (as written) or boolean that is a valid header value replaces the one before it; any
+/// other value is skipped. The value left must be visible ASCII. `None` for anything but
+/// an object.
 fn from_json_headers(object: &str, now: SystemTime) -> Option<Duration> {
     struct Last;
     impl<'de> Visitor<'de> for Last {
@@ -72,8 +70,7 @@ fn from_json_headers(object: &str, now: SystemTime) -> Option<Duration> {
             f.write_str("an object")
         }
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            // Each spelling of the name once, at its first position with its last value,
-            // as the first-party map holds a repeated key.
+            // Each spelling of the name once, at its first position with its last value.
             let mut spellings: Vec<(Cow<'de, str>, &'de RawValue)> = Vec::new();
             while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                 let value = map.next_value::<&'de RawValue>()?;
@@ -87,7 +84,7 @@ fn from_json_headers(object: &str, now: SystemTime) -> Option<Duration> {
             }
             Ok(spellings
                 .iter()
-                .filter_map(|(_, value)| header_value(value.get()))
+                .filter_map(|(_, value)| header_value(&resolved(value.get())))
                 .last())
         }
     }
@@ -115,24 +112,52 @@ fn header_value(raw: &str) -> Option<String> {
         .then_some(text)
 }
 
-/// The advice of a wrapped WebSocket status frame, `view` being the frame as the pinned
-/// reader decodes it (`crate::providers::codex_event::classification_view`): `error.headers`
-/// when it is an object that advises, else the frame's `headers`.
-pub(crate) fn wrapped(view: &str) -> Option<Duration> {
-    let now = SystemTime::now();
-    let nested = member(view, "error").and_then(|error| member(error, "headers"));
-    nested
-        .and_then(|headers| from_json_headers(headers, now))
-        .or_else(|| from_json_headers(member(view, "headers")?, now))
+/// `WrappedWebsocketErrorEvent` (`endpoint/responses_websocket.rs:692-702`), by name or
+/// by position, for its two header slots only; the other members are decoded for their
+/// place, not read.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct WrappedFrame<'a> {
+    #[serde(rename = "type")]
+    kind: IgnoredAny,
+    #[serde(alias = "status_code")]
+    status: Option<IgnoredAny>,
+    #[serde(default, borrow)]
+    error: Option<WrappedError<'a>>,
+    #[serde(default, borrow)]
+    headers: Option<&'a RawValue>,
 }
 
-/// The advice of a `response.failed` event, `logical` being the event as the pinned
-/// `Value` reads it, before any positional projection of `response.error`
-/// (`crate::providers::codex_event::logical_view`): `Value::get` finds no `headers` in an
-/// array.
-pub(crate) fn failed(logical: &str) -> Option<Duration> {
-    let headers = member(member(member(logical, "response")?, "error")?, "headers")?;
-    from_json_headers(headers, SystemTime::now())
+/// `WrappedWebsocketError` (lines 684-690): `headers` is a `Value`.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct WrappedError<'a> {
+    code: Option<IgnoredAny>,
+    message: Option<IgnoredAny>,
+    #[serde(default, borrow)]
+    headers: Option<&'a RawValue>,
+}
+
+/// The advice of a wrapped WebSocket status frame `frame`, as received
+/// (`map_wrapped_websocket_error_event`, lines 712-731): `error.headers` when it is an
+/// object that advises, else the frame's `headers`. Either may be written by position.
+pub(crate) fn wrapped(frame: &str) -> Option<Duration> {
+    let now = SystemTime::now();
+    let frame = serde_json::from_str::<WrappedFrame<'_>>(frame.trim()).ok()?;
+    // `error.headers` is a `Value`, so a private raw value is the JSON text it holds; the
+    // frame's `headers` is a `Map`, which reads its keys plainly.
+    let nested = frame.error.and_then(|error| error.headers);
+    nested
+        .and_then(|headers| from_json_headers(&resolved(headers.get()), now))
+        .or_else(|| from_json_headers(frame.headers?.get(), now))
+}
+
+/// The advice of a `response.failed` event whose `response` member, as received, is
+/// `response` (`crate::providers::codex_event::Event::response`): `Value::get` of
+/// `error`, then of `headers`, so an array `error` has none.
+pub(crate) fn failed(response: &str) -> Option<Duration> {
+    let headers = get(&get(response, "error")?, "headers")?;
+    from_json_headers(&headers, SystemTime::now())
 }
 
 #[cfg(test)]
@@ -210,6 +235,9 @@ mod tests {
             (r#"{"retry-after":"5","Retry-After":"é"}"#, 12),
             (r#"{"retry-after":"5","x-other":"1"}"#, 5),
             (r#"{}"#, 12),
+            // A repeated key keeps its first position and its last value, so the later
+            // spelling decides.
+            (r#"{"retry-after":"1","Retry-After":"2","retry-after":"3"}"#, 2),
         ] {
             let frame = format!(
                 r#"{{"type":"error","status":429,"error":{{"code":"rate_limit_exceeded","headers":{error_headers}}},"headers":{{"retry-after":"12"}}}}"#
@@ -224,6 +252,20 @@ mod tests {
             wrapped(r#"{"type":"error","status":503,"headers":{"Retry-After":"45"}}"#),
             secs(45)
         );
+        // `WrappedWebsocketError` and the frame written by position.
+        assert_eq!(
+            wrapped(
+                r#"{"type":"error","status":429,"error":["rate_limit_exceeded","m",{"retry-after":"7"}],"headers":{"retry-after":"12"}}"#
+            ),
+            secs(7)
+        );
+        assert_eq!(
+            wrapped(r#"["error",503,["server_is_overloaded","m",{"retry-after":"8"}],{"retry-after":"12"}]"#),
+            secs(8)
+        );
+        assert_eq!(wrapped(r#"["error",503,null,{"retry-after":"12"}]"#), secs(12));
+        // A frame the wrapped struct refuses advises nothing.
+        assert_eq!(wrapped(r#"{"status":503,"headers":{"retry-after":"12"}}"#), None);
     }
 
     /// `parse_failed_response` reads `response.error.headers` with `Value::get`.
@@ -253,7 +295,11 @@ mod tests {
             (r#"{"type":"response.failed","response":[]}"#, None),
             (r#"{"type":"response.failed","response":null}"#, None),
         ] {
-            assert_eq!(failed(event), expected, "{event}");
+            let decoded = crate::providers::codex_event::decode(event).expect("a decoded event");
+            assert_eq!(decoded.response.and_then(failed), expected, "{event}");
         }
+        // A private raw value is the `Value` it holds.
+        let private = r#"{"error":{"$serde_json::private::RawValue":"{\"headers\":{\"retry-after\":\"7\"}}"}}"#;
+        assert_eq!(failed(private), secs(7));
     }
 }

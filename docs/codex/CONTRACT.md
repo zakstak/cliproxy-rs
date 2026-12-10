@@ -609,8 +609,10 @@ The response reaches the client as the upstream sent it:
   (`sse/responses_error.rs:26-31`), and a wrapped WebSocket status frame with its
   `error.headers`, else its `headers` (`endpoint/responses_websocket.rs:712-731`). A
   status-less `error` event advises nothing (`sse/responses.rs:375-385`). A usage
-  limit's own reset outranks the advice, a request fault takes none, and an in-stream
-  overload that fails over keeps it. The scheduler's per-status rules decide whether
+  limit's own reset outranks the advice, and an in-stream overload that fails over keeps
+  it. Headers objects are read as the first-party `Map` holds them: a repeated name
+  keeps its first position and last value, and a later spelling of `Retry-After`
+  replaces an earlier one. The scheduler's per-status rules decide whether
   it applies. The advice is a reading: the client receives the failure as sent, and
   nothing is derived the upstream did not send
   (`crates/cliproxy-internal/src/providers/codex_retry.rs`;
