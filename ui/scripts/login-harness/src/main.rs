@@ -36,8 +36,10 @@ async fn main() -> anyhow::Result<()> {
     let management = cliproxy_internal::gateway::management::Management::with_options(rt.clone(), path, options);
     let _watcher = cliproxy_internal::gateway::watching::start(&management);
     // As main.rs: management answers what the API routes do not, then CORS and the access log.
-    let app = cliproxy_internal::gateway::app(rt.clone(), cliproxy_internal::gateway::management::router(management))
-        .layer(axum::middleware::from_fn(cliproxy_internal::gateway::management::cors));
+    let app =
+        cliproxy_internal::gateway::app(rt.clone(), cliproxy_internal::gateway::management::router(management)).layer(
+            axum::middleware::from_fn_with_state(rt.clone(), cliproxy_internal::gateway::management::cors),
+        );
     let app = cliproxy_internal::gateway::observability::router(&rt, app);
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
