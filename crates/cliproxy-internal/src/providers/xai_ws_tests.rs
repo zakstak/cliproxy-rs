@@ -409,6 +409,7 @@ async fn session_inputs_obey_transport_identity_transcript_compaction_tool_and_u
                 id: session.into(),
                 continuation,
                 lease: None,
+                activity: None,
             };
             let response = executor
                 .execute_in_session(credential, request(turn, session, usage), &cfg, &exec_session)
@@ -1031,6 +1032,7 @@ async fn terminal_error_survives_a_full_queue() {
         id: "sess-full".into(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let response = executor
         .execute_in_session(
@@ -1120,6 +1122,7 @@ async fn upstream_frames_reach_the_websocket_observer() {
         id: "sess-observe".into(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let seen = Arc::new(Seen::default());
     let usage = crate::execution::UsageSink::default().with_websocket(Some(seen.clone()));
@@ -1224,6 +1227,7 @@ async fn missing_required_session_is_replay_without_attempt() {
         id: "missing-xai-session".into(),
         continuation: true,
         lease: None,
+        activity: None,
     };
     for payload in [
         r#"{"model":"grok-4","previous_response_id":"resp-1","input":[{"type":"message","role":"user","content":"hello"}]}"#,
@@ -1272,6 +1276,7 @@ async fn rejected_handshake_is_an_upstream_attempt() {
         id: "sess-attempt".into(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let Err(error) = executor
         .execute_in_session(
@@ -1377,6 +1382,7 @@ async fn caller_user_agent_on_websocket() {
             id: "sess-ua".into(),
             continuation: false,
             lease: None,
+            activity: None,
         };
         let response = executor
             .execute_in_session(&c, req, &cfg, &session)
@@ -1645,6 +1651,7 @@ async fn ping_is_answered_while_the_writer_is_held() {
         id: "test-xai-keepalive".into(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let turn = serde_json::json!({"payload": r#"{"model":"grok-4","input":"ping"}"#});
     let response = executor
@@ -1734,6 +1741,7 @@ async fn turn_req(
         id: session.to_owned(),
         continuation,
         lease: None,
+        activity: None,
     };
     let response = executor.execute_in_session(credential, req, cfg, &exec_session).await?;
     let ResponseBody::Stream(stream) = response.body else {
@@ -2077,6 +2085,7 @@ async fn ttft_is_marked_at_the_first_output_message() {
         id: "sess-ttft".into(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let (recorder, _capture, usage) = crate::providers::usage_testkit::sinks();
     let response = executor

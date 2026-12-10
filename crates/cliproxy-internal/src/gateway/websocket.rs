@@ -917,6 +917,8 @@ struct Started {
     /// The serving attempt's upstream response headers: a Codex socket's handshake when
     /// the attempt opened one, empty when it reused one.
     headers: HeaderMap,
+    /// The turn's place in the standalone in-flight counts.
+    in_flight: Option<crate::runtime::in_flight::Handle>,
 }
 
 /// Per-turn facts the attempt and forward steps share.
@@ -1626,6 +1628,8 @@ impl Connection {
                 id: self.session.clone(),
                 continuation: ctx.native && ctx.requires_current,
                 lease: None,
+                // Dispatch binds each attempt to the turn's in-flight count.
+                activity: None,
             },
             pinned: (!self.pinned.is_empty()).then(|| self.pinned.clone()),
             on_selected: Some(on_selected),
@@ -1670,18 +1674,25 @@ impl Connection {
                 first,
                 stream: rest,
                 headers,
+                in_flight: trace.in_flight(),
             }),
             dispatch::Done::Buffered { headers, body } => Ok(Started {
                 first: Some(body),
                 stream: futures_util::stream::empty().boxed(),
                 headers,
+                in_flight: None,
             }),
         }
     }
 
     /// `forwardResponsesWebsocket`.
     async fn forward(&self, socket: &mut Sink, started: Started, cfg: &Config, ctx: &mut TurnCtx) -> Forwarded {
-        let Started { first, stream, headers } = started;
+        let Started {
+            first,
+            stream,
+            headers,
+            in_flight,
+        } = started;
         // Metadata from the handshake of the socket serving this turn, ahead of its first
         // event. The executor returns turn state only to the turn that opened the socket;
         // a later turn gets that socket's `openai-model` alone, or nothing.
@@ -1857,7 +1868,14 @@ impl Connection {
                 // The executor follows such an event with its classified error at once
                 // (providers `Frame::Failed`): taken before the write, it reaches the
                 // scheduler even when the client interrupts or leaves during the write,
-                // including the write of handshake metadata ahead of it.
+                // including the write of handshake metadata ahead of it. A steering stream
+                // reports a poll as its consumer being done with the last item
+                // (`crate::providers::codex_duplex`), so this event keeps its request
+                // counted as in flight until the write ends.
+                let _delivering = in_flight
+                    .as_ref()
+                    .filter(|_| preserved_event)
+                    .map(crate::runtime::in_flight::Handle::delivering);
                 let committed = if preserved_event {
                     std::pin::Pin::new(&mut stream)
                         .next_if(Result::is_err)
