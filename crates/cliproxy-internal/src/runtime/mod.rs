@@ -1653,6 +1653,27 @@ pub struct CredentialStore {
 /// Ends the upstream WebSocket sessions of one removed credential.
 type SessionCloser = Box<dyn Fn(&str) + Send + Sync>;
 
+/// A saved 401 cooldown of `c` that `c`'s last token refresh came after (Go v8.1.19
+/// `restoreCooldownRecordWithOptionsLocked`, #261): the new tokens answer it, as
+/// [`CredentialStore::recover_unauthorized`] does for a refresh while serving, so only
+/// its forced portion is restored. A quota is never answered by new tokens, and a record
+/// or credential without a time is not known to be older.
+fn answered_by_refresh(c: &Credential, record: &crate::persistence::cooldown::Record) -> bool {
+    let error = record.last_error.as_ref();
+    let status = error.map_or(0, |e| u16::try_from(e.http_status).unwrap_or(0));
+    let text = error
+        .map(|e| e.message.as_str())
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&record.reason)
+        .to_ascii_lowercase();
+    !record.quota.exceeded
+        && crate::runtime::scheduler::names_unauthorized(status, &text, record.model.trim().is_empty())
+        && record
+            .updated_at
+            .zip(crate::providers::last_refresh(c))
+            .is_some_and(|(saved, refreshed)| std::time::SystemTime::from(refreshed) > saved)
+}
+
 /// The ids in `before` that `after` no longer has.
 fn removed_ids(before: &[Arc<Credential>], after: &[Arc<Credential>]) -> Vec<String> {
     let kept: std::collections::HashSet<&str> = after.iter().map(|c| c.id.as_str()).collect();
@@ -1909,7 +1930,8 @@ impl CredentialStore {
                 let has_models = records
                     .iter()
                     .any(|r| r.auth_id.trim() == c.id && !r.model.trim().is_empty());
-                // With cooling disabled only forced cooldowns come back (Go v8.0.67).
+                // With cooling disabled only forced cooldowns come back (Go v8.0.67), and
+                // likewise for a 401 that a later token refresh answered (#261).
                 scheduler.restore_with(
                     c,
                     record,
@@ -1917,7 +1939,7 @@ impl CredentialStore {
                     policy.max_trusted_cooldown,
                     now,
                     wall,
-                    policy.cooling_disabled(c),
+                    policy.cooling_disabled(c) || answered_by_refresh(c, record),
                 );
             }
         }
@@ -5503,6 +5525,196 @@ pub(crate) mod tests {
         rt.publish_config(Config::parse(&format!("auth-dir: {}\n", dir.display())).unwrap());
         rt.store.reset_cooldown("b.json");
         assert!(dir.join("b.cds").exists(), "no writes once disabled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A private auth-dir under the system temp directory.
+    fn private_auth_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn persisting_config(dir: &Path) -> Config {
+        Config::parse(&format!(
+            "auth-dir: {}\nrouting:\n  cooldown:\n    save-cooldown-status: true\n",
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    fn local_executors() -> Executors {
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        }
+    }
+
+    /// Writes `body` as `<dir>/<name>` and builds the credential the watcher would.
+    fn file_credential(dir: &Path, name: &str, body: &Value) -> Credential {
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_vec(body).unwrap()).unwrap();
+        Credential::from_file(dir, &path, body.as_object().unwrap().clone()).unwrap()
+    }
+
+    fn wait_of(store: &CredentialStore, id: &str, model: &str) -> Option<Duration> {
+        let c = store.get(id).unwrap();
+        store.scheduler.lock().unwrap().wait(&c, model, Instant::now())
+    }
+
+    /// #261: new tokens clear the 401 cooldowns they answer, whether a token refresh
+    /// commits them or an edited file is reloaded. A cooldown an operator rule forced on
+    /// the same credential stays until its forced deadline, in memory and in the saved
+    /// records.
+    #[test]
+    fn new_tokens_keep_forced_cooldowns_and_clear_unauthorized_ones() {
+        let dir = private_auth_dir("forced-401");
+        let body = |token: &str| {
+            serde_json::json!({
+                "type": "claude",
+                "access_token": token,
+                "request_scoped_errors": [
+                    {"status": 401, "match": ["policy hold"], "action": "continue-and-cooldown"}
+                ],
+            })
+        };
+        let rt = crate::gateway::testing::runtime(
+            persisting_config(&dir),
+            vec![file_credential(&dir, "a.json", &body("t1"))],
+            local_executors(),
+        );
+        let fail = |model: &str, text: &str| {
+            let lease = rt.store.select(Selection::new("claude", model)).unwrap();
+            lease.complete(Outcome::Failure(ExecError::local(401, FailureScope::Model, text)));
+        };
+        fail("forced", "policy hold");
+        fail("plain", "unauthorized");
+        assert!(wait_of(&rt.store, "a.json", "forced").is_some());
+        assert!(wait_of(&rt.store, "a.json", "plain").is_some());
+
+        // A token refresh commits new tokens.
+        let (current, registered) = rt.store.get_registered("a.json").unwrap();
+        let mut patch = MetadataPatch::default();
+        patch.set.insert("access_token".into(), "t2".into());
+        commit_refresh(&rt.store, "a.json", &current, RefreshFence { registered }, &patch).unwrap();
+        let forced = wait_of(&rt.store, "a.json", "forced").expect("the forced cooldown stays");
+        assert!(forced > Duration::from_secs(29 * 60), "{forced:?}");
+        assert_eq!(wait_of(&rt.store, "a.json", "plain"), None);
+        let saved = crate::persistence::cooldown::load(&dir).unwrap();
+        let saved: Vec<_> = saved
+            .iter()
+            .map(|r| (r.model.as_str(), r.force_cooldown_until.is_some()))
+            .collect();
+        assert_eq!(saved, [("forced", true)]);
+
+        // An ordinary 401 again, then the file is edited with new tokens and reloaded.
+        fail("plain", "unauthorized");
+        rt.store.reconcile(vec![file_credential(&dir, "a.json", &body("t3"))]);
+        assert!(wait_of(&rt.store, "a.json", "forced").is_some_and(|w| w > Duration::from_secs(29 * 60)));
+        assert_eq!(wait_of(&rt.store, "a.json", "plain"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #261 (Go v8.1.19 `restoreCooldownRecordWithOptionsLocked`): a saved 401 cooldown
+    /// is not restored for a credential refreshed after it was saved, since the new
+    /// tokens answer it; only its live forced portion comes back. A 401 saved after the
+    /// last refresh and a saved quota restore as before.
+    #[test]
+    fn restore_skips_unauthorized_records_older_than_the_last_refresh() {
+        use crate::persistence::cooldown::{LastError, Quota, Record};
+        let dir = private_auth_dir("restore-401");
+        let wall = std::time::SystemTime::now();
+        let ago = |secs: u64| wall - Duration::from_secs(secs);
+        let ahead = |secs: u64| wall + Duration::from_secs(secs);
+        let stamp = |at: std::time::SystemTime| {
+            chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        // Each credential was last refreshed `refreshed` seconds ago.
+        let cases = [
+            // (file, refreshed, status, forced)
+            ("refreshed-401.json", 60_u64, 401_u16, false),
+            ("stale-refresh-401.json", 600, 401, false),
+            ("refreshed-quota.json", 60, 429, false),
+            ("refreshed-forced-401.json", 60, 401, true),
+        ];
+        let credentials: Vec<Credential> = cases
+            .iter()
+            .map(|(name, refreshed, _, _)| {
+                file_credential(
+                    &dir,
+                    name,
+                    &serde_json::json!({
+                        "type": "claude",
+                        "access_token": "fresh",
+                        "last_refresh": stamp(ago(*refreshed)),
+                    }),
+                )
+            })
+            .collect();
+        // Every record was saved two minutes ago.
+        let records = cases
+            .iter()
+            .map(|(name, _, status, forced)| Record {
+                provider: "claude".into(),
+                auth_id: (*name).into(),
+                model: "m".into(),
+                status: "cooling".into(),
+                next_retry_after: Some(ahead(1500)),
+                reason: if *status == 429 { "quota" } else { "unauthorized" }.into(),
+                quota: Quota {
+                    exceeded: *status == 429,
+                    reason: if *status == 429 { "quota".into() } else { String::new() },
+                    next_recover_at: (*status == 429).then(|| ahead(1500)),
+                    trust_windows: (*status == 429).then_some(0),
+                    ..Quota::default()
+                },
+                force_cooldown_until: forced.then(|| ahead(300)),
+                force_cooldown_evaluated: true,
+                last_error: Some(LastError {
+                    message: if *status == 429 { "rate limited" } else { "unauthorized" }.into(),
+                    http_status: u32::from(*status),
+                    ..LastError::default()
+                }),
+                updated_at: Some(ago(120)),
+                auth_file: Some(dir.join(name)),
+                ..Record::default()
+            })
+            .collect();
+        crate::persistence::cooldown::save(&dir, records, wall).unwrap();
+
+        let rt = crate::gateway::testing::runtime(persisting_config(&dir), credentials, local_executors());
+        let wait = |name: &str| wait_of(&rt.store, name, "m").map(|w| w.as_secs());
+        assert_eq!(wait("refreshed-401.json"), None, "refreshed after the 401 was saved");
+        assert!(
+            wait("stale-refresh-401.json").is_some_and(|w| w > 1400),
+            "saved after the last refresh"
+        );
+        assert!(
+            wait("refreshed-quota.json").is_some_and(|w| w > 1400),
+            "a quota is no 401"
+        );
+        assert!(
+            wait("refreshed-forced-401.json").is_some_and(|w| (250..=300).contains(&w)),
+            "only the forced portion: {:?}",
+            wait("refreshed-forced-401.json")
+        );
+        // The rewrite after the restore holds what came back, nothing more.
+        let mut saved: Vec<_> = crate::persistence::cooldown::load(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.auth_id)
+            .collect();
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                "refreshed-forced-401.json",
+                "refreshed-quota.json",
+                "stale-refresh-401.json"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

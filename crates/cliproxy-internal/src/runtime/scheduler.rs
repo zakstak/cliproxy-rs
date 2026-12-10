@@ -2086,11 +2086,12 @@ impl Scheduler {
         self.restore_with(c, record, has_model_records, cap, now, wall, false)
     }
 
-    /// [`Self::restore`] for a credential whose cooling the policy may disable (Go
-    /// v8.0.67 9d7d012b `restoreCooldownRecordLocked`). With cooling disabled only a
-    /// record with a live forced deadline restores, as its forced portion: no quota
-    /// window, no evidence. A record without Go's `force_cooldown_evaluated` mark (an
-    /// older one) is ordinary, never forced.
+    /// [`Self::restore`] that may keep only a record's forced portion (Go v8.0.67
+    /// 9d7d012b `restoreCooldownRecordLocked`): `forced_only` for a credential whose
+    /// cooling the policy disables, or for a 401 record that a later token refresh
+    /// answered (#261). Then only a record with a live forced deadline restores, as its
+    /// forced portion: no quota window, no evidence. A record without Go's
+    /// `force_cooldown_evaluated` mark (an older one) is ordinary, never forced.
     #[allow(clippy::too_many_arguments)]
     pub fn restore_with(
         &mut self,
@@ -2100,13 +2101,13 @@ impl Scheduler {
         cap: Duration,
         now: Instant,
         wall: SystemTime,
-        cooling_disabled: bool,
+        forced_only: bool,
     ) -> bool {
         let force = record
             .force_cooldown_until
             .filter(|_| record.force_cooldown_evaluated)
             .filter(|f| *f > wall);
-        if cooling_disabled {
+        if forced_only {
             let Some(force) = force else {
                 return false;
             };
@@ -2405,6 +2406,18 @@ impl Scheduler {
     }
 }
 
+/// Whether a cooldown's status and lowercased error text name an authorization failure
+/// that new tokens answer ([`Scheduler::clear_unauthorized`]). Model keys match like Go
+/// `clearUnauthorizedModelStates` (a 401, or "unauthorized" in the status message, which
+/// is the error here); the credential-wide key like `isUnauthorizedError`. Go also
+/// matches the error code `unauthorized`, which cooldowns do not keep.
+pub(crate) fn names_unauthorized(status: u16, error: &str, credential_wide: bool) -> bool {
+    status == 401
+        || error.contains("status 401")
+        || error.contains("401 unauthorized")
+        || (!credential_wide && error.contains("unauthorized"))
+}
+
 /// The key a cooldown kept under model key `key` moves to now
 /// ([`Scheduler::migrate_model_keys`]), or `None` when it stays: only to a spelling that
 /// is the same name under Go's `strings.ToLower` and that `key_of` maps to itself.
@@ -2507,28 +2520,25 @@ impl Scheduler {
     /// The unauthorized part of Go `BindCodexSIWC`: the 401 cooldowns of one
     /// credential are dropped, except that a quota block still live under one stays, as
     /// a quota cooldown again with its quota reason (Go clears only `LastError` and keeps
-    /// the retry time). Returns whether anything changed.
-    ///
-    /// Model keys match like `clearUnauthorizedModelStates` (a 401, or "unauthorized" in
-    /// the status message, which is the error here); the credential-wide key like
-    /// `isUnauthorizedError`. Go also matches the error code `unauthorized`, which
-    /// cooldowns do not keep.
+    /// the retry time), and a live forced deadline stays as exactly its forced portion
+    /// (Go v8.1.19 `clearUnauthorizedModelStates`, #261): an operator's
+    /// `*-and-cooldown` rule forced it, and new tokens do not answer a rule. Returns
+    /// whether anything changed.
     pub(crate) fn clear_unauthorized(&mut self, id: &str, now: Instant) -> bool {
         self.rejected.remove(id);
         let mut changed = false;
         self.cooldowns.retain(|(cid, model), c| {
             let error = c.error.to_ascii_lowercase();
-            let unauthorized = c.status == 401
-                || error.contains("status 401")
-                || error.contains("401 unauthorized")
-                || (!model.is_empty() && error.contains("unauthorized"));
-            if cid != id || !unauthorized {
+            if cid != id || !names_unauthorized(c.status, &error, model.is_empty()) {
                 return true;
             }
-            changed = true;
             let Some((end, kind)) = c.quota_block(now) else {
-                return false;
+                let before = (c.deadline, c.trust, c.quota);
+                let forced = c.keep_forced_portion(now);
+                changed |= !forced || before != (c.deadline, c.trust, c.quota);
+                return forced;
             };
+            changed = true;
             c.quota = true;
             c.quota_kind = Some(kind);
             c.quota_under = None;
@@ -2697,6 +2707,65 @@ mod tests {
             assert!(s.wait(&c, "long", bind).is_some_and(|w| w > secs(30 * MIN)), "{cap:?}");
             assert_eq!(s.wait(&c, "short", bind), None, "{cap:?}: its quota had ended");
         }
+    }
+
+    /// #261: a forced cooldown (a `*-and-cooldown` rule) belongs to the operator's rule,
+    /// not to the refused token, so authorization recovery after new tokens keeps its
+    /// live forced portion (Go v8.1.19 `clearUnauthorizedModelStates`). That covers a
+    /// rule that matched the 401 itself and an ordinary 401 that landed on a live forced
+    /// cooldown. An ordinary 401 still clears, and a second recovery changes nothing.
+    #[test]
+    fn authorization_recovery_keeps_a_live_forced_portion() {
+        let rule = serde_json::json!([
+            {"status": 401, "match": ["policy hold"], "action": "continue-and-cooldown"},
+            {"status": 503, "match": ["maintenance"], "action": "stop-and-cooldown"},
+        ]);
+        let c = cred("a", serde_json::json!({"request_scoped_errors": rule}));
+        let p = Policy::default();
+        let (start, wall) = (Instant::now(), SystemTime::now());
+        let fail = |status: u16, text: &str| Outcome::Failure(ExecError::local(status, FailureScope::Model, text));
+        let mut s = Scheduler::default();
+        // The rule matched the 401: forced for the 401's 30 minutes.
+        s.record(&c, "held", &fail(401, "policy hold"), &p, start);
+        // A forced 503 (one minute), then an ordinary 401 on the same model.
+        s.record(&c, "maintained", &fail(503, "maintenance"), &p, start);
+        s.record(&c, "maintained", &fail(401, "unauthorized"), &p, start);
+        // An ordinary 401 alone.
+        s.record(&c, "plain", &fail(401, "unauthorized"), &p, start);
+        assert_eq!(s.wait(&c, "held", start), Some(secs(30 * MIN)));
+        assert_eq!(s.wait(&c, "maintained", start), Some(secs(30 * MIN)));
+        assert_eq!(entry(&s, &c, "maintained").status, 401);
+
+        let refreshed = start + secs(10);
+        assert!(s.clear_unauthorized("a", refreshed));
+        assert_eq!(
+            s.wait(&c, "held", refreshed),
+            Some(secs(30 * MIN - 10)),
+            "the rule's forced deadline stands"
+        );
+        assert_eq!(
+            s.wait(&c, "maintained", refreshed),
+            Some(secs(50)),
+            "only the forced 503 portion remains"
+        );
+        assert_eq!(s.wait(&c, "plain", refreshed), None, "an ordinary 401 clears");
+        let saved: Vec<_> = s
+            .records(&c, refreshed, wall)
+            .into_iter()
+            .map(|r| (r.model, r.force_cooldown_until))
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                ("held".to_owned(), Some(wall + secs(30 * MIN - 10))),
+                ("maintained".to_owned(), Some(wall + secs(50))),
+            ],
+            "the forced portions are saved as forced"
+        );
+        assert!(!s.clear_unauthorized("a", refreshed), "nothing more to clear");
+        // Once the forced portion ends, the entry no longer blocks.
+        let ended = start + secs(61);
+        assert_eq!(s.wait(&c, "maintained", ended), None);
     }
 
     fn tag<'a>(creds: &[&'a Credential]) -> Vec<(&'a Credential, &'static str)> {
