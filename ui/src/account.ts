@@ -36,7 +36,7 @@ export const providerEndpoint = (provider: string): string => ({
   meta: "https://api.meta.ai/v1",
 }[provider] || "");
 
-const claudePlans: Record<string, string> = { claude_max: "Max", claude_pro: "Pro", claude_team: "Team", claude_enterprise: "Enterprise" };
+const claudePlans = new Map([["claude_max", "Max"], ["claude_pro", "Pro"], ["claude_team", "Team"], ["claude_enterprise", "Enterprise"]]);
 
 /**
  * The plan an account reports, for its subtitle and search: Codex's ID-token `plan_type`, or
@@ -50,6 +50,6 @@ export function planName(a: Data): string {
   const type = a.organization_type;
   if (provider(a) !== "claude" || typeof type !== "string" || !type) return "";
   const multiple = typeof a.rate_limit_tier === "string" ? /_(\d+x)$/.exec(a.rate_limit_tier)?.[1] : undefined;
-  const name = claudePlans[type] || type;
+  const name = claudePlans.get(type) ?? type;
   return multiple ? `${name} ${multiple}` : name;
 }

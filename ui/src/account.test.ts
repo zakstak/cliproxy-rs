@@ -11,6 +11,7 @@ test("planName names the plan an account reports", () => {
     [{ provider: "claude", organization_type: "claude_team" }, "Team"],
     [{ type: "claude", organization_type: "claude_enterprise" }, "Enterprise"],
     [{ provider: "claude", organization_type: "claude_future_plan" }, "claude_future_plan"],
+    [{ provider: "claude", organization_type: "constructor" }, "constructor"],
     [{ provider: "claude", rate_limit_tier: "default_claude_max_20x" }, ""],
     [{ provider: "claude" }, ""],
     [{ provider: "codex", organization_type: "claude_max" }, ""],

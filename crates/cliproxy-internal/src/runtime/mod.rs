@@ -3636,6 +3636,13 @@ fn rebase_patch(
         .filter(|k| base.contains_key(*k) && kept_by_user(k))
         .cloned()
         .collect();
+    // The Claude plan moves as one (#257): an edit to either field keeps both, so a
+    // profile's plan never sits beside the tier an edit left.
+    let plan = crate::providers::oauth::PLAN_KEYS;
+    if provider == "claude" && plan.iter().any(|k| !kept_by_user(k)) {
+        out.set.retain(|k, _| !plan.contains(&k.as_str()));
+        out.remove.retain(|k| !plan.contains(&k.as_str()));
+    }
     if codex {
         // Go `CredentialRefreshPatch.Apply`: the refreshed tokens apply only while the
         // stored identity is still the one refreshed (or its result), and then only the
@@ -7586,6 +7593,33 @@ pub(crate) mod tests {
             assert_eq!(Value::Object(out.set), want_set, "{name}");
             assert_eq!(out.remove, want_remove, "{name}");
         }
+    }
+
+    /// #257: a refresh that lost the race to an edit of one plan field applies neither,
+    /// and an edit elsewhere leaves the plan to the refresh.
+    #[test]
+    fn the_claude_plan_rebases_as_one() {
+        use serde_json::json;
+        let map = |v: Value| v.as_object().unwrap().clone();
+        let base = json!({"type": "claude", "note": "a",
+            "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"});
+        let patch = MetadataPatch {
+            set: map(json!({"access_token": "new", "organization_type": "claude_pro"})),
+            remove: vec!["rate_limit_tier".into()],
+        };
+        let mut user = map(base.clone());
+        user.insert("rate_limit_tier".into(), "default_claude_max_5x".into());
+        let (out, _) = rebase_patch("claude", &map(base.clone()), &user, &patch);
+        assert_eq!(Value::Object(out.set), json!({"access_token": "new"}));
+        assert!(out.remove.is_empty());
+        let mut user = map(base.clone());
+        user.insert("note".into(), "b".into());
+        let (out, _) = rebase_patch("claude", &map(base.clone()), &user, &patch);
+        assert_eq!(
+            Value::Object(out.set),
+            json!({"access_token": "new", "organization_type": "claude_pro"})
+        );
+        assert_eq!(out.remove, ["rate_limit_tier"]);
     }
 
     /// Go `CredentialRefreshPatch.CanApplyTo`: a refreshed partition that still matches
