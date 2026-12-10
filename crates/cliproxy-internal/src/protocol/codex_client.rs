@@ -114,8 +114,13 @@ pub fn is_codex_client_user_agent(user_agent: &str) -> bool {
         || ua.starts_with("codex_exec/")
 }
 
-/// Go `isCodexResponsesClientRequest`: an official Codex client by `User-Agent` or
-/// `originator`.
+/// Go `isCodexResponsesClientRequest`: a Codex client by `User-Agent` or `originator`,
+/// or by the per-request metadata that first-party Codex sends on every Responses
+/// request whatever its originator (#246): `x-codex-window-id`, and
+/// `x-codex-turn-metadata` (`core/src/responses_metadata.rs:390-416` at the pin). The
+/// app-server takes its originator from the integration's `clientInfo.name`
+/// (`app-server/src/startup_config.rs:94`), so such a client reads Responses events with
+/// Codex's own reader under an originator no list could name.
 pub fn is_codex_responses_client(headers: &HeaderMap) -> bool {
     let get = |k: &str| {
         headers
@@ -133,6 +138,12 @@ pub fn is_codex_responses_client(headers: &HeaderMap) -> bool {
         || ["codex desktop/", "codex-tui/", "codex_cli_rs/"]
             .iter()
             .any(|p| originator.starts_with(p))
+        || ["x-codex-window-id", "x-codex-turn-metadata"].iter().any(|name| {
+            headers
+                .get_all(*name)
+                .iter()
+                .any(|v| !v.as_bytes().trim_ascii().is_empty())
+        })
 }
 
 /// An upstream `response.failed` for a context-window overflow, exactly as Codex

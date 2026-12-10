@@ -882,6 +882,18 @@ impl Config {
         Ok(cfg)
     }
 
+    /// `access.allow-open-access` (a cliproxy-rs addition, off by default): with no client
+    /// keys, serve every client that reaches the port and grant CORS to any origin, as Go
+    /// does. Without it a keyless proxy serves local clients only
+    /// (docs/DIFFERENCES-FROM-GO.md "Keyless proxy"). Only a YAML `true` opens it.
+    pub fn allow_open_access(&self) -> bool {
+        self.document
+            .get("access")
+            .and_then(|a| a.get("allow-open-access"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// `server.max-request-body-bytes` (legacy root `max-request-body-bytes`), Go
     /// `SDKConfig.MaxRequestBodyBytes`: the request body limit in bytes. `None` when
     /// omitted or not positive, which disables it (Go's default 0).
@@ -1009,6 +1021,32 @@ mod tests {
 
     fn home() -> PathBuf {
         PathBuf::from(std::env::var("HOME").unwrap())
+    }
+
+    /// Only a YAML boolean `true` opens a keyless proxy; a value of another type does
+    /// not load, so a typo cannot open it either.
+    #[test]
+    fn allow_open_access_needs_an_explicit_true() {
+        let open = |yaml: &str| Config::parse(yaml).unwrap().allow_open_access();
+        assert!(open("access: {allow-open-access: true}"));
+        for yaml in [
+            "port: 1",
+            "access: {api-keys: []}",
+            "access: {allow-open-access: false}",
+            "access: {allow-open-access: null}",
+        ] {
+            assert!(!open(yaml), "{yaml}");
+        }
+        for yaml in [
+            "access: {allow-open-access: 'true'}",
+            "access: {allow-open-access: [true]}",
+        ] {
+            let Err(error) = Config::parse(yaml) else {
+                panic!("{yaml} loaded");
+            };
+            let error = error.to_string();
+            assert!(error.contains("access.allow-open-access"), "{yaml}: {error}");
+        }
     }
 
     #[test]

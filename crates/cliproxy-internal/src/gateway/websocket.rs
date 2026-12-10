@@ -208,13 +208,20 @@ async fn upgrade(
     peer: dispatch::Peer,
     matched: axum::extract::MatchedPath,
     headers: HeaderMap,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    uri: axum::http::Uri,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Ok(ws) = ws else {
         return upgrade_rejected();
     };
-    let authority = Arc::new(ClientAuthority::new(&rt, &caller, &headers, query.unwrap_or_default()));
+    let peer = dispatch::peer(peer);
+    let upgrade = Upgrade {
+        peer,
+        headers: &headers,
+        uri: &uri,
+    };
+    let query = uri.query().unwrap_or_default().to_owned();
+    let authority = Arc::new(ClientAuthority::new(&rt, &caller, upgrade, query));
     // `websocketUpgradeHeaders`: keep sticky turn state across reconnects.
     let turn_state = headers
         .get(TURN_STATE)
@@ -226,7 +233,7 @@ async fn upgrade(
     connection.authority = authority;
     // Go `request_path` metadata: gin FullPath of the upgrade route.
     connection.request_path = matched.as_str().to_owned();
-    connection.peer = dispatch::peer(peer);
+    connection.peer = peer;
     // The upgrade request's log: Go writes the WebSocket timeline and every turn's
     // upstream capture into the gin context of the upgrade.
     if let Some(log) = crate::gateway::request_logging::current() {
@@ -424,40 +431,54 @@ fn unix_now() -> i64 {
 /// Go's refusal when a duplex turn authenticates as another principal.
 const CREDENTIAL_CHANGED: &str = "client credential changed during the websocket stream; reconnect";
 
+/// What the upgrade request says about where it came from.
+#[derive(Clone, Copy)]
+struct Upgrade<'a> {
+    peer: Option<std::net::SocketAddr>,
+    headers: &'a HeaderMap,
+    uri: &'a axum::http::Uri,
+}
+
 /// The client authority a connection was opened with (N1 #111 W2). The upgrade
 /// authenticates the client once; each later frame that would reach an upstream
 /// re-runs the same client-key check on the upgrade's headers and query against the
 /// current config, as Go reauthorizes Responses WebSocket turns (`b9bb031d`,
 /// `3e7a21e2`). A key removed from `api-keys` stops the connection's next send, and the
 /// connection never moves to another accepted key it also presents: the principal bound
-/// at the upgrade is the only one it may act as. With no client keys configured, access
-/// is open, for this connection as for a new one.
+/// at the upgrade is the only one it may act as. With no client keys configured, the
+/// connection is checked as a new one would be: open, or in the keyless local-only mode
+/// refused unless the upgrade came from this machine (docs/DIFFERENCES-FROM-GO.md
+/// "Keyless proxy").
 pub(crate) struct ClientAuthority {
     /// No cycle: the executor session that holds this authority belongs to the runtime.
     rt: std::sync::Weak<Runtime>,
     principal: String,
     headers: HeaderMap,
     query: String,
+    /// Why the keyless local-only mode would refuse the upgrade request, decided once:
+    /// its peer, `Host` and `Origin` cannot change during the connection.
+    nonlocal: Option<&'static str>,
 }
 
 impl ClientAuthority {
-    fn new(rt: &Arc<Runtime>, caller: &Caller, headers: &HeaderMap, query: String) -> Self {
+    fn new(rt: &Arc<Runtime>, caller: &Caller, upgrade: Upgrade<'_>, query: String) -> Self {
         Self {
             rt: Arc::downgrade(rt),
             principal: caller.principal.clone(),
-            headers: headers.clone(),
+            headers: upgrade.headers.clone(),
             query,
+            nonlocal: crate::gateway::access::refuse_nonlocal(upgrade.peer, upgrade.headers, upgrade.uri),
         }
     }
 
     /// Why the client may no longer send, if it may not. The message names no key.
     pub(crate) fn refusal(&self) -> Option<Refusal> {
         let rt = self.rt.upgrade()?;
-        let message = match crate::gateway::access::check(&rt, &self.headers, &self.query) {
+        let message = match crate::gateway::access::check(&rt, &self.headers, &self.query, || self.nonlocal) {
             Ok(None) => return None,
             Ok(Some(caller)) if caller.principal == self.principal => return None,
             Ok(Some(_)) => CREDENTIAL_CHANGED,
-            Err(message) => message,
+            Err(denied) => denied.message(),
         };
         Some(Refusal {
             message: message.to_owned(),
@@ -709,6 +730,29 @@ impl LocalInterrupt {
     }
 }
 
+/// The connection's hold on the executors' state for its session: upstream sockets and
+/// xAI's response-ID state. Dropping it releases them (`Executors::close_session`), so a
+/// connection whose task is cancelled or panics leaves nothing keyed by its session.
+struct SessionRelease {
+    rt: Arc<Runtime>,
+    session: String,
+}
+
+impl Drop for SessionRelease {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.rt.executors.close_session(&self.session);
+            return;
+        }
+        // A second panic while unwinding aborts the process; a poisoned pool lock would
+        // cause one here, so the release runs on its own task.
+        let (rt, session) = (self.rt.clone(), std::mem::take(&mut self.session));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { rt.executors.close_session(&session) });
+        }
+    }
+}
+
 /// A forwarding turn; dropping it discards an interrupt the turn did not take.
 struct LocalTurn<'a>(&'a LocalInterrupt);
 
@@ -918,7 +962,16 @@ impl Connection {
         Self {
             tool_key: tools::session_key(&headers),
             codex_client: crate::protocol::codex_client::is_codex_responses_client(&headers),
-            authority: Arc::new(ClientAuthority::new(&rt, &caller, &headers, String::new())),
+            authority: Arc::new(ClientAuthority::new(
+                &rt,
+                &caller,
+                Upgrade {
+                    peer: None,
+                    headers: &headers,
+                    uri: &axum::http::Uri::default(),
+                },
+                String::new(),
+            )),
             rt,
             caller,
             headers,
@@ -950,6 +1003,12 @@ impl Connection {
 
     async fn run(mut self, socket: WebSocket) {
         let _tools = Retained::new(self.tool_key.clone());
+        // Declared before anything that opens executor state for the session, so it is
+        // dropped after the turn in flight however `run` ends.
+        let release = SessionRelease {
+            rt: self.rt.clone(),
+            session: self.session.clone(),
+        };
         let (inner, stream) = socket.split();
         let mut sink = Sink {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
@@ -1063,7 +1122,7 @@ impl Connection {
         }
         // The reader holds the other half: stop it so the socket closes.
         client.stop();
-        self.rt.executors.close_session(&self.session);
+        drop(release);
         // The kept Home pick ends with the connection, before timeline delivery can wait.
         self.home.close();
         sink.finish(client).await;

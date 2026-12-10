@@ -376,6 +376,80 @@ fn login_refuses_to_replace_another_accounts_file() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// #257: a login records the plan its own profile read reported. The file it replaces
+/// keeps its settings, but never its plan: a login whose profile omits the plan (or whose
+/// read failed) leaves none rather than the previous one. Same for a migrated legacy file
+/// and a targeted re-login.
+#[test]
+fn login_never_inherits_the_replaced_files_plan() {
+    let dir = temp_dir();
+    let patch = |plan: &[(&str, &str)]| {
+        let mut set = json!({"type":"claude","email":"a@example.invalid","organization_uuid":"org-1",
+            "account_uuid":"acct-1","access_token":"sk-ant-oat-new-fake"})
+        .as_object()
+        .unwrap()
+        .clone();
+        let mut remove = Vec::new();
+        for key in crate::providers::oauth::PLAN_KEYS {
+            match plan.iter().find(|(k, _)| *k == key) {
+                Some((_, v)) => {
+                    set.insert(key.into(), (*v).into());
+                }
+                None => remove.push(key.to_owned()),
+            }
+        }
+        MetadataPatch { set, remove }
+    };
+    let old = r#"{"type":"claude","email":"a@example.invalid","organization_uuid":"org-1","account_uuid":"acct-1","access_token":"old","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","note":"kept","prefix":"team"}"#;
+    let path = dir.join(credential_file_name("a@example.invalid", "org-1", "acct-1"));
+    let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+
+    std::fs::write(&path, old).unwrap();
+    write_login(&dir, patch(&[])).unwrap();
+    let value = saved();
+    assert_eq!(
+        (value["note"].as_str(), value["prefix"].as_str()),
+        (Some("kept"), Some("team"))
+    );
+    assert!(value.get("organization_type").is_none(), "{value}");
+    assert!(value.get("rate_limit_tier").is_none(), "{value}");
+
+    std::fs::write(&path, old).unwrap();
+    write_login(&dir, patch(&[("organization_type", "claude_pro")])).unwrap();
+    let value = saved();
+    assert_eq!(value["organization_type"], "claude_pro");
+    assert!(value.get("rate_limit_tier").is_none(), "{value}");
+
+    std::fs::write(&path, old).unwrap();
+    ManagedLogin::save_to(&path, patch(&[])).unwrap();
+    let value = saved();
+    assert_eq!(value["note"], "kept");
+    assert!(value.get("organization_type").is_none(), "{value}");
+
+    // A migrated legacy file of the same organization brings its settings, not its plan.
+    std::fs::remove_file(&path).unwrap();
+    let legacy = dir.join("claude-a@example.invalid.json");
+    std::fs::write(
+        &legacy,
+        r#"{"type":"claude","email":"a@example.invalid","organization_uuid":"org-1","note":"legacy","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}"#,
+    )
+    .unwrap();
+    write_login(
+        &dir,
+        patch(&[
+            ("organization_type", "claude_max"),
+            ("rate_limit_tier", "default_claude_max_5x"),
+        ]),
+    )
+    .unwrap();
+    let value = saved();
+    assert_eq!(value["note"], "legacy");
+    assert_eq!(value["organization_type"], "claude_max");
+    assert_eq!(value["rate_limit_tier"], "default_claude_max_5x");
+    assert!(!legacy.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_wrong_state_fails_the_login_without_writing() {
     let dir = temp_dir();

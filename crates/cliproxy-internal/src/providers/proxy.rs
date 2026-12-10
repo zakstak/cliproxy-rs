@@ -55,9 +55,10 @@ impl Hooks {
 }
 
 /// Effective proxy for one request (`effectiveProxyURL` + `proxyutil.Parse`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum Proxy {
     /// Nothing configured.
+    #[default]
     Inherit,
     /// `direct` / `none`: bypass every proxy, including environment ones.
     Direct,

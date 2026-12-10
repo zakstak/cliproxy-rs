@@ -22,6 +22,8 @@ struct Recorded {
     frames: Vec<String>,
     http: Vec<String>,
     pongs: Vec<String>,
+    /// Sockets that ended.
+    closed: usize,
 }
 
 #[derive(Default)]
@@ -83,7 +85,10 @@ async fn handler(State(shared): State<Shared>, req: axum::extract::Request) -> R
                 .into_response();
         }
         let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).await.unwrap();
-        return upgrade.on_upgrade(move |socket| serve_socket(socket, shared));
+        return upgrade.on_upgrade(move |socket| async move {
+            serve_socket(socket, shared.clone()).await;
+            shared.lock().unwrap().recorded.closed += 1;
+        });
     }
     let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     let compact = {
@@ -1681,9 +1686,19 @@ async fn ping_is_answered_while_the_writer_is_held() {
 /// A loopback xAI upstream answering every frame with a completed `resp-1`, so a repeated
 /// ID gets a `-xai-N` downstream suffix.
 async fn repeating_upstream() -> (Shared, String, tokio::task::JoinHandle<()>) {
-    let completed = r#"{"type":"response.completed","response":{"id":"resp-1","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#;
+    scripted_upstream(&[true; 8]).await
+}
+
+const COMPLETED_RESP_1: &str = r#"{"type":"response.completed","response":{"id":"resp-1","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#;
+
+/// A loopback xAI upstream whose n-th frame gets a completed `resp-1` when `answers[n]`,
+/// and no answer otherwise (the turn stays open).
+async fn scripted_upstream(answers: &[bool]) -> (Shared, String, tokio::task::JoinHandle<()>) {
     let shared: Shared = Arc::default();
-    let acts: Vec<Value> = (0..8).map(|_| serde_json::json!({"send": [completed]})).collect();
+    let acts: Vec<Value> = answers
+        .iter()
+        .map(|answer| serde_json::json!({ "send": if *answer { vec![COMPLETED_RESP_1] } else { vec![] } }))
+        .collect();
     shared.lock().unwrap().turn = Some(serde_json::json!({ "acts": acts }));
     let app = axum::Router::new().fallback(handler).with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1710,6 +1725,18 @@ async fn turn_with(
         )
     };
     let req = request(&serde_json::json!({ "payload": payload }), session, Default::default());
+    turn_req(executor, credential, req, session, cfg, continuation).await
+}
+
+/// One turn of `req` on execution session `session`; returns the downstream chunks.
+async fn turn_req(
+    executor: &XaiExecutor,
+    credential: &Credential,
+    req: ExecRequest,
+    session: &str,
+    cfg: &Config,
+    continuation: bool,
+) -> Result<Vec<String>, ExecError> {
     let exec_session = ExecSession {
         id: session.to_owned(),
         continuation,
@@ -1821,12 +1848,169 @@ async fn a_removal_during_a_turn_keeps_the_replacement_sessions_ids() {
         chunks.iter().any(|c| c.contains(r#""id":"resp-1-xai-1""#)),
         "{chunks:?}"
     );
+    // The removal closed the first socket. The racing turn dialed a second into the
+    // detached session, where no later turn or close reaches it: it ends with the turn.
+    upstream_closed(&shared, 2).await;
 
     turn_with(&executor, &credential, session, "resp-1-xai-1", &cfg, false)
         .await
         .unwrap();
     assert_eq!(upstream_previous(&shared), ["", "resp-1", "resp-1"]);
     executor.close_session(session);
+    assert!(
+        executor.ws.state_ids().is_empty(),
+        "the connection's close drops the state"
+    );
+    assert_eq!(executor.ws.pooled(), 0);
+    upstream_closed(&shared, 3).await;
+    assert_eq!(shared.lock().unwrap().recorded.upgrades.len(), 3);
+    server.abort();
+}
+
+/// Waits until `n` upstream sockets have ended.
+async fn upstream_closed(shared: &Shared, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while shared.lock().unwrap().recorded.closed < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{n} upstream sockets never ended: {}",
+            shared.lock().unwrap().recorded.closed
+        )
+    });
+}
+
+fn xai_ws_credential(id: &str, addr: &str) -> Credential {
+    let attrs = serde_json::json!({"api_key": "xai-key", "websockets": "true", "base_url": "http://UPSTREAM/v1"});
+    credential(id, &attrs, addr)
+}
+
+/// Waits until the upstream has received `n` frames.
+async fn upstream_frames(shared: &Shared, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while shared.lock().unwrap().recorded.frames.len() < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("upstream never received {n} frames"));
+}
+
+/// The ID state belongs to the downstream connection (its execution session), as Go
+/// 679166b8's `acquireSessionAndIDState` keys it. A request that names no execution
+/// session but carries a `prompt_cache_key` used to key the state by that cache key:
+/// two connections sharing the key then shared one mapping (the second connection's
+/// `resp-1` came back as `resp-1-xai-1`), and closing a connection left the state behind.
+#[tokio::test]
+async fn id_state_is_keyed_by_the_connection_not_the_prompt_cache_key() {
+    let (_shared, addr, server) = repeating_upstream().await;
+    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let credential = xai_ws_credential("xai-cache-key", &addr);
+    let cfg = Config::default();
+    let shared_key = |session: &str| {
+        let payload = r#"{"model":"grok-4.3","prompt_cache_key":"shared-cache","input":[{"type":"message","role":"user","content":"hi"}]}"#;
+        let mut req = request(&serde_json::json!({ "payload": payload }), session, Default::default());
+        req.execution_session = None;
+        req
+    };
+    for session in ["conn-a", "conn-b"] {
+        let chunks = turn_req(&executor, &credential, shared_key(session), session, &cfg, false)
+            .await
+            .unwrap();
+        assert!(
+            chunks.iter().any(|c| c.contains(r#""id":"resp-1""#)) && !chunks.iter().any(|c| c.contains("resp-1-xai-")),
+            "{session}: {chunks:?}"
+        );
+    }
+    assert_eq!(executor.ws.state_ids(), ["conn-a", "conn-b"]);
+    executor.close_session("conn-a");
+    executor.close_session("conn-b");
+    assert!(executor.ws.state_ids().is_empty(), "{:?}", executor.ws.state_ids());
+    assert_eq!(executor.ws.pooled(), 0);
+    server.abort();
+}
+
+/// A turn the client abandons mid-response leaves the connection's ID state in place, so
+/// the connection's next turn still maps its IDs; only the connection's close drops it.
+/// A turn cancelled before it takes the state leaves none behind.
+#[tokio::test]
+async fn a_cancelled_turn_keeps_the_connections_state_until_it_closes() {
+    let (shared, addr, server) = scripted_upstream(&[true, true, false, true]).await;
+    let executor = Arc::new(XaiExecutor::with_client(wreq::Client::new()));
+    let credential = xai_ws_credential("xai-cancel", &addr);
+    let (session, cfg) = ("conn-cancel", Config::default());
+    turn_with(&executor, &credential, session, "", &cfg, false)
+        .await
+        .unwrap();
+    let second = turn_with(&executor, &credential, session, "resp-1", &cfg, true)
+        .await
+        .unwrap();
+    assert!(
+        second.iter().any(|c| c.contains(r#""id":"resp-1-xai-1""#)),
+        "{second:?}"
+    );
+
+    let abandoned = {
+        let (executor, credential, cfg) = (executor.clone(), credential.clone(), cfg.clone());
+        tokio::spawn(async move { turn_with(&executor, &credential, session, "resp-1-xai-1", &cfg, true).await })
+    };
+    upstream_frames(&shared, 3).await;
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        executor.ws.state_ids(),
+        [session],
+        "the open connection keeps its state"
+    );
+
+    // Only the mapping knows that downstream `resp-1-xai-1` is upstream `resp-1`.
+    turn_with(&executor, &credential, session, "resp-1-xai-1", &cfg, false)
+        .await
+        .unwrap();
+    assert_eq!(upstream_previous(&shared), ["", "resp-1", "resp-1", "resp-1"]);
+
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (_resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    *executor.ws.pause.lock().unwrap() = Some((reached_tx, resume_rx));
+    let waiting = {
+        let (executor, credential, cfg) = (executor.clone(), credential.clone(), cfg.clone());
+        tokio::spawn(async move { turn_with(&executor, &credential, "conn-waiting", "", &cfg, false).await })
+    };
+    reached.await.expect("the turn holds its session");
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    assert_eq!(executor.ws.state_ids(), [session]);
+
+    for id in [session, "conn-waiting"] {
+        executor.close_session(id);
+    }
+    assert!(executor.ws.state_ids().is_empty());
+    assert_eq!(executor.ws.pooled(), 0);
+    server.abort();
+}
+
+/// A credential removal drops the ID state of the connections its sockets serve and
+/// leaves every other connection's state.
+#[tokio::test]
+async fn a_credential_removal_drops_only_its_connections_state() {
+    let (_shared, addr, server) = repeating_upstream().await;
+    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let cfg = Config::default();
+    for (id, session) in [("xai-removed", "conn-removed"), ("xai-kept", "conn-kept")] {
+        turn_with(&executor, &xai_ws_credential(id, &addr), session, "", &cfg, false)
+            .await
+            .unwrap();
+    }
+    assert_eq!(executor.ws.state_ids(), ["conn-kept", "conn-removed"]);
+    executor.ws.close_credential("xai-removed");
+    assert_eq!(executor.ws.state_ids(), ["conn-kept"]);
+    assert_eq!(executor.ws.pooled(), 1);
+    executor.close_session("conn-kept");
+    assert!(executor.ws.state_ids().is_empty());
+    assert_eq!(executor.ws.pooled(), 0);
     server.abort();
 }
 

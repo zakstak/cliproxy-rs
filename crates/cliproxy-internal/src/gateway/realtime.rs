@@ -176,7 +176,11 @@ async fn authenticate(
             secret: Some(grant),
         }
     } else {
-        match crate::gateway::access::check(&rt, req.headers(), req.uri().query().unwrap_or_default()) {
+        // A keyless proxy still serves local clients only (docs/DIFFERENCES-FROM-GO.md
+        // "Keyless proxy"); a client secret above is a credential and needs no such check.
+        let query = req.uri().query().unwrap_or_default();
+        let nonlocal = || crate::gateway::access::refuse_request(&req);
+        match crate::gateway::access::check(&rt, req.headers(), query, nonlocal) {
             // No client keys configured: Go sets nothing.
             Ok(None) => Principal::default(),
             Ok(Some(caller)) => Principal {
@@ -184,12 +188,15 @@ async fn authenticate(
                 provider: caller.provider,
                 secret: None,
             },
-            Err(message) if matches!(mode, Mode::Ordinary) => {
-                let body = Object::new().str("error", message).finish_string();
-                return crate::gateway::respond::gin_json(401, body);
+            Err(denied) if matches!(mode, Mode::Ordinary) => {
+                let body = Object::new().str("error", denied.message()).finish_string();
+                return crate::gateway::respond::gin_json(denied.status(), body);
             }
-            Err(message) => {
+            Err(crate::gateway::access::Denied::Key(message)) => {
                 return realtime_error(401, message, "authentication_error", "invalid_api_key");
+            }
+            Err(crate::gateway::access::Denied::NotLocal(message)) => {
+                return realtime_error(403, message, "invalid_request_error", "client_access_refused");
             }
         }
     };
