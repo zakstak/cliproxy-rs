@@ -1240,8 +1240,8 @@ impl Pipeline {
             self.event_lines += 1;
             // A whole JSON event on one line is classified now; any other event once its
             // blank line ends it.
-            let whole = self.event_lines == 1 && gj::valid(trim_space(rest));
-            self.event_whole = whole;
+            let whole = gj::valid(trim_space(rest));
+            self.event_whole = (self.event_lines == 1 || self.event_whole) && whole;
             for (i, event) in events.into_iter().enumerate() {
                 // TTFT at the first upstream event with output (#178).
                 if self.usage.enabled() {
@@ -1341,16 +1341,22 @@ impl Pipeline {
         if lines == 0 || std::mem::take(&mut self.event_whole) {
             return true;
         }
+        // Its usage and served model, which no fragment carried whole.
+        if self.usage.enabled() && gj::valid(&data) {
+            self.usage
+                .response_line(Format::Codex, &response::usage_line(&data, &HTTP_USAGE_EVENTS));
+        }
         if let Some(error) = self.failure(&name, &data) {
             self.terminal(error);
             return false;
         }
-        if gj::valid(&data) && HTTP_USAGE_EVENTS.contains(&&*gj::get(&data, "type").str()) {
-            // Its usage, which no fragment carried whole.
-            if self.usage.enabled() {
-                self.usage
-                    .response_line(Format::Codex, &response::usage_line(&data, &HTTP_USAGE_EVENTS));
-                self.usage_seen |= response::codex_usage_ok(&data);
+        let kind = gj::get(&data, "type").str().into_owned();
+        if gj::valid(&data) && HTTP_USAGE_EVENTS.contains(&kind.as_str()) {
+            self.usage_seen |= self.usage.enabled() && response::codex_usage_ok(&data);
+            // As a whole completed line is cached for replay (`emit`).
+            if kind == "response.completed" {
+                let event = response::normalize_summary_data(self.items.patch(&data));
+                replay::cache_completed(&self.store, &self.scope, &event);
             }
             self.terminal_seen = true;
             if !at_eof {

@@ -2212,6 +2212,12 @@ async fn attempt(
                                     lease.complete(Outcome::Success);
                                     futures_util::stream::empty().boxed()
                                 }
+                                // A failure already queued is the outcome now, as a later
+                                // one is ([`Completing`]); the client still gets it.
+                                Some(Some(Err(error))) => {
+                                    lease.complete(Outcome::Failure(error.clone()));
+                                    futures_util::stream::iter([Err(error)]).boxed()
+                                }
                                 Some(Some(item)) => {
                                     let rest = futures_util::stream::iter([item]).chain(rest).boxed();
                                     Completing::new(rest, lease).boxed()
