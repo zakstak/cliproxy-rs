@@ -2045,6 +2045,7 @@ async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
             "{stage}: b revision"
         );
         assert_eq!(persisted(&b), None, "{stage}: b has no aliases of its own");
+        assert!(supports(&b, "team-opus"), "{stage}: b registers the global alias");
         assert_eq!(
             target(&b, "team-opus"),
             "claude-opus-4-6",
@@ -2056,6 +2057,7 @@ async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
     // Before: only the global alias.
     assert!(listed().await.contains("team-opus"));
     assert!(!listed().await.contains("acct-opus"));
+    assert!(supports(&a, "team-opus") && supports(&b, "team-opus"));
     assert_eq!(target(&a, "team-opus"), "claude-opus-4-6");
 
     // The management key stays required: an unauthenticated edit changes nothing.
@@ -2082,7 +2084,7 @@ async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
         models.contains("acct-opus") && models.contains("team-opus"),
         "{models:?}"
     );
-    assert!(supports(&a, "acct-opus"));
+    assert!(supports(&a, "acct-opus") && supports(&a, "team-opus"));
     assert_eq!(target(&a, "team-opus"), "claude-opus-4-8", "the account alias wins");
     assert_eq!(
         call("acct-opus").await,
@@ -2105,7 +2107,7 @@ async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
         models.contains("acct-sonnet") && !models.contains("acct-opus"),
         "{models:?}"
     );
-    assert!(!supports(&a, "acct-opus"));
+    assert!(!supports(&a, "acct-opus") && supports(&a, "acct-sonnet") && supports(&a, "team-opus"));
     assert_eq!(target(&a, "team-opus"), "claude-opus-4-6", "the global alias is back");
     assert_eq!(
         call("acct-sonnet").await,
@@ -2129,7 +2131,7 @@ async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
         assert_eq!(on_disk_json(&auth.join("a.json"))["model_aliases"], cleared);
         assert_eq!(persisted(&a), None, "{cleared}");
         assert!(!listed().await.contains("acct-sonnet"), "{cleared}");
-        assert!(!supports(&a, "acct-sonnet"), "{cleared}");
+        assert!(!supports(&a, "acct-sonnet") && supports(&a, "team-opus"), "{cleared}");
         assert!(
             listed().await.contains("team-opus"),
             "{cleared}: the global alias stays"

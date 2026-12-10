@@ -1682,7 +1682,7 @@ fn apply_fields(
                 )));
             }
         }
-        // Go 4fba8f1a: any other shape would replace the list with one the auth
+        // Go 4fba8f1a: most other shapes would replace the list with one the auth
         // loader drops whole, silently removing every alias of the credential.
         if root(path) == "model_aliases" {
             if path != "model_aliases" {
