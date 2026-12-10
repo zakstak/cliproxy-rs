@@ -280,8 +280,10 @@ Go's shape:
 As in Go, `oldest_started_at` is left out while nothing runs, and reading the counts
 consumes nothing. The view holds no request data, keys, account identifiers or client
 addresses. A request counts from dispatch, before credential selection, through every
-retry, until its streamed response has been written to the end or the client leaves.
-A response that is not streamed counts until it is ready. Codex Alpha Search and Realtime calls are not
+retry, until the server has handed its whole streamed response to the client
+connection, or until the client leaves. Over HTTP the last bytes may still be in the
+connection's write buffer then. A response that is not streamed counts until it is
+ready. Codex Alpha Search and Realtime calls are not
 counted, as in Go. Home mode serves no Management API, and the counts stay empty
 there because Home's execution registry tracks its executions.
 

@@ -793,8 +793,11 @@ pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &T
 }
 
 /// A response stream that keeps its request in flight until the stream is dropped:
-/// after the rendered response wrote what follows the stream's end (a `[DONE]`, say),
-/// or when the client left.
+/// after the rendered response handed what follows the stream's end (a `[DONE]`, say)
+/// to the connection, or when the client left.
+// ponytail: an HTTP count ends once hyper took the whole body, which may still sit in
+// the connection's write buffer. Counting to transport completion needs the listener's
+// per-connection tracking that the shutdown drain (#251) adds.
 struct InFlightStream {
     inner: ExecStream,
     _in_flight: crate::runtime::in_flight::Scope,
