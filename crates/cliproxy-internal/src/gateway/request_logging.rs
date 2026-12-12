@@ -185,7 +185,7 @@ async fn capture(State(state): State<CaptureState>, mut request: Request, next: 
             response: Vec::new(),
             response_spool: None,
             streaming: false,
-            streaming_failed: false,
+            stream_capture: StreamCapture::Intact,
             detached: false,
             metadata_ready: false,
             websocket_done: false,
@@ -931,8 +931,8 @@ async fn spool_response(file: File, mut rx: tokio::sync::mpsc::Receiver<Bytes>, 
     }
     failed |= file.flush().await.is_err();
     drop(file);
-    if let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-        record.streaming_failed = failed;
+    if failed && let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        record.stream_capture = StreamCapture::Failed;
     }
     sink.finish(false).await;
 }
@@ -976,9 +976,13 @@ impl HttpBody for ResponseBody {
             && let Some(bytes) = frame.data_ref()
         {
             if let Some(chunks) = &self.chunks {
-                let _ = chunks.try_send(bytes.clone());
                 if let Some(record) = self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
                     record.api_timestamp.get_or_insert_with(Local::now);
+                    // Keep only a contiguous prefix. Hold the sender until the body ends
+                    // so an overflow cannot finalize a still-open request.
+                    if record.stream_capture == StreamCapture::Intact && chunks.try_send(bytes.clone()).is_err() {
+                        record.stream_capture = StreamCapture::Truncated;
+                    }
                 }
             } else if let Some(record) = self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
                 let config = record.state.rt.config();
@@ -1220,6 +1224,13 @@ impl Section {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum StreamCapture {
+    Intact,
+    Truncated,
+    Failed,
+}
+
 struct Record {
     state: CaptureState,
     enabled: bool,
@@ -1244,7 +1255,7 @@ struct Record {
     response: Vec<u8>,
     response_spool: Option<Spool>,
     streaming: bool,
-    streaming_failed: bool,
+    stream_capture: StreamCapture,
     detached: bool,
     metadata_ready: bool,
     websocket_done: bool,
@@ -1263,7 +1274,7 @@ struct Record {
 
 impl Record {
     async fn finish(mut self) {
-        if self.streaming_failed {
+        if self.stream_capture == StreamCapture::Failed {
             return;
         }
         let config = self.state.rt.config();
@@ -1485,7 +1496,9 @@ impl Record {
                 write!(out, "\n[DECOMPRESSION ERROR: {error}]")?;
             }
         }
-        if !self.streaming {
+        if self.stream_capture == StreamCapture::Truncated {
+            out.write_all(b"\n[RESPONSE BODY TRUNCATED: capture queue full]\n")?;
+        } else if !self.streaming {
             out.write_all(b"\n")?;
         }
         Ok(())
@@ -3790,6 +3803,38 @@ mod tests {
         assert!(capture.lock().unwrap().bytes().is_err());
         assert_eq!(capture.lock().unwrap().captured, 0);
         drop(capture);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_log_queue_marks_the_saved_prefix_without_changing_the_response() {
+        use futures_util::FutureExt;
+
+        let dir = scratch();
+        let state = management(&dir, true, false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| {
+            tx.send(log).unwrap();
+            async {
+                let frames = (0..102).map(|i| Ok::<_, io::Error>(Bytes::from(format!("data: {i}\n\n"))));
+                let body = Body::from_stream(futures_util::stream::iter(frames));
+                ([("content-type", "text/event-stream")], body).into_response()
+            }
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::post("/v1/responses").body(Body::empty()).unwrap();
+        let response = app.call(request).await.unwrap();
+        let log = rx.try_recv().unwrap();
+        // Poll all frames before the writer can run on this single-thread runtime.
+        let forwarded = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .now_or_never()
+            .expect("capture must not wait for the writer")
+            .unwrap();
+        let expected: String = (0..102).map(|i| format!("data: {i}\n\n")).collect();
+        assert_eq!(forwarded, expected);
+        log.finished().await;
+        let saved = std::fs::read_to_string(&logs(&dir)[0]).unwrap();
+        assert!(saved.ends_with("data: 99\n\n\n[RESPONSE BODY TRUNCATED: capture queue full]\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
