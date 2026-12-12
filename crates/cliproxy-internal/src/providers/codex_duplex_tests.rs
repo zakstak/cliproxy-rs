@@ -2261,6 +2261,32 @@ impl Puppet {
     }
 }
 
+/// A disconnected client cancels both records even when the session reader closes
+/// first. With a live client the same reader shutdown is a transport failure.
+#[tokio::test]
+async fn session_shutdown_distinguishes_client_cancellation_from_reader_loss() {
+    for (disconnect, status) in [(true, 499), (false, 502)] {
+        let mut up = Puppet::start("steer-session-shutdown").await;
+        up.forward(&tiered("flex")).await;
+        // Waiting for r2's settings suspends client reads. This forces the duplex
+        // to observe the session shutdown before it can read the end of input.
+        up.client.send(&steer_to("r2", 0)).await;
+        if disconnect {
+            drop(up.client.input);
+        }
+        up.client.executor.close_session(&up.client.session);
+
+        let error = next(&mut up.stream).await.expect("session ended").unwrap_err();
+        assert_eq!(error.scope, FailureScope::Request);
+        assert!(next(&mut up.stream).await.is_none());
+        up.up.finish().await;
+        assert_eq!(
+            up.ledger.sorted(),
+            [("bootstrap".into(), status), ("flex".into(), status)]
+        );
+    }
+}
+
 const STEERS_EXCEEDED: &str = "too many response.steer requests in flight";
 const ACCEPTED_EXCEEDED: &str = "upstream accepted more response.steer requests than";
 
