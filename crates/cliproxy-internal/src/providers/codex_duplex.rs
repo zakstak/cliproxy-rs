@@ -1163,11 +1163,13 @@ impl Duplex {
                 return self.fail(error);
             }
             None => {
-                let error = self
-                    .writer_error()
-                    .or_else(|| self.turn.loss())
-                    .unwrap_or_else(|| transport("codex websockets executor: session read channel closed"));
-                return self.fail(error);
+                if let Some(error) = self.writer_error().or_else(|| self.turn.loss()) {
+                    return self.fail(error);
+                }
+                // Releasing a disconnected client's session can stop the reader
+                // before the duplex observes either client channel closing.
+                self.client_gone = self.frames.is_closed() || self.out.is_closed();
+                return self.fail(transport("codex websockets executor: session read channel closed"));
             }
         };
         if text.trim().is_empty() {
