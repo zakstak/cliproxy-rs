@@ -11,8 +11,10 @@
 //! root or an earlier branch already declares keeps that schema. Any other `anyOf` or
 //! `oneOf` is a disjunction (#260): every property an object branch declares joins the
 //! root as optional, and a property several branches declare takes one schema that each
-//! of those branches' schemas satisfies ([`Shared`]), so a value valid under any branch
-//! stays valid. A root property that every object branch (a `true` branch included) also
+//! of those branches' schemas satisfies ([`Shared`]), so a value any declaring branch
+//! allows for it stays allowed. A branch that does not declare a property may allow
+//! values the declaration refuses; the declaration is kept, as in Go, since it is the
+//! only description of the property Claude gets. A root property that every object branch (a `true` branch included) also
 //! declares is the conjunction of both: it takes the branches' `type` when it has none,
 //! and keeps only the discrete values (`const`, `enum`) the branches also allow
 //! ([`conjoin`]).
@@ -36,6 +38,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::protocol::json::{self as gj, Kind, Res, WALK_DEPTH_LIMIT};
+use crate::protocol::schema::{SCHEMA_MAP_KEYWORDS, SCHEMA_VALUE_KEYWORDS};
 use crate::translation::Error;
 
 const EMPTY_SCHEMA: &[u8] = br#"{"type":"object","properties":{}}"#;
@@ -49,10 +52,13 @@ const ANNOTATIONS: [&str; 2] = ["title", "description"];
 /// Keywords whose meaning depends on others beside them: each is kept only while those
 /// keep their schema too. Without `properties`, `additionalProperties: false` would
 /// refuse every member a branch declared.
-const DEPENDENT: [(&str, &[&str]); 3] = [
+/// `contains` alone requires one match, so without its `minContains` it could refuse
+/// what a branch's `minContains: 0` allowed.
+const DEPENDENT: [(&str, &[&str]); 4] = [
     ("additionalProperties", &["properties", "patternProperties"]),
     ("items", &["prefixItems"]),
     ("additionalItems", &["items"]),
+    ("contains", &["minContains"]),
 ];
 
 /// Keywords that refer to a schema elsewhere.
@@ -189,6 +195,7 @@ fn fold_all_of(
         .get("additionalProperties")
         .is_some_and(|a| gj::parse(a).kind != Kind::True);
     let mut compared: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    let mut required = Required::of(root);
     let mut exact = true;
     for raw in branches {
         let Some(branch) = raw_object(&raw) else {
@@ -215,8 +222,9 @@ fn fold_all_of(
                 Entry::Occupied(_) => {}
             }
         }
-        merge_required(root, branch.get("required"));
+        required.add(branch.get("required"));
     }
+    required.write(root);
     exact
 }
 
@@ -277,13 +285,16 @@ fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec
     properties
 }
 
-/// The removed root keyword a reference anywhere in `schema` may point into, read in
-/// one walk. A reference without a URI part resolves against the closest enclosing
-/// `$id`, so it points into the root only outside every nested resource; one with a URI
-/// part may name the root when the root has an `$id`. Its fragment is percent-decoded
-/// and its first JSON Pointer segment compared (no removed keyword holds `~` or `/`).
-/// Data (`const`, `default`, ...) is walked too, which can only refuse more. Past
+/// The removed root keyword a reference in `schema` may point into, read in one walk of
+/// its subschemas (data such as `const` or `default` holds no reference). A reference
+/// without a URI part resolves against the closest enclosing `$id`, so it points into
+/// the root only outside every nested resource. Its fragment is percent-decoded and its
+/// first JSON Pointer segment compared (no removed keyword holds `~` or `/`). Past
 /// [`WALK_DEPTH_LIMIT`], the first removed keyword is reported.
+/// ponytail: a reference with a URI part is taken to name the root whenever the root
+/// has an `$id`, so `child.json#/allOf/0` into an embedded `child.json` is refused too;
+/// resolving URIs against nested `$id`s within a linear budget, as
+/// [`super::claude_property_keys`] does, is the upgrade.
 fn reference_into(schema: &[u8], removed: &[&'static str], root_has_id: bool) -> Option<&'static str> {
     fn points_into(
         reference: &[u8],
@@ -313,25 +324,35 @@ fn reference_into(schema: &[u8], removed: &[&'static str], root_has_id: bool) ->
         if depth >= WALK_DEPTH_LIMIT {
             return Err(removed[0]);
         }
-        let mut found = Ok(());
-        if value.is_array() {
-            value.each(|_, item| {
-                found = walk(&item, depth + 1, in_root, removed, root_has_id);
-                found.is_ok()
-            });
-            return found;
+        if !value.is_object() {
+            return Ok(());
         }
         // A nested `$id` other than a plain-name fragment starts another resource.
         let id = value.get("$id");
         let in_root = in_root && (depth == 0 || id.kind != Kind::String || id.s.first() == Some(&b'#'));
+        let mut found = Ok(());
         value.each(|key, member| {
-            if member.kind == Kind::String
-                && REFERENCES.iter().any(|r| r.as_bytes() == &*key.s)
-                && let Some(keyword) = points_into(&member.s, removed, in_root, root_has_id)
-            {
-                found = Err(keyword);
-            } else {
-                found = walk(&member, depth + 1, in_root, removed, root_has_id);
+            let key = &*key.s;
+            let mut subschema = |schema: &Res<'_>| {
+                found = walk(schema, depth + 1, in_root, removed, root_has_id);
+                found.is_ok()
+            };
+            if REFERENCES.iter().any(|r| r.as_bytes() == key) {
+                if member.kind == Kind::String
+                    && let Some(keyword) = points_into(&member.s, removed, in_root, root_has_id)
+                {
+                    found = Err(keyword);
+                }
+            } else if SCHEMA_MAP_KEYWORDS.contains(&key) {
+                if member.is_object() {
+                    member.each(|_, schema| subschema(&schema));
+                }
+            } else if SCHEMA_VALUE_KEYWORDS.contains(&key) {
+                if member.is_array() {
+                    member.each(|_, schema| subschema(&schema));
+                } else {
+                    subschema(&member);
+                }
             }
             found.is_ok()
         });
@@ -839,18 +860,40 @@ fn schema_can_be_object(schema: &BTreeMap<String, Vec<u8>>) -> bool {
     raw_strings(raw).is_some_and(|types| types.iter().any(|t| t == "object"))
 }
 
-fn merge_required(root: &mut BTreeMap<String, Vec<u8>>, branch: Option<&Vec<u8>>) {
-    let mut required = root.get("required").and_then(|r| raw_strings(r)).unwrap_or_default();
-    let Some(names) = branch.and_then(|b| raw_strings(b)) else {
-        return;
-    };
-    for name in names {
-        if !required.contains(&name) {
-            required.push(name);
+/// The root's `required` names with each conjoined branch's appended once, in order.
+struct Required {
+    names: Vec<String>,
+    seen: HashSet<String>,
+    /// A branch listed names, so the root's `required` is written again.
+    changed: bool,
+}
+
+impl Required {
+    fn of(root: &BTreeMap<String, Vec<u8>>) -> Required {
+        let names = root.get("required").and_then(|r| raw_strings(r)).unwrap_or_default();
+        Required {
+            seen: names.iter().cloned().collect(),
+            names,
+            changed: false,
         }
     }
-    if !required.is_empty() {
-        root.insert("required".into(), gj::quote_all(&required));
+
+    fn add(&mut self, branch: Option<&Vec<u8>>) {
+        let Some(names) = branch.and_then(|b| raw_strings(b)) else {
+            return;
+        };
+        self.changed = true;
+        for name in names {
+            if self.seen.insert(name.clone()) {
+                self.names.push(name);
+            }
+        }
+    }
+
+    fn write(self, root: &mut BTreeMap<String, Vec<u8>>) {
+        if self.changed && !self.names.is_empty() {
+            root.insert("required".into(), gj::quote_all(&self.names));
+        }
     }
 }
 
@@ -972,6 +1015,21 @@ mod tests {
                     s(json!({"list": {"type": "array", "prefixItems": [{"type": "integer"}], "items": false, "unevaluatedItems": false}}))
                 ]}),
                 json!({"list": {"type": "array"}}),
+            ),
+            // Without its `minContains: 0`, `contains` would require one match.
+            (
+                json!({"anyOf": [
+                    s(json!({"list": {"type": "array", "contains": {"type": "string"}, "minContains": 0}})),
+                    s(json!({"list": {"type": "array", "contains": {"type": "string"}, "minContains": 2}}))
+                ]}),
+                json!({"list": {"type": "array"}}),
+            ),
+            (
+                json!({"anyOf": [
+                    s(json!({"list": {"contains": {"type": "string"}, "maxContains": 1}})),
+                    s(json!({"list": {"contains": {"type": "string"}}}))
+                ]}),
+                json!({"list": {"contains": {"type": "string"}}}),
             ),
             // `allOf` keeps the first declaration of a property.
             (
@@ -1196,8 +1254,19 @@ mod tests {
                 all_of(json!({"$defs": {"n": {"$id": "#n", "$ref": "#/allOf/0"}}})),
                 reference,
             ),
-            // A property named like a reference keyword holds a schema.
+            // A property named like a reference keyword holds a schema, and data holds
+            // no reference.
             (all_of(json!({"properties": {"$ref": {"type": "string"}}})), None),
+            (
+                all_of(
+                    json!({"properties": {"c": {"default": {"$ref": "#/allOf/0"}, "examples": [{"$ref": "#/allOf/0"}]}}}),
+                ),
+                None,
+            ),
+            (
+                all_of(json!({"properties": {"c": {"not": {"anyOf": [{"$ref": "#/allOf/0"}]}}}})),
+                reference,
+            ),
         ] {
             let (out, got) = fold(input.clone());
             assert_eq!(got, widened, "{input}");
