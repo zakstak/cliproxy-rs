@@ -294,7 +294,7 @@ fn generated_matcher_histories_agree_with_unindexed_reference_model() {
                     );
                 }
                 8 => {
-                    matcher.invalidate(auth);
+                    matcher.invalidate(auth, now);
                     reference.entries.retain(|e| e.auth != auth);
                 }
                 9 => {

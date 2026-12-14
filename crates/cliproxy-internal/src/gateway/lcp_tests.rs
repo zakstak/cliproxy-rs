@@ -494,7 +494,7 @@ fn compaction_prefers_the_lineage_leaf_and_refuses_unrelated_equal_overlaps() {
         matcher.find("ns", &next, now).is_none(),
         "two unrelated leaves are ambiguous"
     );
-    matcher.invalidate("competitor");
+    matcher.invalidate("competitor", now);
     assert_eq!(matcher.find("ns", &next, now).unwrap().parent, child.session);
 }
 
@@ -531,7 +531,7 @@ fn compaction_bucket_overflow_is_conservative_and_recovers_after_removal_or_expi
             let recovered = matcher.find("ns", &candidate, t0 + Duration::from_secs(10)).unwrap();
             assert_eq!(recovered.parent, leaf);
         } else {
-            matcher.invalidate(&format!("auth-{MAX_TAILS_PER_KEY}"));
+            matcher.invalidate(&format!("auth-{MAX_TAILS_PER_KEY}"), t0);
             assert_eq!(matcher.find("ns", &candidate, t0).unwrap().parent, leaf);
         }
     }

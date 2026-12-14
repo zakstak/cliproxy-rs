@@ -22,6 +22,7 @@ use crate::runtime::Runtime;
 use crate::runtime::scheduler::{ErrorRule, Policy};
 
 mod access;
+mod affinity;
 mod api_call;
 mod auth_files;
 mod auth_index;
@@ -542,6 +543,11 @@ pub fn router(state: Arc<Management>) -> Router {
         (
             "routing/cooldown/reset",
             methods().post(guarded!(s, auth_files::cooldown_reset)),
+        ),
+        // Go CLIProxyAPI 73bd198b (#254): release session-affinity bindings; v8 only.
+        (
+            "routing/session-affinity",
+            methods().delete(guarded!(s, affinity::release)),
         ),
         // Go CLIProxyAPI 10417e5b (after v8.0.35): on-demand model catalog refresh. A GET
         // still reads the `refresh` channel, as gin's GET `:channel` route does.

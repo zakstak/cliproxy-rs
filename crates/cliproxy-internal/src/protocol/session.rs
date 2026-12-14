@@ -92,6 +92,25 @@ const KNOWN_SESSION_PREFIXES: [&str; 20] = [
     "derived:",
 ];
 
+/// Go `sessionAffinityCandidateIDs` (73bd198b): the session keys an operator's session
+/// ID names. An ID with a known prefix names only itself; a bare ID also names its form
+/// under each prefix (Go `CandidateSessionPrefixes`, the known prefixes without `ctx:`),
+/// so a client's own session ID finds the `claude:<id>` or `codex:<id>` key it was bound
+/// under.
+pub fn affinity_candidates(id: &str) -> Vec<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let prefixes = KNOWN_SESSION_PREFIXES.iter().filter(|p| !p.starts_with("ctx:"));
+    if prefixes.clone().any(|p| id.starts_with(p)) {
+        return vec![id.to_owned()];
+    }
+    std::iter::once(id.to_owned())
+        .chain(prefixes.map(|p| format!("{p}{id}")))
+        .collect()
+}
+
 fn is_canonical_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36

@@ -488,6 +488,15 @@ These details differ from Go:
 
 `routing.session-affinity-rebind-on-models` ([#255](https://github.com/zakstak/cliproxy-rs/issues/255)) is a forward port of Go CLIProxyAPI `e4c08be1`: the listed models never rebind, whatever `session-affinity-rebind-on` says, and unlisted models keep that setting. Matching ignores a thinking suffix and ASCII letter case; Go folds Unicode case. The list names the route model, the name clients request: a model alias matches by its alias, not by the upstream model behind it, and a prefixed model by its full prefixed name. Removing an account or resetting its cooldown keeps the bindings of listed models only. A refused request's message names `routing.session-affinity-rebind-on-models` instead of `routing.session-affinity-rebind-on`. Home mode does not apply the list, as it does not apply `never`.
 
+## Session affinity release
+
+`DELETE /v8/management/routing/session-affinity` ([#254](https://github.com/zakstak/cliproxy-rs/issues/254)) is a forward port of Go CLIProxyAPI `73bd198b`, with Go's parameters (`session_id`, or an account by `auth_index` and/or `name`), errors and answer fields. It differs from Go in two ways:
+
+- `session_id` releases explicit sessions only. Go also releases a conversation matched by its messages whose session ID is given; cliproxy-rs leaves it, and releasing its account frees it.
+- `session_id` matches the given ID and, for a bare ID, its client-prefixed forms (`claude:<id>`, `codex:<id>` and the like), as Go does. Go also binds each session under its canonical UUID, so the UUID the usage record shows for a session that is not a UUID itself releases it there; here it releases nothing, and the client's own ID is needed.
+
+[Release a conversation](MULTI-ACCOUNT.md#release-a-conversation) describes what each selector releases.
+
 ## Compatibility policy
 
 This fork keeps four built-in upstreams: Claude (`claude`), Codex (`codex`), Grok (`xai`) and Muse (`meta`). Functional behaviour is the contract: supported clients, configs and credential files keep working, and provider documentation, first-party clients and verified wire behaviour decide provider behaviour. Go CLIProxyAPI is a source, not an oracle. Go-compatible behaviour stays where a real client, an operator's config or a saved credential needs it, and historical regression inputs retain their original provenance. Active tests specify expected behavior independently. Go parser quirks and Go's exact wire output are not requirements on their own, and no Go comparison or benchmark gates a change ([#45](https://github.com/zakstak/cliproxy-rs/issues/45)). Codex follows its own [contract](codex/CONTRACT.md). A difference that an operator moving from Go would notice is listed on this page.
