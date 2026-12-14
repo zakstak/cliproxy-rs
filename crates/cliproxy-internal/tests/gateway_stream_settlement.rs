@@ -780,6 +780,7 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
     let late_name =
         "data: {\"code\":\"invalid_argument\",\nevent: error\ndata: \"message\":\"Multiline error.\"}\n\n".to_owned();
     let name_after_whole = "data: {\"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}\nevent: error\n\n";
+    let adjacent_data = format!("{}\n{name_after_whole}", responses::delta().lines().nth(1).unwrap());
     let (_, plain) = Client::Responses.request(model);
     let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
     with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
@@ -800,6 +801,11 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
             plain.clone(),
         ),
         ("error name after a whole payload", name_after_whole, plain.clone()),
+        (
+            "late-named error after a data-only delta",
+            adjacent_data.as_str(),
+            plain.clone(),
+        ),
         (
             "error without its blank line, apply_patch declared",
             split_error.strip_suffix('\n').unwrap(),
@@ -853,22 +859,29 @@ async fn muse_settles_a_terminal_responses_frame_split_across_data_lines() {
     let completed = responses::completed(model);
     let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
     let split_at = data.find(',').unwrap() + 1;
-    for name in ["event: response.completed\n", ""] {
-        let case = if name.is_empty() {
-            "unnamed Muse completion"
-        } else {
-            "named Muse completion"
-        };
+    let (_, plain) = Client::Responses.request(model);
+    let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
+    with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
+    for (case, name, body) in [
+        ("unnamed Muse completion", "", plain.clone()),
+        ("named Muse completion", "event: response.completed\n", plain),
+        (
+            "Muse completion through apply_patch",
+            "event: response.completed\n",
+            with_patch.to_string(),
+        ),
+    ] {
         let terminal = format!("{name}data: {}\ndata: {}\n\n", &data[..split_at], &data[split_at..]);
         let pieces = vec![responses::created(model), responses::delta(), terminal];
         let mut p = proxy(Provider::Meta, Upstream::Sse(pieces, After::Open)).await;
-        let mut conn = p.request(Client::Responses).await;
+        let mut conn = p.send("/v1/responses", body).await;
         let body = read_all(&mut conn, case).await;
         assert_eq!(
             body.matches("\"type\":\"response.completed\"").count(),
             1,
             "{case}: {body}"
         );
+        assert!(body.contains("\ndata: \"sequence_number\""), "{case}: {body}");
         p.upstream_closed(case).await;
         p.settled(stats(1, 0, 0), case).await;
         assert_eq!(
@@ -877,4 +890,24 @@ async fn muse_settles_a_terminal_responses_frame_split_across_data_lines() {
             "{case}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn muse_settles_a_split_failure_when_the_client_receives_it() {
+    let model = Provider::Meta.model();
+    let failure = concat!(
+        "event: response.failed\ndata: {\"sequence_number\":2,\n",
+        "data: \"type\":\"response.failed\",\"error\":{\"code\":503,\"message\":\"Muse unavailable\"},",
+        "\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n",
+    );
+    let case = "split Muse failure";
+    let pieces = vec![responses::created(model), responses::delta(), failure.to_owned()];
+    let mut p = proxy(Provider::Meta, Upstream::Sse(pieces, After::Open)).await;
+    let mut conn = p.request(Client::Responses).await;
+    read_until(&mut conn, "Muse unavailable", case).await;
+    drop(conn);
+    p.upstream_closed(case).await;
+    p.settled(stats(0, 1, 0), case).await;
+    let (failed, status, _, input, total) = outcome(&p.record(case).await);
+    assert_eq!((failed, status, input, total), (true, 503, 7, 10));
 }

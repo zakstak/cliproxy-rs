@@ -1234,6 +1234,12 @@ impl Pipeline {
             return true;
         }
         if let Some(rest) = line.strip_prefix(b"data:") {
+            // A complete data-only event ends before the following data field, as
+            // it does in the Responses and buffered framers.
+            if self.event_whole && self.event_name.is_empty() {
+                self.event_data.clear();
+                self.event_lines = 0;
+            }
             let delivered = self.ready.len();
             self.saw_data |= trim_space(rest) != b"[DONE]";
             let events = response::normalize_summary_data_events(trim_space(rest).to_vec());
