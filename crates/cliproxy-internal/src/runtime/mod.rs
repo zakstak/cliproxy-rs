@@ -3524,6 +3524,38 @@ impl CredentialStore {
             .cooldowns_of(id, Instant::now())
     }
 
+    /// Operator release of one explicit session's affinity bindings (#254, Go
+    /// `InvalidateSessionAffinity`): the session-cache bindings that have the session as
+    /// an alias, with their other aliases. Conversation-prefix bindings stay.
+    pub fn release_session_affinity(&self, session: &str) -> crate::runtime::scheduler::Release {
+        self.scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release_session(session, Instant::now())
+    }
+
+    /// Operator release of every affinity binding to credential `id` (#254, Go
+    /// `InvalidateAuthSessionAffinity`): its session-cache and conversation-prefix
+    /// bindings. The credential stays selectable. `None` when `id` no longer has
+    /// `auth_index`: a file replaced since the operator's lookup keeps its bindings.
+    pub fn release_credential_affinity(
+        &self,
+        id: &str,
+        auth_index: &str,
+    ) -> Option<crate::runtime::scheduler::Release> {
+        let inner = self.read();
+        inner
+            .creds
+            .iter()
+            .any(|c| c.id == id && crate::config::credentials::auth_index(c) == auth_index)
+            .then(|| {
+                self.scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .release_credential(id, Instant::now())
+            })
+    }
+
     /// Clears the cooldowns of one credential (Go `Manager.ResetQuota`); returns the
     /// model keys that were cooling.
     pub fn reset_cooldowns(&self, id: &str) -> Vec<String> {
