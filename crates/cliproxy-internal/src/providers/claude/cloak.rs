@@ -184,11 +184,13 @@ pub(crate) fn valid_cache_control(cc: &rawjson::Value) -> bool {
 }
 
 /// A caller system block that cloaking moves: its text and, when it carried a valid
-/// breakpoint, that breakpoint's raw JSON (`forwardedClaudeSystemPromptBlock`).
+/// breakpoint, that breakpoint's raw JSON and its string `ttl`, trimmed
+/// (`forwardedClaudeSystemPromptBlock`).
 #[derive(Clone)]
 pub(crate) struct Forwarded {
     pub text: String,
     pub cache: Option<String>,
+    pub ttl: String,
 }
 
 impl Forwarded {
@@ -196,7 +198,18 @@ impl Forwarded {
         Self {
             text: text.to_owned(),
             cache: None,
+            ttl: String::new(),
         }
+    }
+}
+
+/// A marker's `ttl` when it is a string, trimmed; empty otherwise.
+fn marker_ttl(cc: &rawjson::Value) -> String {
+    let ttl = cc.get("ttl");
+    if ttl.kind() == rawjson::Kind::String {
+        ttl.str().trim().to_owned()
+    } else {
+        String::new()
     }
 }
 
@@ -211,9 +224,11 @@ pub(crate) fn forwarded_system_blocks(body: &str) -> Vec<Forwarded> {
             .filter(|p| p.get("type").str() == "text" && keep(p.get("text").str()))
             .map(|p| {
                 let cc = p.get("cache_control");
+                let valid = valid_cache_control(&cc);
                 Forwarded {
                     text: p.get("text").str().to_owned(),
-                    cache: valid_cache_control(&cc).then(|| cc.json().to_owned()),
+                    cache: valid.then(|| cc.json().to_owned()),
+                    ttl: if valid { marker_ttl(&cc) } else { String::new() },
                 }
             })
             .collect(),
@@ -222,13 +237,14 @@ pub(crate) fn forwarded_system_blocks(body: &str) -> Vec<Forwarded> {
     }
 }
 
-/// `buildForwardedSystemBlock` (v8.0.27, eb6a768): CPA's default breakpoint, or in
-/// explicit cache mode exactly the breakpoint the caller put on the block (or none).
+/// `buildForwardedSystemBlock`: the breakpoint the caller put on the block, with its
+/// `ttl` and `scope` (Go bb282dba). Without one, CPA's default breakpoint, or none in
+/// explicit cache mode (v8.0.27, eb6a768).
 fn forwarded_block(text: &str, block: &Forwarded, explicit: bool) -> String {
     match (&block.cache, explicit) {
-        (Some(cc), true) => format!(r#"{{"type":"text","text":{},"cache_control":{cc}}}"#, js_string(text)),
+        (Some(cc), _) => format!(r#"{{"type":"text","text":{},"cache_control":{cc}}}"#, js_string(text)),
         (None, true) => text_block(text, None),
-        (_, false) => text_block(text, EPHEMERAL),
+        (None, false) => text_block(text, EPHEMERAL),
     }
 }
 
@@ -260,8 +276,9 @@ fn reminder(text: &str) -> String {
 }
 
 /// Legacy models: caller system prompts become reminders in the first user turn
-/// (`prependClaudeSystemReminderBlocksToFirstUserMessage`). In explicit cache mode a
-/// reminder keeps the breakpoint its system block carried.
+/// (`prependClaudeSystemReminderBlocksToFirstUserMessage`). A reminder keeps the
+/// breakpoint its system block carried in explicit cache mode, or when that breakpoint
+/// names a `ttl` (Go bb282dba).
 pub(crate) fn prepend_reminders(body: &str, blocks: &[Forwarded], explicit: bool) -> String {
     let Some(idx) = first_user_index(body) else {
         return body.to_owned();
@@ -270,8 +287,8 @@ pub(crate) fn prepend_reminders(body: &str, blocks: &[Forwarded], explicit: bool
         return body.to_owned();
     }
     let reminders: Vec<String> = blocks.iter().map(|b| reminder(&b.text)).collect();
-    let reminder_block = |i: usize| match (&blocks[i].cache, explicit) {
-        (Some(cc), true) => format!(
+    let reminder_block = |i: usize| match &blocks[i].cache {
+        Some(cc) if explicit || !blocks[i].ttl.is_empty() => format!(
             r#"{{"type":"text","text":{},"cache_control":{cc}}}"#,
             js_string(&reminders[i])
         ),
@@ -434,8 +451,12 @@ pub(crate) fn date_reminder(date: &str) -> String {
     )
 }
 
-/// `withEphemeralCacheControl`.
+/// `withEphemeralCacheControl`: CPA's default breakpoint, unless the block already
+/// carries a valid one, whose `ttl` and `scope` are the caller's (Go bb282dba).
 fn with_ephemeral(raw: &str) -> String {
+    if valid_cache_control(&rawjson::get(raw, "cache_control")) {
+        return raw.to_owned();
+    }
     rawjson::set_raw(raw, "cache_control", r#"{"type":"ephemeral"}"#)
 }
 
@@ -622,28 +643,84 @@ pub(crate) fn upgrade_ttl(body: String, ttl: &str) -> String {
     // block, so the remaining blocks read the same before and after the others.
     let mut edits = Vec::new();
     for (path, block) in signals::blocks(&body) {
-        let parsed = rawjson::get(&block, "cache_control");
-        if parsed.kind() != rawjson::Kind::Object
-            || parsed.get("ttl").exists()
-            || parsed.get("type").kind() != rawjson::Kind::String
-        {
-            continue;
+        if let Some(upgraded) = upgraded_marker(&rawjson::get(&block, "cache_control"), ttl) {
+            edits.push((format!("{path}.cache_control"), upgraded));
         }
-        let mut upgraded = format!(
-            r#"{{"type":{},"ttl":{}"#,
-            js_string(parsed.get("type").str()),
-            js_string(ttl)
-        );
-        let scope = parsed.get("scope");
-        if scope.exists() {
-            upgraded.push_str(&format!(r#","scope":{}"#, scope.json()));
-        }
-        upgraded.push('}');
-        edits.push((format!("{path}.cache_control"), upgraded));
     }
     edits
         .into_iter()
         .fold(body, |body, (path, upgraded)| rawjson::set_raw(&body, &path, &upgraded))
+}
+
+/// `detectClaudeExplicitCacheTTLs` (Go bb282dba): whether a valid marker names `ttl`
+/// `5m` and whether one names `1h`.
+pub(crate) fn explicit_ttls(body: &str) -> (bool, bool) {
+    let (mut has_5m, mut has_1h) = (false, false);
+    for (_, block) in signals::blocks(body) {
+        let cc = rawjson::get(&block, "cache_control");
+        if !valid_cache_control(&cc) {
+            continue;
+        }
+        match marker_ttl(&cc).as_str() {
+            "5m" => has_5m = true,
+            "1h" => has_1h = true,
+            _ => {}
+        }
+        if has_5m && has_1h {
+            break;
+        }
+    }
+    (has_5m, has_1h)
+}
+
+/// `upgradeClaudeCacheControlTTLBeforeLast1h` (Go bb282dba): bare markers before the
+/// last valid 1h marker in evaluation order join 1h, so a caller's 1h breakpoint is not
+/// voided by CPA's default 5m ones ahead of it. Markers with a `ttl` keep it.
+pub(crate) fn upgrade_ttl_before_last_1h(body: String) -> String {
+    if !rawjson::valid(&body) {
+        return body;
+    }
+    let marked: Vec<(String, String)> = signals::blocks(&body)
+        .into_iter()
+        .filter_map(|(path, block)| {
+            let cc = rawjson::get(&block, "cache_control");
+            valid_cache_control(&cc).then(|| (path, cc.json().to_owned()))
+        })
+        .collect();
+    let Some(last_1h) = marked
+        .iter()
+        .rposition(|(_, cc)| marker_ttl(&rawjson::parse(cc)) == "1h")
+    else {
+        return body;
+    };
+    marked[..last_1h]
+        .iter()
+        .filter_map(|(path, cc)| upgraded_marker(&rawjson::parse(cc), "1h").map(|m| (path, m)))
+        .fold(body, |body, (path, marker)| {
+            rawjson::set_raw(&body, &format!("{path}.cache_control"), &marker)
+        })
+}
+
+/// `upgradeClaudeCacheControlEntry`: a marker without a `ttl` rebuilt as
+/// `{type, ttl, scope}`, the native key order.
+fn upgraded_marker(parsed: &rawjson::Value, ttl: &str) -> Option<String> {
+    if parsed.kind() != rawjson::Kind::Object
+        || parsed.get("ttl").exists()
+        || parsed.get("type").kind() != rawjson::Kind::String
+    {
+        return None;
+    }
+    let mut upgraded = format!(
+        r#"{{"type":{},"ttl":{}"#,
+        js_string(parsed.get("type").str()),
+        js_string(ttl)
+    );
+    let scope = parsed.get("scope");
+    if scope.exists() {
+        upgraded.push_str(&format!(r#","scope":{}"#, scope.json()));
+    }
+    upgraded.push('}');
+    Some(upgraded)
 }
 
 /// `stripClaudeCacheControlTTL`.

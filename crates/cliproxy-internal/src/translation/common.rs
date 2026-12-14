@@ -246,7 +246,7 @@ pub fn is_gemini_thought_part(part: &Res<'_>) -> bool {
 // ---------------------------------------------------------------------------------------
 // Cache control (common/cache_control.go)
 
-fn valid_cache_control(cc: &Res<'_>) -> bool {
+pub(crate) fn valid_cache_control(cc: &Res<'_>) -> bool {
     if !cc.exists() || cc.kind == Kind::Null || !cc.is_object() {
         return false;
     }
