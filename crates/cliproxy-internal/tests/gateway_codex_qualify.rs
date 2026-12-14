@@ -1141,29 +1141,39 @@ async fn media_requests_keep_their_model_route() {
     }
     assert_eq!(mock.upstream.http().len(), bodies.len() * 2);
 
-    // A pool where both credentials serve GPT-6.3 Astra: each request picks the
-    // credential a text-only request on a fresh pool picks.
+    // A pool where both credentials serve GPT-6.3 Astra: at either position of the
+    // rotation, a media request picks the credential a text-only request picks.
     let shared =
         "codex-api-key:\n  - api-key: key-FAKE\n    base-url: {upstream}\n    models:\n      - name: gpt-6.3-astra\n";
     let text_only =
         client_body("http-request-minimal").replacen(r#""model":"gpt-5.5""#, r#""model":"gpt-6.3-astra""#, 1);
-    let pick = async |body: &str| {
+    let picks = async |sequence: [&str; 2]| {
         let pool = proxy(
             Script {
-                http: vec![Reply::sse(fixture("sse-completed").bytes())],
+                http: vec![
+                    Reply::sse(fixture("sse-completed").bytes()),
+                    Reply::sse(fixture("sse-completed").bytes()),
+                ],
                 ..Script::default()
             },
             shared,
             |url| vec![credential(Profile::Chatgpt, url, false)],
         )
         .await;
-        let (status, answer) = post(&pool, "/v1/responses", &with(body, "stream", "true")).await;
-        assert_eq!(status, 200, "{answer}");
-        let [sent] = pool.upstream.http().try_into().unwrap();
-        sent.headers["authorization"].to_str().unwrap().to_owned()
+        for body in sequence {
+            let (status, answer) = post(&pool, "/v1/responses", &with(body, "stream", "true")).await;
+            assert_eq!(status, 200, "{answer}");
+        }
+        pool.upstream
+            .http()
+            .iter()
+            .map(|sent| sent.headers["authorization"].to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
     };
-    let want = pick(&text_only).await;
+    let want = picks([&text_only, &text_only]).await;
+    assert_ne!(want[0], want[1], "the rotation reaches both credentials");
     for body in &bodies {
-        assert_eq!(pick(body).await, want, "media changes no pick");
+        assert_eq!(picks([body, &text_only]).await, want, "media first");
+        assert_eq!(picks([&text_only, body]).await, want, "media second");
     }
 }
