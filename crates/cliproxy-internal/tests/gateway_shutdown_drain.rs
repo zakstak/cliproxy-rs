@@ -639,6 +639,43 @@ async fn a_steering_connection_finishes_its_running_responses() {
     );
 }
 
+/// A create the client sent before the drain, but that still waits behind an
+/// unacknowledged steer, never goes upstream once the drain started: it is dropped with
+/// the connection, and the client replays it after the 1012.
+#[tokio::test]
+async fn a_create_queued_before_the_drain_is_not_sent() {
+    let mut upstream = codex_upstream().await;
+    let mut p = proxy(STEERING, vec![codex_credential(&upstream.base_url)], true).await;
+    let mut socket = connect(&p.addr, true).await;
+    socket.send(create("gpt-5.5", 1)).await.unwrap();
+    upstream.frame().await;
+    upstream.send(&event("response.created", "resp_a"));
+    read(&mut socket, &["response.created"]).await;
+    let steer = r#"{"type":"response.steer","previous_response_id":"resp_a","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"steer"}]}]}"#;
+    socket.send(Message::text(steer)).await.unwrap();
+    assert_eq!(upstream.frame().await, steer);
+    // Queued: the steer is not acknowledged yet.
+    socket.send(create("gpt-5.5", 2)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let draining = p.drain(BUDGET);
+    p.stopped().await;
+    upstream.send(r#"{"type":"response.steer.failed","steer":{"id":"steer_1","previous_response_id":"resp_a"}}"#);
+    upstream.send(&event("response.completed", "resp_a"));
+    let rest = read(&mut socket, &[]).await;
+    assert_eq!(
+        rest.kinds(),
+        ["response.steer.failed", "response.completed"],
+        "{rest:?}"
+    );
+    assert_eq!(rest.closed, Some(1012));
+    assert_eq!(finished(draining).await, Drained::Finished);
+    assert!(
+        upstream.frames.try_recv().is_err(),
+        "the queued create never went upstream"
+    );
+}
+
 /// An ending the client never sees still ends the drain's wait: the upstream's
 /// `response.completed` carries the socket's credential, so the proxy withholds it
 /// (`docs/codex/CONTRACT.md` "Credential isolation") and, as at any other time, ends

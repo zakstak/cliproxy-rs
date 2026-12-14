@@ -959,6 +959,13 @@ impl Duplex {
     /// started, then queued creates while steering allows them (`flushPendingCreates`).
     /// Each step needs room in the write queue (Go's writer is blocked meanwhile).
     fn progress(&mut self) {
+        // A shutdown drain sends no create still queued here: it never reached upstream,
+        // and the client replays it after the connection closes
+        // ([`SteeringInput::draining`]).
+        if self.input.draining.is_cancelled() && !self.queued_creates.is_empty() {
+            self.queued_creates.clear();
+            self.drain_held = true;
+        }
         if let Some((payload, parent)) = self.deferred_steer.take() {
             if !self.pending.is_empty() || self.writes.capacity() == 0 {
                 self.deferred_steer = Some((payload, parent));

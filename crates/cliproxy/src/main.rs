@@ -484,6 +484,20 @@ async fn shutdown_signal() {
     }
 }
 
+/// SIGINT or SIGTERM, registered when called: a signal that arrives before the future
+/// is awaited still resolves it.
+fn signal_registered() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler installs");
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler installs");
+    async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = term.recv() => {}
+        }
+    }
+}
+
 /// Go `LoadConfigOptional`: in cloud deploy mode a missing, empty or undecodable file
 /// is an empty config (the server then stands by).
 fn load_config(path: &Path, optional: bool) -> anyhow::Result<Config> {
@@ -1275,45 +1289,28 @@ async fn serve(
         tracing::info!("server.shutdown-timeout does not apply in Home mode; closing at once after Home settles");
     }
     let budget = budget.filter(|_| home.is_none());
-    // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
-    // API requests while Home drains and flushes releases and pprof drains.
-    let cleanup = async {
-        if let Some((shutdown, task)) = home
-            && !home_failed
-        {
-            shutdown.cancel();
-            let _ = task.await;
-        }
-        pprof.shutdown().await;
-        advertiser.shutdown().await;
-        // A Codex refresh holding a credential file's lock writes its tokens first. With a
-        // drain, after it: a request it lets finish may still need a refresh.
-        if budget.is_none() {
-            rt.shutdown_codex_refreshes().await;
-        }
-    };
-    tokio::pin!(cleanup);
-    if server_done {
-        cleanup.await;
-    } else {
-        tokio::select! {
-            _ = &mut cleanup => {},
-            _ = &mut server => cleanup.await,
-        }
-    }
-    // Server.Stop closes the HTTP server: by default without draining
-    // (http.Server.Close), with a budget after draining (http.Server.Shutdown).
-    drop(server);
     if let Some(budget) = budget {
+        // Registered now, so a second signal during the cleanup below counts too.
+        let interrupted = signal_registered();
+        // Server.Stop with a budget (http.Server.Shutdown): the listener stops accepting
+        // at once, and running work drains while pprof and discovery stop.
+        drop(server);
         tracing::info!(
             "shutdown: letting running requests finish for up to {}s",
             budget.as_secs()
         );
-        let drained = tokio::select! {
-            drained = drain.drain(budget) => Some(drained),
-            // A second signal stops waiting.
-            () = shutdown_signal() => None,
+        let draining = async {
+            tokio::select! {
+                drained = drain.drain(budget) => Some(drained),
+                // A second signal stops waiting.
+                () = interrupted => None,
+            }
         };
+        let cleanup = async {
+            pprof.shutdown().await;
+            advertiser.shutdown().await;
+        };
+        let (drained, ()) = tokio::join!(draining, cleanup);
         match drained {
             Some(cliproxy_internal::gateway::listener::Drained::Finished) => {
                 tracing::info!("shutdown: running requests finished");
@@ -1329,7 +1326,35 @@ async fn serve(
                 drain.close().await;
             }
         }
+        // A Codex refresh holding a credential file's lock writes its tokens first; after
+        // the drain, since a request it let finish may still have needed a refresh.
         rt.shutdown_codex_refreshes().await;
+    } else {
+        // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
+        // API requests while Home drains and flushes releases and pprof drains.
+        let cleanup = async {
+            if let Some((shutdown, task)) = home
+                && !home_failed
+            {
+                shutdown.cancel();
+                let _ = task.await;
+            }
+            pprof.shutdown().await;
+            advertiser.shutdown().await;
+            // A Codex refresh holding a credential file's lock writes its tokens first.
+            rt.shutdown_codex_refreshes().await;
+        };
+        tokio::pin!(cleanup);
+        if server_done {
+            cleanup.await;
+        } else {
+            tokio::select! {
+                _ = &mut cleanup => {},
+                _ = &mut server => cleanup.await,
+            }
+        }
+        // Server.Stop closes the HTTP server without draining (http.Server.Close).
+        drop(server);
     }
     // What the history recorder accepted is written before the process exits.
     if let Some(history) = rt.usage_queue().history()

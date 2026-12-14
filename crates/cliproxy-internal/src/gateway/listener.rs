@@ -474,7 +474,8 @@ async fn serve_connection<I>(
             .serve_connection(io, service);
         tokio::pin!(conn);
         tokio::select! {
-            result = conn.as_mut() => result,
+            // Before the connection reads another request.
+            biased;
             () = drain.draining() => {
                 // hyper completes the HTTP/2 handshake before it closes gracefully, and
                 // the handshake has no deadline: a connection that never sent a request
@@ -486,6 +487,7 @@ async fn serve_connection<I>(
                     Ok(())
                 }
             }
+            result = conn.as_mut() => result,
         }
     } else {
         let conn = hyper::server::conn::http1::Builder::new()
@@ -495,11 +497,13 @@ async fn serve_connection<I>(
             .with_upgrades();
         tokio::pin!(conn);
         tokio::select! {
-            result = conn.as_mut() => result,
+            // Before the connection reads another request.
+            biased;
             () = drain.draining() => {
                 conn.as_mut().graceful_shutdown();
                 conn.await
             }
+            result = conn.as_mut() => result,
         }
     };
     if let Err(e) = result {
