@@ -781,6 +781,7 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
         "data: {\"code\":\"invalid_argument\",\nevent: error\ndata: \"message\":\"Multiline error.\"}\n\n".to_owned();
     let name_after_whole = "data: {\"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}\nevent: error\n\n";
     let adjacent_data = format!("{}\n{name_after_whole}", responses::delta().lines().nth(1).unwrap());
+    let adjacent_named = format!("{}{name_after_whole}", responses::delta().strip_suffix('\n').unwrap());
     let (_, plain) = Client::Responses.request(model);
     let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
     with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
@@ -804,6 +805,11 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
         (
             "late-named error after a data-only delta",
             adjacent_data.as_str(),
+            plain.clone(),
+        ),
+        (
+            "late-named error after a named delta",
+            adjacent_named.as_str(),
             plain.clone(),
         ),
         (
@@ -858,7 +864,8 @@ async fn muse_settles_a_terminal_responses_frame_split_across_data_lines() {
     let model = Provider::Meta.model();
     let completed = responses::completed(model);
     let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
-    let split_at = data.find(',').unwrap() + 1;
+    let usage_prefix = "\"usage\":{";
+    let split_at = data.find(usage_prefix).unwrap() + usage_prefix.len();
     let (_, plain) = Client::Responses.request(model);
     let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
     with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
@@ -881,7 +888,10 @@ async fn muse_settles_a_terminal_responses_frame_split_across_data_lines() {
             1,
             "{case}: {body}"
         );
-        assert!(body.contains("\ndata: \"sequence_number\""), "{case}: {body}");
+        assert!(
+            body.contains(&format!("\ndata: {}", &data[split_at..])),
+            "{case}: {body}"
+        );
         p.upstream_closed(case).await;
         p.settled(stats(1, 0, 0), case).await;
         assert_eq!(
@@ -895,19 +905,26 @@ async fn muse_settles_a_terminal_responses_frame_split_across_data_lines() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn muse_settles_a_split_failure_when_the_client_receives_it() {
     let model = Provider::Meta.model();
-    let failure = concat!(
-        "event: response.failed\ndata: {\"sequence_number\":2,\n",
-        "data: \"type\":\"response.failed\",\"error\":{\"code\":503,\"message\":\"Muse unavailable\"},",
-        "\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n",
+    let event = concat!(
+        "{\"sequence_number\":2,\"type\":\"response.failed\",\"error\":{\"code\":503,\"message\":\"Muse unavailable\"},",
+        "\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}",
     );
-    let case = "split Muse failure";
-    let pieces = vec![responses::created(model), responses::delta(), failure.to_owned()];
-    let mut p = proxy(Provider::Meta, Upstream::Sse(pieces, After::Open)).await;
-    let mut conn = p.request(Client::Responses).await;
-    read_until(&mut conn, "Muse unavailable", case).await;
-    drop(conn);
-    p.upstream_closed(case).await;
-    p.settled(stats(0, 1, 0), case).await;
-    let (failed, status, _, input, total) = outcome(&p.record(case).await);
-    assert_eq!((failed, status, input, total), (true, 503, 7, 10));
+    for split_after in ["\"sequence_number\":2,", "\"usage\":{"] {
+        let case = format!("Muse failure split after {split_after}");
+        let split_at = event.find(split_after).unwrap() + split_after.len();
+        let failure = format!(
+            "event: response.failed\ndata: {}\ndata: {}\n\n",
+            &event[..split_at],
+            &event[split_at..]
+        );
+        let pieces = vec![responses::created(model), responses::delta(), failure];
+        let mut p = proxy(Provider::Meta, Upstream::Sse(pieces, After::Open)).await;
+        let mut conn = p.request(Client::Responses).await;
+        read_until(&mut conn, "Muse unavailable", &case).await;
+        drop(conn);
+        p.upstream_closed(&case).await;
+        p.settled(stats(0, 1, 0), &case).await;
+        let (failed, status, _, input, total) = outcome(&p.record(&case).await);
+        assert_eq!((failed, status, input, total), (true, 503, 7, 10));
+    }
 }

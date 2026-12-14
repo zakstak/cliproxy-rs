@@ -1234,11 +1234,12 @@ impl Pipeline {
             return true;
         }
         if let Some(rest) = line.strip_prefix(b"data:") {
-            // A complete data-only event ends before the following data field, as
-            // it does in the Responses and buffered framers.
-            if self.event_whole && self.event_name.is_empty() {
+            // A complete event ends before the following data field, as it does in
+            // the Responses and buffered framers.
+            if self.event_whole {
                 self.event_data.clear();
                 self.event_lines = 0;
+                self.event_name.clear();
             }
             let delivered = self.ready.len();
             self.saw_data |= trim_space(rest) != b"[DONE]";
