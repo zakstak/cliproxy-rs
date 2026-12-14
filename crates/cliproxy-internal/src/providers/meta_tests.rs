@@ -292,7 +292,7 @@ fn assert_downstream(r: &Run, name: &str) {
         "config-apikey-dca-only" => Some(401),
         "error-429-subscription-quota" | "error-429-plain" => Some(429),
         "error-404-model" | "error-404-resets" => Some(404),
-        "stream-error-event" | "stream-error-after-data-only" | "stream-completed-then-error" => Some(503),
+        "stream-error-event" | "stream-error-after-data-only" => Some(503),
         "nonstream-response-failed" => Some(502),
         // Meta ends every stream with a terminal event; `[DONE]` and the undocumented
         // `response.done` are none (#248).
@@ -399,7 +399,15 @@ fn assert_downstream(r: &Run, name: &str) {
             assert!(actual.contains(&item), "{name}: missing output item {item}");
         }
     } else {
-        // Preserve event semantics independently of transport chunking.
+        // Preserve event semantics independently of transport chunking. #262: the
+        // stream ends with its terminal event, so an event after it is not relayed.
+        let upstream: Vec<Value> = match upstream
+            .iter()
+            .position(|e| e["type"] == "response.completed" || e["type"] == "response.incomplete")
+        {
+            Some(end) => upstream[..=end].to_vec(),
+            None => upstream,
+        };
         assert_eq!(downstream.len(), upstream.len(), "{name}: every upstream data event");
         for (expected, actual) in upstream.iter().zip(&downstream) {
             assert_fields(expected, actual, name);
@@ -1342,7 +1350,9 @@ async fn usage_reports_retain_peer_counts_and_failure_outcomes() {
             .filter_map(|(_, raw)| serde_json::from_slice(raw).ok())
             .collect();
         if name == "stream-completed-then-error" {
-            assert_eq!(r.error.as_ref().unwrap().status, 503);
+            // #262: the stream ends with `response.completed`; an event the upstream sends
+            // after it is not read, so the completion and its usage stand.
+            assert!(r.error.is_none(), "{:?}", r.error);
             assert!(
                 payloads.iter().any(
                     |v| v["response"]["usage"]["input_tokens"] == 5 && v["response"]["usage"]["output_tokens"] == 2

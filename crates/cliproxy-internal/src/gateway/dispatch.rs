@@ -2285,15 +2285,37 @@ async fn attempt(
                         return Attempt::Done(done);
                     };
                     return Attempt::Done(match done {
-                        Done::Stream { headers, first, rest } => {
+                        Done::Stream {
+                            headers,
+                            first,
+                            mut rest,
+                        } => {
                             // A good first chunk answers a bounded window's probe now,
                             // not when the stream ends.
                             lease.accepted();
-                            Done::Stream {
-                                headers,
-                                first,
-                                rest: Completing::new(rest, lease).boxed(),
-                            }
+                            // #262: a stream that already ended with its first payload
+                            // settles before the client has that payload.
+                            let ended = (!lease.is_remote())
+                                .then(|| futures_util::FutureExt::now_or_never(rest.next()))
+                                .flatten();
+                            let rest = match ended {
+                                Some(None) => {
+                                    lease.complete(Outcome::Success);
+                                    futures_util::stream::empty().boxed()
+                                }
+                                // A failure already queued is the outcome now, as a later
+                                // one is ([`Completing`]); the client still gets it.
+                                Some(Some(Err(error))) => {
+                                    lease.complete(Outcome::Failure(error.clone()));
+                                    futures_util::stream::iter([Err(error)]).boxed()
+                                }
+                                Some(Some(item)) => {
+                                    let rest = futures_util::stream::iter([item]).chain(rest).boxed();
+                                    Completing::new(rest, lease).boxed()
+                                }
+                                None => Completing::new(rest, lease).boxed(),
+                            };
+                            Done::Stream { headers, first, rest }
                         }
                         buffered => {
                             lease.complete(Outcome::Success);

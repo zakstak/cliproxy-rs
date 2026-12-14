@@ -487,8 +487,9 @@ async fn usage_records(proxy: &Proxy, count: usize) -> Vec<Value> {
 /// #178: a turn that ends in `response.failed` keeps, in its record, the usage the
 /// provider reported in that event (OpenAI's Responses streaming reference: the event
 /// carries the `response`, `usage` included), buffered and streamed, for Grok and Muse.
-/// The record is a failure, except for a Grok stream, which passes the event to the
-/// client as any other ("xAI non-streaming responses" in DIFFERENCES-FROM-GO.md).
+/// The record is a failure, a Grok stream's too: the stream passes the event to the
+/// client and then ends on it (#262, "Stream endings and cancellation" in
+/// DIFFERENCES-FROM-GO.md).
 #[tokio::test]
 async fn a_failed_response_keeps_the_usage_it_reported() {
     let created = r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_f","object":"response","status":"in_progress","output":[]}}"#;
@@ -509,8 +510,7 @@ async fn a_failed_response_keeps_the_usage_it_reported() {
             let [record] = records.as_slice() else {
                 panic!("{label}: one record, got {records:?}");
             };
-            let failed = !(provider == Provider::Xai && stream);
-            assert_eq!(record["failed"], failed, "{label}: {record}");
+            assert_eq!(record["failed"], true, "{label}: {record}");
             let tokens = &record["tokens"];
             assert_eq!(
                 [
