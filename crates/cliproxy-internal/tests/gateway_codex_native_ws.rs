@@ -418,6 +418,57 @@ async fn interrupt_then_a_new_create_follows_the_first_party_sequence() {
     }
 }
 
+/// Standalone in-flight counts (#252) on a `response-steering` connection, whose one
+/// duplex stream lasts as long as the connection: it counts while a request runs, from
+/// the create the client sends, before upstream starts it, and not between requests.
+/// The client leaving ends it.
+#[tokio::test]
+async fn a_steering_connection_counts_only_while_a_request_runs() {
+    let reply = vec![
+        Bytes::from(r#"{"type":"response.created","response":{"id":"resp_fixture_1"}}"#),
+        Bytes::from(r#"{"type":"response.completed","response":{"id":"resp_fixture_1","output":[]}}"#),
+    ];
+    // The second create gets no reply: upstream never starts it.
+    let proxy = proxy(
+        Profile::Chatgpt,
+        Script {
+            ws: vec![reply],
+            ..Script::default()
+        },
+        STEERING,
+    )
+    .await;
+    let counts = || proxy.rt.in_flight();
+    let settles = |want: usize| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while counts().in_flight != want {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+    let create = |n: u8| {
+        Message::text(format!(
+            r#"{{"type":"response.create","model":"gpt-5.5","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"turn {n}"}}]}}]}}"#
+        ))
+    };
+    let mut socket = connect(&proxy).await;
+    socket.send(create(1)).await.unwrap();
+    read(&mut socket, &["response.completed"]).await;
+    assert!(settles(0).await, "the connection waits between requests");
+    socket.send(create(2)).await.unwrap();
+    assert!(settles(1).await, "a create runs before upstream starts it");
+    let snapshot = counts();
+    assert_eq!(
+        snapshot.by_provider.into_iter().collect::<Vec<_>>(),
+        [("codex".to_owned(), 1)]
+    );
+    drop(socket);
+    assert!(settles(0).await, "the client left");
+    assert_eq!(proxy.upstream.sockets().len(), 1, "one duplex connection");
+}
+
 /// Operator settings that rewrite legacy turns (payload rules, the multi-agent and orphan
 /// delegation rewrites) cannot reach native frames: not the first create, not a create
 /// or a steer the duplex sends while a response runs. The pinned client never sends

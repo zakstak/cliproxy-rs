@@ -53,6 +53,7 @@ mod compaction_capsule;
 mod device_fixture;
 mod go_std;
 mod helpers;
+pub(crate) use helpers::last_refresh;
 mod home_replay;
 pub(crate) mod login;
 pub mod meta;

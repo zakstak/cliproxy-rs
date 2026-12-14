@@ -231,6 +231,7 @@ impl Conductor {
                     id: self.session.clone(),
                     continuation: false,
                     lease: None,
+                    activity: None,
                 },
                 pinned: None,
                 on_selected: None,

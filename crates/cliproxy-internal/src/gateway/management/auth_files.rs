@@ -1691,6 +1691,23 @@ fn apply_fields(
                 )));
             }
         }
+        // Go 4fba8f1a: most other shapes would replace the list with one the auth
+        // loader drops whole, silently removing every alias of the credential.
+        if root(path) == "model_aliases" {
+            if path != "model_aliases" {
+                return Ok(Some(fail(
+                    StatusCode::BAD_REQUEST,
+                    "model_aliases does not support nested fields",
+                )));
+            }
+            let objects = value.as_array().is_some_and(|l| l.iter().all(Value::is_object));
+            if !value.is_null() && !objects {
+                return Ok(Some(fail(
+                    StatusCode::BAD_REQUEST,
+                    "model_aliases must be an object array or null",
+                )));
+            }
+        }
         if path == "weight" {
             if value.is_null() {
                 meta.remove("weight");

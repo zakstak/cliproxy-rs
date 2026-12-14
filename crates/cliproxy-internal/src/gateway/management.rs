@@ -563,6 +563,11 @@ pub fn router(state: Arc<Management>) -> Router {
             "observability/usage/queue",
             methods().get(guarded!(s, observability::usage_queue)),
         ),
+        // Go b285660f (after v8.0.35): counts of the requests running now.
+        (
+            "observability/requests/in-flight",
+            methods().get(guarded!(s, observability::in_flight_requests)),
+        ),
         // cliproxy-rs only: the dashboard's non-destructive view of the same records.
         (
             "observability/usage/live",

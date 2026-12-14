@@ -780,6 +780,34 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #247: a reload that gives one Codex key Go v8.1's per-credential
+    /// `disable-image-generation` is refused: the running config stays, so no image
+    /// request reaches a key its operator meant to exclude under a global mode.
+    #[tokio::test]
+    async fn a_reload_with_a_per_key_image_generation_mode_keeps_the_running_config() {
+        let (state, dir) = state();
+        let auth = dir.display();
+        let entry =
+            |mode: &str| format!("auth-dir: {auth}\ncodex-api-key: [{{api-key: k, base-url: https://x.test{mode}}}]\n");
+        std::fs::write(&state.path, format!("port: 9211\n{}", entry(""))).unwrap();
+        reload(&state).unwrap();
+        std::fs::write(
+            &state.path,
+            format!("port: 9212\n{}", entry(", disable-image-generation: chat")),
+        )
+        .unwrap();
+        let error = reload(&state).expect_err("refused");
+        assert!(matches!(error, ReloadError::Invalid(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(crate::config::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED),
+            "{error}"
+        );
+        assert_eq!(state.rt.config().port, 9211, "the last good config keeps running");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// One watcher reload as `start` makes it: reload what was observed, then record
     /// what was applied.
     /// [`observe`]'s snapshot.

@@ -33,6 +33,11 @@ impl Group {
     fn sessions(&self) -> impl Iterator<Item = &String> {
         self.aliases.iter().map(|a| &a.2).chain(self.owner.thread.iter())
     }
+
+    /// The canonical model of the group's keys: a group binds keys of one model.
+    fn model(&self) -> &str {
+        &self.aliases[0].1
+    }
 }
 
 #[derive(Default)]
@@ -184,12 +189,12 @@ impl Cache {
         expired.into_iter().for_each(|id| self.remove(id));
     }
 
-    /// Removes groups bound to credentials `keep` rejects.
-    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+    /// Removes the groups `keep` rejects, by credential and canonical model.
+    pub fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
         let ids: Vec<u64> = self
             .groups
             .iter()
-            .filter(|(_, g)| !keep(&g.auth))
+            .filter(|(_, g)| !keep(&g.auth, g.model()))
             .map(|(id, _)| *id)
             .collect();
         ids.into_iter().for_each(|id| self.remove(id));
