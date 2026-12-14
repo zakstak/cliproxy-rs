@@ -673,6 +673,84 @@
       ],
       "contract": "Text deltas belong to the output item they name: while two messages are open, the second message's deltas do not hide the first message's done-only text, and the second message's text is not repeated (#244).",
       "notes": "Hand-authored probe of per-item attribution; documentation read 2026-12-10. Not first-party evidence: no source shows the ChatGPT backend opening two message items at once."
+    },
+    {
+      "name": "http-request-audio-inputs",
+      "file": "http/request_audio_inputs.json",
+      "format": "json",
+      "transport": "http",
+      "direction": "to-upstream",
+      "endpoints": ["api-key"],
+      "evidence": "provider-docs",
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/audio-understanding \"Analyze an uploaded recording\": input_audio with file_id",
+        "https://developers.openai.com/api/docs/guides/audio-understanding \"Send a recording inline\": input_audio with a base64 audio_url",
+        "https://developers.openai.com/api/docs/guides/audio-understanding \"Reuse a recording with prompt caching\": prompt_cache_options.mode and prompt_cache_breakpoint on the audio item",
+        "https://developers.openai.com/api/docs/guides/audio-understanding \"Formats and limits\": raw PCM with format.type and format.sample_rate"
+      ],
+      "contract": "GPT-6.3 Astra audio input in user messages: a file-backed input_audio, an inline MP3 data URL with an explicit cache breakpoint, and inline raw PCM with its format. Native routes pass it byte for byte on every transport.",
+      "notes": "Read 2026-12-13. The guide documents the OpenAI API only. First-party Codex sends the same input_audio shapes: ContentItem::InputAudio and AudioReference, an inline audio_url or a file_id, in openai/codex f97d449bb661 codex-rs/protocol/src/models.rs:973-976 and 1016-1023. Its bundled catalog lists audio input for GPT-6.3 Astra. Neither is evidence that the ChatGPT backend accepts every form. SIWC excludes audio input. The file ID is the guide's placeholder; the audio data are placeholders."
+    },
+    {
+      "name": "http-request-video-hosted",
+      "file": "http/request_video_hosted.json",
+      "format": "json",
+      "transport": "http",
+      "direction": "to-upstream",
+      "endpoints": ["api-key"],
+      "evidence": "provider-docs",
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding \"Analyze an uploaded video\": video_read tool and input_video_reference with execution server and a file_id"
+      ],
+      "contract": "Hosted video understanding: a video_read tool with execution server and a server input_video_reference naming an uploaded file. Native routes pass it byte for byte on every transport.",
+      "notes": "Read 2026-12-13; the request is the guide's, with its placeholder file ID. The file must already exist for the selected upstream account: the proxy relays no Files API upload. The pinned and current first-party clients send no video items. ChatGPT backend acceptance is unknown; the SIWC preview limitations exclude video input."
+    },
+    {
+      "name": "http-request-video-client-replay",
+      "file": "http/request_video_client_replay.json",
+      "format": "json",
+      "transport": "http",
+      "direction": "to-upstream",
+      "endpoints": ["api-key"],
+      "evidence": "provider-docs",
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding \"Read video in your app\": execution client on the tool and the video reference, with a video_id",
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding video_read_call output item and its matching video_read_call_output with frames and audio",
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding \"Continue a video request\": stateless replay with store false and reasoning.encrypted_content"
+      ],
+      "contract": "A stateless client-side video read continuation: the client video_read tool and reference, the upstream's video_read_call output item replayed unchanged, and its video_read_call_output with four frames and an audio clip. Native routes pass it byte for byte on every transport.",
+      "notes": "Read 2026-12-13. The video_read_call is byte for byte the item of sse-video-read-client-call. The question text and data URLs are placeholders. Reads in the client avoid any upload. ChatGPT backend acceptance is unknown; the SIWC preview limitations exclude video input."
+    },
+    {
+      "name": "http-request-video-client-results",
+      "file": "http/request_video_client_results.json",
+      "format": "json",
+      "transport": "http",
+      "direction": "to-upstream",
+      "endpoints": ["api-key"],
+      "evidence": "provider-docs",
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding \"Example metadata response\": video_metadata_call_output",
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding video_read_call_output with frames and audio",
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding \"Continue a video request\": stored responses send previous_response_id and only the new results"
+      ],
+      "contract": "A stored client-side video continuation over HTTP: previous_response_id and only the new video_metadata_call_output and video_read_call_output results. Native HTTP routes pass it byte for byte.",
+      "notes": "Read 2026-12-13. The response ID is a placeholder. SIWC refuses previous_response_id over HTTP; the proxy forwards it and the upstream judges it."
+    },
+    {
+      "name": "sse-video-read-client-call",
+      "file": "sse/video_read_client_call.sse",
+      "format": "sse",
+      "transport": "http",
+      "direction": "to-client",
+      "endpoints": ["api-key"],
+      "evidence": "provider-docs",
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/tools-video-understanding \"Read video in your app\": the client video_read_call returned in the response output",
+        "https://developers.openai.com/api/reference/resources/responses/methods/create streaming response.created, response.output_item.done and response.completed events"
+      ],
+      "contract": "A response that ends with a client-side video_read_call for the client to answer. The item reaches the client unchanged, streamed and in the buffered response object, so the client can replay it.",
+      "notes": "Read 2026-12-13. The item is the guide's output snippet; the event envelope, response ID and usage are placeholders. Hosted read and result output items are not shown in full by the guide and have no fixture."
     }
   ]
 }

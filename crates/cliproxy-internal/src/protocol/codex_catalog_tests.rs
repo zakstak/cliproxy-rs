@@ -24,7 +24,7 @@ fn catalog_reports_available_models_and_version_supported_capabilities() {
     let available = [json!({"id":"custom","display_name":"Operator model","description":"Operator description","max_context_length":16384,"thinking":{"levels":["low","medium","max","ultra"]}}), json!({"id":"gpt-image-2.5"}), json!({"id":""})]
         .map(|v| GoValue::from_json(&v).into_object().unwrap());
     for version in ["0.143.99", "0.144.0"] {
-        let output = build_response(&available, &CatalogRegistry, None, None, true, version);
+        let output = build_response(&available, &CatalogRegistry, None, None, None, true, version);
         let output: Value = serde_json::from_slice(&marshal_compact(&output)).unwrap();
         let models = output["models"].as_array().unwrap();
         assert_eq!(models.len(), 2);
@@ -170,12 +170,21 @@ fn build_with(catalog: &Value, ids: &[&str]) -> Vec<Value> {
 }
 
 fn build_with_registry(catalog: &Value, ids: &[&str], registry: &dyn Registry) -> Vec<Value> {
+    build_with_audio(catalog, ids, registry, None)
+}
+
+fn build_with_audio(
+    catalog: &Value,
+    ids: &[&str],
+    registry: &dyn Registry,
+    audio: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Value> {
     let templates = parse_templates(&serde_json::to_vec(catalog).unwrap()).unwrap();
     let available = ids
         .iter()
         .map(|id| GoValue::from_json(&json!({"id": id})).into_object().unwrap())
         .collect::<Vec<_>>();
-    let models = build_models(&templates, &available, registry, None, None, false, "0.172.0").unwrap();
+    let models = build_models(&templates, &available, registry, None, None, audio, false, "0.172.0").unwrap();
     let output = GoValue::Array(models.into_iter().map(GoValue::Object).collect());
     serde_json::from_slice(&output.marshal()).unwrap()
 }
@@ -219,10 +228,11 @@ fn synthesized_entries_stay_listed_for_api_key_clients() {
     assert_eq!(find("gpt-image-2")["visibility"], "hide");
 }
 
-/// Named templates advertise only text and image input, like registry modalities: the
-/// client strips audio from history only when the entry omits it (openai/codex 44ccf394573c
-/// `strip_audio_when_unsupported`). Go CLIProxyAPI 5fec95cf (issue #8036) records a
-/// remote catalog that listed audio for `gpt-6.2-sol`.
+/// Named templates advertise only text and image input, like registry modalities, unless
+/// the model's routes have documented audio input: the client strips audio from history
+/// only when the entry omits it (openai/codex 193a81d544 `strip_unsupported_media`). Go
+/// CLIProxyAPI 5fec95cf (issue #8036) records a remote catalog that listed audio for
+/// `gpt-6.2-sol`.
 #[test]
 fn named_templates_drop_unsupported_input_modalities() {
     let catalog = json!({"models": [
@@ -265,4 +275,108 @@ fn synthesized_entries_drop_unsupported_template_modalities() {
     assert_eq!(models[0]["slug"], "custom");
     assert_eq!(models[0]["input_modalities"], json!(["text", "image"]));
     assert_eq!(models[0]["supports_image_detail_original"], true);
+}
+
+/// A Codex-only registry whose entries list text, image and audio input, and whose
+/// `alias` resolves to `gpt-6.3-astra`.
+struct CodexRegistry;
+impl Registry for CodexRegistry {
+    fn lookup(&self, id: &str, _: Option<&str>) -> Option<ModelFacts> {
+        let metadata = if id == "alias" { "gpt-6.3-astra" } else { id };
+        Some(ModelFacts {
+            id: id.into(),
+            kind: "openai".into(),
+            metadata_model_id: metadata.into(),
+            input_modalities: vec!["text".into(), "image".into(), "audio".into()],
+            ..ModelFacts::default()
+        })
+    }
+    fn providers(&self, _: &str) -> Vec<String> {
+        vec!["codex".into()]
+    }
+    fn web_search(&self, _: &str) -> Option<bool> {
+        Some(true)
+    }
+}
+
+/// #302: audio stays only where the caller's route check allows it, and only when the
+/// source lists it: a template or operator catalog entry without audio is never widened.
+#[test]
+fn audio_is_kept_only_for_allowed_routes_that_declare_it() {
+    let catalog = json!({"models": [
+        template("gpt-5.5", json!(["text", "image", "audio"]), json!({})),
+        template("gpt-6.3-astra", json!(["text", "image", "audio"]), json!({})),
+        template("gpt-6.2-astra", json!(["text", "image"]), json!({})),
+    ]});
+    let ids = ["gpt-6.3-astra", "alias", "gpt-6.2-astra", "custom"];
+    let allowed = |_: &str| true;
+    let registry = CodexRegistry;
+    let models = build_with_audio(&catalog, &ids, &registry, Some(&allowed));
+    let find = |models: &[Value], slug: &str| models.iter().find(|m| m["slug"] == slug).unwrap().clone();
+    assert_eq!(
+        find(&models, "gpt-6.3-astra")["input_modalities"],
+        json!(["text", "image", "audio"])
+    );
+    assert_eq!(
+        find(&models, "alias")["input_modalities"],
+        json!(["text", "image", "audio"])
+    );
+    // The template lists no audio, so none is added.
+    assert_eq!(
+        find(&models, "gpt-6.2-astra")["input_modalities"],
+        json!(["text", "image"])
+    );
+    // `custom` is synthesized from the `gpt-5.5` template; its registry entry lists audio
+    // and its route allows it.
+    assert_eq!(
+        find(&models, "custom")["input_modalities"],
+        json!(["text", "image", "audio"])
+    );
+
+    // A route the caller does not allow, or no route check at all.
+    let denied = |_: &str| false;
+    for audio in [Some(&denied as &dyn Fn(&str) -> bool), None] {
+        let models = build_with_audio(&catalog, &ids, &registry, audio);
+        for slug in ids {
+            assert_eq!(
+                find(&models, slug)["input_modalities"],
+                json!(["text", "image"]),
+                "{slug}"
+            );
+        }
+    }
+
+    // An operator catalog whose Astra entry omits audio is honoured.
+    let narrowed = json!({"models": [
+        template("gpt-5.5", json!(["text", "image"]), json!({})),
+        template("gpt-6.3-astra", json!(["text", "image"]), json!({})),
+    ]});
+    let models = build_with_audio(&narrowed, &["gpt-6.3-astra"], &CodexRegistry, Some(&allowed));
+    assert_eq!(models[0]["input_modalities"], json!(["text", "image"]));
+}
+
+/// The synthesis template's own audio never reaches a synthesized entry whose registry
+/// entry declares nothing, even on an allowed route.
+#[test]
+fn synthesis_template_audio_is_not_inherited_on_allowed_routes() {
+    let catalog = json!({"models": [template("gpt-5.5", json!(["text", "image", "audio"]), json!({}))]});
+    let allowed = |_: &str| true;
+    let models = build_with_audio(&catalog, &["custom"], &CatalogRegistry, Some(&allowed));
+    assert_eq!(models[0]["input_modalities"], json!(["text", "image"]));
+}
+
+/// The embedded client catalog carries the first-party GPT-6.3 Astra template with audio
+/// input (openai/codex 219674a394, unchanged at f97d449bb661) and keeps every other
+/// first-party model at text and image.
+#[test]
+fn embedded_catalog_lists_astra_audio_from_the_first_party_template() {
+    let catalog: Value = serde_json::from_str(crate::protocol::codex_client::CLIENT_MODELS_JSON).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        let want = if model["slug"] == "gpt-6.3-astra" {
+            json!(["text", "image", "audio"])
+        } else {
+            json!(["text", "image"])
+        };
+        assert_eq!(model["input_modalities"], want, "{}", model["slug"]);
+    }
 }

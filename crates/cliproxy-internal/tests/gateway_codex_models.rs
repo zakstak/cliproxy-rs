@@ -5,15 +5,22 @@
 use std::sync::Arc;
 
 use cliproxy_internal::config::Config;
+use cliproxy_internal::credential::Credential;
 use cliproxy_internal::gateway::router;
 use cliproxy_internal::providers::Executors;
 use serde_json::Value;
 
 async fn get(path: &str, cfg: &str) -> (u16, String, Value) {
+    get_with(path, cfg, Vec::new()).await
+}
+
+/// [`get`] with `extra` credentials besides the config's, as auth files would add them.
+async fn get_with(path: &str, cfg: &str, extra: Vec<Credential>) -> (u16, String, Value) {
     let dir = std::env::temp_dir().join(format!("cpa-catalog-contract-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = Config::parse(&format!("{cfg}\noauth: {{auth-dir: {}}}\n", dir.display())).unwrap();
-    let credentials = cliproxy_internal::config::credentials::from_config(&cfg);
+    let mut credentials = cliproxy_internal::config::credentials::from_config(&cfg);
+    credentials.extend(extra);
     let executors = Executors {
         claude: cliproxy_internal::providers::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
         codex: cliproxy_internal::providers::codex::CodexExecutor::new().unwrap(),
@@ -43,7 +50,8 @@ async fn get(path: &str, cfg: &str) -> (u16, String, Value) {
 const CONFIG: &str = "codex-api-key:\n  - api-key: sk-FAKE-codex\n    base-url: http://127.0.0.1:1\n    models:\n      - name: gpt-5.5\nclaude-api-key:\n  - api-key: sk-FAKE-claude\n    models:\n      - name: claude-sonnet-4-6\n        alias: sonnet-long\n        max-context-length: 150000\nclient:\n  codex:\n    optimize-multi-agent-v2: true\n";
 
 /// First-party metadata from openai/codex@6c0cee502d21,
-/// codex-rs/models-manager/models.json, read 2026-11-17. Fake API-key defaults
+/// codex-rs/models-manager/models.json, read 2026-11-17; priorities from 219674a394,
+/// which put GPT-6.3 Astra first. Fake API-key defaults
 /// must advertise both routing IDs and their own templates, not a synthesized GPT-5.5.
 #[tokio::test]
 async fn gpt_6_2_models_are_listed_with_first_party_client_templates() {
@@ -55,7 +63,7 @@ async fn gpt_6_2_models_are_listed_with_first_party_client_templates() {
     }
     let (status, _, catalog) = get("/v1/models?client_version=0.166.0", config).await;
     assert_eq!(status, 200);
-    for (id, context, priority) in [("gpt-6.2-sol", 500_000, 1), ("gpt-6.2-astra", 272_000, 2)] {
+    for (id, context, priority) in [("gpt-6.2-sol", 500_000, 2), ("gpt-6.2-astra", 272_000, 3)] {
         let model = catalog["models"]
             .as_array()
             .unwrap()
@@ -95,7 +103,7 @@ async fn gpt_6_2_models_are_listed_with_first_party_client_templates() {
 /// #235: GPT-6.1 Terra uses its first-party template (openai/codex
 /// `codex-rs/models-manager/models.json` at 5e9ddf4a6a1a, unchanged since 6c0cee502d21,
 /// read 2026-12-09) instead of a synthesized GPT-5.5 entry, and the picker order follows
-/// that catalog's priorities, newest first.
+/// the first-party priorities, newest first (219674a394 added GPT-6.3 Astra, #302).
 #[tokio::test]
 async fn retained_codex_templates_follow_the_first_party_catalog() {
     let config = "codex-api-key:\n  - api-key: sk-FAKE-terra\n    base-url: http://127.0.0.1:1\n";
@@ -116,7 +124,7 @@ async fn retained_codex_templates_follow_the_first_party_catalog() {
         terra["description"],
         "Efficient model that excels at visual understanding and computer use."
     );
-    assert_eq!(terra["priority"], 3);
+    assert_eq!(terra["priority"], 4);
     assert_eq!(terra["context_window"], 500_000);
     assert_eq!(terra["max_context_window"], 872_000);
     assert_eq!(terra["minimal_client_version"], "0.153.0");
@@ -139,6 +147,7 @@ async fn retained_codex_templates_follow_the_first_party_catalog() {
     assert_eq!(
         listed,
         [
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-terra",
@@ -382,4 +391,186 @@ async fn model_detail_comes_from_the_clients_catalog() {
             "{path}"
         );
     }
+}
+
+/// A Codex login from an auth file: a ChatGPT OAuth token, or with `siwc` its Sign in with
+/// ChatGPT token. Fake tokens; the loopback base URL is never dialled by a catalog read.
+fn login(name: &str, plan: &str, siwc: bool, metadata: Value) -> Credential {
+    let mut meta = serde_json::json!({
+        "type": "codex",
+        "access_token": "at-FAKE",
+        "account_id": "acct-FAKE",
+        "expired": "2099-01-01T00:00:00Z",
+    });
+    if siwc {
+        meta["use_siwc"] = true.into();
+        meta["siwc"] = serde_json::json!({"access_token": "siwc-at-FAKE", "expired": "2099-01-01T00:00:00Z"});
+    }
+    for (key, value) in metadata.as_object().unwrap() {
+        meta[key] = value.clone();
+    }
+    let mut credential = Credential::from_file(
+        std::path::Path::new("/fake"),
+        &std::path::Path::new("/fake").join(format!("{name}.json")),
+        meta.as_object().unwrap().clone(),
+    )
+    .unwrap();
+    for (key, value) in [("base_url", "http://127.0.0.1:1"), ("plan_type", plan)] {
+        credential.attributes.insert(key.into(), value.into());
+    }
+    credential
+}
+
+fn modalities(catalog: &Value, slug: &str) -> Value {
+    let model = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == slug)
+        .unwrap_or_else(|| panic!("no {slug} in {catalog}"));
+    model["input_modalities"].clone()
+}
+
+/// #302: GPT-6.3 Astra from the first-party bundled catalog (openai/codex 219674a394,
+/// unchanged at f97d449bb661): Plus, Team (Business) and Pro (Enterprise, Edu and API
+/// keys) logins register it, Free and Go do not (learn.chatgpt.com/docs/pricing
+/// "Feature availability", read 2026-12-13), and its client entry is the first-party
+/// template.
+#[tokio::test]
+async fn gpt_6_3_astra_uses_its_first_party_template_on_paid_plans() {
+    for plan in ["plus", "team", "business", "pro", "enterprise", "edu", "free", "go"] {
+        let (status, _, catalog) = get_with(
+            "/v1/models?client_version=0.177.0",
+            "",
+            vec![login("plan", plan, false, serde_json::json!({}))],
+        )
+        .await;
+        assert_eq!(status, 200, "{plan}");
+        let astra = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == "gpt-6.3-astra");
+        let Some(astra) = astra else {
+            assert!(matches!(plan, "free" | "go"), "{plan}: no GPT-6.3 Astra");
+            continue;
+        };
+        assert!(!matches!(plan, "free" | "go"), "{plan}: GPT-6.3 Astra listed");
+        assert_eq!(astra["priority"], 1, "{plan}");
+        assert_eq!(astra["minimal_client_version"], "0.177.0", "{plan}");
+        assert_eq!(astra["context_window"], 272_000, "{plan}");
+        assert_eq!(astra["max_context_window"], 872_000, "{plan}");
+        assert_eq!(astra["description"], "Our most capable and intuitive model.", "{plan}");
+        assert_eq!(
+            astra["input_modalities"],
+            serde_json::json!(["text", "image", "audio"]),
+            "{plan}"
+        );
+        assert_eq!(astra["supports_image_detail_original"], true, "{plan}");
+        assert_eq!(
+            astra["base_instructions"], astra["model_messages"]["instructions_template"],
+            "{plan}"
+        );
+        // Earlier models keep the conservative text-and-image list.
+        assert_eq!(
+            modalities(&catalog, "gpt-6.2-astra"),
+            serde_json::json!(["text", "image"]),
+            "{plan}"
+        );
+    }
+}
+
+/// #302: audio is advertised only where every enabled credential serving the model sends
+/// GPT-6.3 Astra to a profile with documented audio input (`chatgpt` or `api-key`).
+/// Prefixes and aliases follow the route; a SIWC login, a compatible endpoint, a mixed
+/// pool or an ID that credentials map to different upstream models keeps text and
+/// image. Nothing here changes which credential serves a request.
+#[tokio::test]
+async fn audio_is_advertised_only_for_documented_astra_routes() {
+    const VERSION: &str = "/v1/models?client_version=0.177.0";
+    let audio = serde_json::json!(["text", "image", "audio"]);
+    let plain = serde_json::json!(["text", "image"]);
+
+    // A prefixed ChatGPT login and an OAuth alias on it.
+    let (_, _, catalog) = get_with(
+        VERSION,
+        "oauth-model-alias:\n  codex:\n    - {name: gpt-6.3-astra, alias: astra-alias, fork: true}\n",
+        vec![login("prefixed", "plus", false, serde_json::json!({"prefix": "team"}))],
+    )
+    .await;
+    assert_eq!(modalities(&catalog, "team/gpt-6.3-astra"), audio);
+    assert_eq!(modalities(&catalog, "team/astra-alias"), audio);
+    assert_eq!(modalities(&catalog, "team/gpt-6.2-astra"), plain);
+
+    // An alias named `auto`, with or without a thinking suffix: dispatch replaces it
+    // with the newest available model.
+    for alias in ["auto", "auto()", "auto(high)"] {
+        let (_, _, catalog) = get_with(
+            VERSION,
+            &format!("oauth-model-alias:\n  codex:\n    - {{name: gpt-6.3-astra, alias: '{alias}', fork: true}}\n"),
+            vec![login("auto", "plus", false, serde_json::json!({}))],
+        )
+        .await;
+        assert_eq!(modalities(&catalog, "gpt-6.3-astra"), audio, "{alias}");
+        assert_eq!(modalities(&catalog, alias), plain, "{alias}");
+    }
+
+    // Sign in with ChatGPT: the preview limitations exclude audio and video input.
+    let (_, _, catalog) = get_with(VERSION, "", vec![login("siwc", "plus", true, serde_json::json!({}))]).await;
+    assert_eq!(modalities(&catalog, "gpt-6.3-astra"), plain);
+
+    // A compatible endpoint: no source covers it.
+    let compatible = "codex-api-key:\n  - api-key: sk-FAKE-compatible\n    base-url: http://127.0.0.1:1\n";
+    let (_, _, catalog) = get(VERSION, compatible).await;
+    assert_eq!(modalities(&catalog, "gpt-6.3-astra"), plain);
+
+    // A pool that mixes a ChatGPT login with a compatible key, or a SIWC login.
+    let (_, _, catalog) = get_with(
+        VERSION,
+        compatible,
+        vec![login("chatgpt", "plus", false, serde_json::json!({}))],
+    )
+    .await;
+    assert_eq!(modalities(&catalog, "gpt-6.3-astra"), plain);
+    let (_, _, catalog) = get_with(
+        VERSION,
+        "",
+        vec![
+            login("chatgpt", "plus", false, serde_json::json!({})),
+            login("siwc", "plus", true, serde_json::json!({})),
+        ],
+    )
+    .await;
+    assert_eq!(modalities(&catalog, "gpt-6.3-astra"), plain);
+
+    // One ID that two ChatGPT logins map to different upstream models.
+    let alias =
+        |model: &str| serde_json::json!({"model_aliases": [{"name": model, "alias": "astra-pick", "fork": true}]});
+    let mapped = |model: &str, name: &str| {
+        let mut credential = login(name, "plus", false, serde_json::json!({}));
+        credential
+            .attributes
+            .insert("model_aliases".into(), alias(model)["model_aliases"].to_string());
+        credential
+    };
+    let (_, _, catalog) = get_with(
+        VERSION,
+        "",
+        vec![
+            mapped("gpt-6.3-astra", "astra-first"),
+            mapped("gpt-6.3-astra", "astra-second"),
+        ],
+    )
+    .await;
+    assert_eq!(modalities(&catalog, "astra-pick"), audio);
+    let (_, _, catalog) = get_with(
+        VERSION,
+        "",
+        vec![
+            mapped("gpt-6.3-astra", "astra-first"),
+            mapped("gpt-6.2-astra", "astra-second"),
+        ],
+    )
+    .await;
+    assert_eq!(modalities(&catalog, "astra-pick"), plain);
 }

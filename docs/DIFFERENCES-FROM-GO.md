@@ -46,6 +46,46 @@ updates, and service tiers. The proxy preserves those flags and native request
 bytes. The release's model-specific cloud adapter changes cover Bedrock and
 Vertex, which this fork does not support.
 
+## GPT-6.3 Astra audio and video
+
+[#302](https://github.com/zakstak/cliproxy-rs/issues/302). The embedded catalogs add
+`gpt-6.3-astra` for Codex API keys and the Plus, Team (Business) and Pro (Enterprise
+and Edu) credential tiers, first in each section. Free and Go credentials do not get
+it. OpenAI's [plan availability](https://learn.chatgpt.com/docs/pricing) lists the
+paid plans. Go v8.0.35's embedded catalogs lack the model; Go's default remote
+catalogs list it with audio input for Plus, Team and Pro.
+
+- **Client template.** The Codex client template is the first-party
+  [`openai/codex@219674a394`](https://github.com/openai/codex/commit/219674a394f68f29af6b2a10225c5bd176c9b74c)
+  entry, unchanged at `f97d449bb661`: priority 1, client version 0.177.0 or later,
+  272,000-token default and 872,000-token maximum windows, and `text`, `image` and
+  `audio` input. Its `base_instructions` mirrors `model_messages.instructions_template`
+  as for the other templates. The same commit's priorities move every other
+  first-party template down by one, and GPT-6.2 Astra's description becomes "Previous
+  generation model for complex coding and professional work." The general catalog
+  lists `low` through `ultra` effort. The first-party `persistent` effort is not
+  listed: this proxy has no such thinking level, and the client catalog drops levels
+  it does not know, as before.
+- **Audio in the client catalog.** Go lists only `text` and `image` in every Codex
+  client entry. cliproxy-rs keeps `audio` when the client template, else the registry
+  entry, lists it (a remote catalog the operator selects replaces both) and every
+  enabled credential that would serve the ID, after prefixes and aliases, is a Codex
+  credential that sends exactly `gpt-6.3-astra` to the ChatGPT backend or to
+  `api.openai.com` with an API key. With audio listed, the
+  first-party client keeps audio in its history instead of replacing it with a
+  placeholder. A Sign in with ChatGPT credential, a Codex API key on another base URL,
+  a pool mixed with such credentials or with another provider, and an ID that
+  credentials map to different upstream models keep `text` and `image`.
+- **Requests.** Unchanged. Native Codex routes forward `input_audio`,
+  `video_read`, `input_video_reference`, `video_read_call_output` and
+  `video_metadata_call_output` byte for byte and refuse none of them, on any model or
+  profile. File IDs must already belong to the upstream account the request is routed
+  to: the proxy relays no Files API upload. Inline audio and client-side video reads
+  need no upload. Requests stay under the server's 64 MiB request and WebSocket
+  message limits. The translated Chat route keeps its `wav` and `mp3` audio
+  conversion. [Audio and video input](codex/CONTRACT.md#audio-and-video-input)
+  describes the sources and profile limits.
+
 ## GPT-6 local token estimates
 
 A local token count for a Codex `gpt-6`, `gpt-6.N` or `gpt-6-*` model, such as

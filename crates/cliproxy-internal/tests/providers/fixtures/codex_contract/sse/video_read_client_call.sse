@@ -1,0 +1,9 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_fixture_video"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"video_read_call","id":"vrc_123","call_id":"call_123","execution":"client","status":"completed","video_id":"checkout","start_seconds":1,"end_seconds":3,"modalities":["frames","audio"],"frames":{"fps":2,"size":{"width":768,"height":432}},"compression":0.05}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_fixture_video","status":"completed","output":[{"type":"video_read_call","id":"vrc_123","call_id":"call_123","execution":"client","status":"completed","video_id":"checkout","start_seconds":1,"end_seconds":3,"modalities":["frames","audio"],"frames":{"fps":2,"size":{"width":768,"height":432}},"compression":0.05}],"usage":{"input_tokens":100,"output_tokens":5,"total_tokens":105}}}
+

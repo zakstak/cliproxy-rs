@@ -842,6 +842,47 @@ fn credential_with(base: &str) -> Credential {
     credential(Kind::Key, base)
 }
 
+/// #302: audio input is documented for GPT-6.3 Astra on `chatgpt` (the first-party
+/// bundled catalog and the Codex plan page) and `api-key` (OpenAI's audio understanding
+/// guide); the SIWC preview limitations exclude it, and no source covers a compatible
+/// endpoint. The upstream ID must match exactly: native routes refuse a thinking suffix.
+#[test]
+fn audio_input_is_documented_only_for_astra_on_chatgpt_and_api_key() {
+    let cases = [
+        (credential(Kind::OAuth, "https://chatgpt.com/backend-api/codex"), true),
+        // A ChatGPT token behind a relay is still the `chatgpt` profile.
+        (credential(Kind::OAuth, "http://127.0.0.1:1"), true),
+        (credential(Kind::Key, "https://api.openai.com/v1"), true),
+        (credential(Kind::Key, "https://relay.example/v1"), false),
+        (credential(Kind::Siwc, ""), false),
+        (credential(Kind::Siwc, "https://api.openai.com/v1"), false),
+    ];
+    for (credential, documented) in &cases {
+        let profile = Profile::of(&View::new(credential));
+        for model in ["gpt-6.3-astra", " gpt-6.3-astra "] {
+            assert_eq!(
+                CodexExecutor::documents_audio_input(credential, model),
+                *documented,
+                "{profile:?} {model}"
+            );
+        }
+        for model in [
+            "gpt-6.3-astra(xhigh)",
+            "GPT-6.3-Astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra-mini",
+            "gpt-6.3",
+            "",
+        ] {
+            assert!(
+                !CodexExecutor::documents_audio_input(credential, model),
+                "{profile:?} {model}"
+            );
+        }
+    }
+}
+
 /// A final event the upstream left open gets the line endings that close it, so an SSE
 /// client does not drop it; its own bytes are unchanged.
 #[tokio::test]

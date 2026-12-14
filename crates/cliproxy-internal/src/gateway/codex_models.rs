@@ -98,11 +98,52 @@ pub fn response(rt: &Runtime, client_version: &str) -> Response {
             })
     };
     let tool_search: Option<&dyn Fn(&str) -> bool> = if native.is_some() { Some(&native_search) } else { None };
+    // Audio input is advertised only where every credential dispatch would admit for the
+    // model is a Codex credential whose every upstream model has documented audio input
+    // on its profile (`CodexExecutor::documents_audio_input`). Admission and upstream
+    // models are dispatch's own (`gateway::dispatch` `route` and `run_routed`), so a
+    // prefix, alias or mixed pool that reaches another model or profile keeps text and
+    // image. `auto`, with or without a thinking suffix, never qualifies: dispatch
+    // replaces it with whichever model is newest when the request arrives.
+    let credentials = rt.store().snapshot();
+    let aliases = crate::runtime::registry::global_aliases(&cfg);
+    let audio_routes = |model: &str| {
+        let model = model.trim();
+        let providers = registry.providers(model);
+        // Dispatch's own suffix split (`gateway::dispatch` `route`).
+        let base = match model.rfind('(') {
+            Some(i) if model.ends_with(')') => &model[..i],
+            _ => model,
+        };
+        if providers.is_empty() || base == "auto" {
+            return false;
+        }
+        let selection = crate::runtime::Selection {
+            providers,
+            model: model.to_owned(),
+            ..crate::runtime::Selection::default()
+        };
+        let admit = crate::runtime::admission(&registry, &aliases, &selection, &rt.executors);
+        let mut admitted = credentials
+            .iter()
+            .filter(|c| !c.disabled && admit(c).is_some())
+            .peekable();
+        admitted.peek().is_some()
+            && admitted.all(|c| {
+                let (upstream, _) = crate::runtime::registry::execution_models(&aliases, c, model);
+                c.provider == "codex"
+                    && !upstream.is_empty()
+                    && upstream
+                        .iter()
+                        .all(|m| crate::providers::codex::CodexExecutor::documents_audio_input(c, m))
+            })
+    };
     let body = codex_catalog::build_response(
         &available,
         &facts,
         capability,
         tool_search,
+        Some(&audio_routes),
         flag(&cfg, &["client", "codex", "optimize-multi-agent-v2"]),
         client_version,
     );

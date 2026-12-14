@@ -1,0 +1,1 @@
+{"model":"gpt-6.3-astra","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-abc123"},{"type":"input_text","text":"Where did each shot land? Include the timestamp of the first bounce after each hit."}]}]}
