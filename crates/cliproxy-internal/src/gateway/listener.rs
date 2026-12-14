@@ -113,6 +113,9 @@ pub struct Drain {
     /// The budget ran out: close what is still open.
     closing: tokio_util::sync::CancellationToken,
     tasks: tokio_util::task::TaskTracker,
+    /// When a forced close stops waiting: set by the first [`Drain::close`], so a later
+    /// call waits for the same moment.
+    closed_by: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 /// How a [`Drain::drain`] ended.
@@ -147,10 +150,11 @@ impl Drain {
     /// cancels their work as a client that left does, and each upgraded socket's handler
     /// cancels its turn and closes. Waits at most [`CLOSE_GRACE`] for those handlers.
     pub async fn close(&self) {
+        let deadline = *self.closed_by.get_or_init(|| tokio::time::Instant::now() + CLOSE_GRACE);
         self.draining.cancel();
         self.closing.cancel();
         self.tasks.close();
-        let _ = tokio::time::timeout(CLOSE_GRACE, self.tasks.wait()).await;
+        let _ = tokio::time::timeout_at(deadline, self.tasks.wait()).await;
     }
 
     /// Keeps [`Drain::drain`] waiting until the returned token drops. An upgraded
@@ -1003,6 +1007,23 @@ mod tests {
             !String::from_utf8_lossy(&rest).contains("0\r\n\r\n"),
             "the body never ended"
         );
+    }
+
+    /// A forced close waits [`CLOSE_GRACE`] once: a second close, as a second signal
+    /// during the first one's wait makes, does not start the wait over.
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_close_waits_its_grace_once() {
+        let drain = Drain::default();
+        let _stuck = drain.hold();
+        let start = tokio::time::Instant::now();
+        let first = tokio::spawn({
+            let drain = drain.clone();
+            async move { drain.close().await }
+        });
+        tokio::time::sleep(CLOSE_GRACE / 2).await;
+        drain.close().await;
+        first.await.unwrap();
+        assert_eq!(tokio::time::Instant::now() - start, CLOSE_GRACE);
     }
 
     /// HTTP/2: a running stream finishes before its connection closes, and a connection
