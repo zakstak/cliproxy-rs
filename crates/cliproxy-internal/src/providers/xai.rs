@@ -1222,6 +1222,7 @@ impl Pipeline {
             return true;
         }
         if let Some(rest) = line.strip_prefix(b"data:") {
+            let delivered = self.ready.len();
             self.saw_data |= trim_space(rest) != b"[DONE]";
             let events = response::normalize_summary_data_events(trim_space(rest).to_vec());
             let had_pending = self.pending.is_some();
@@ -1295,11 +1296,26 @@ impl Pipeline {
                     return false;
                 }
             }
+            // The Responses framer hands the client a frame as soon as its data lines make
+            // whole JSON, before the blank line: a terminal one that spans several lines
+            // ends the stream now too, classified as its joined data (`end`).
+            let framed_terminal = self.responses
+                && !self.event_whole
+                && self.ready.iter().skip(delivered).any(|frame| {
+                    let frame = frame.as_deref().unwrap_or_default();
+                    let payload = frame
+                        .split(|b| *b == b'\n')
+                        .filter_map(|l| l.strip_prefix(b"data:"))
+                        .map(trim_space)
+                        .collect::<Vec<_>>()
+                        .join(&b'\n');
+                    HTTP_USAGE_EVENTS.contains(&&*gj::get(&payload, "type").str())
+                });
             // #262: the terminal event ends the response. The stream ends on its data
             // line, before any later read, so the attempt settles with the event's usage
             // even when the client leaves as soon as it has the event (Codex does, Go
             // v8.0.35 `claude_executor_stream_terminal_test.go`).
-            if self.terminal_seen {
+            if self.terminal_seen || framed_terminal {
                 self.flush_responses();
                 self.end(None);
                 return false;
@@ -1353,11 +1369,6 @@ impl Pipeline {
         let kind = gj::get(&data, "type").str().into_owned();
         if gj::valid(&data) && HTTP_USAGE_EVENTS.contains(&kind.as_str()) {
             self.usage_seen |= self.usage.enabled() && response::codex_usage_ok(&data);
-            // As a whole completed line is cached for replay (`emit`).
-            if kind == "response.completed" {
-                let event = response::normalize_summary_data(self.items.patch(&data));
-                replay::cache_completed(&self.store, &self.scope, &event);
-            }
             self.terminal_seen = true;
             if !at_eof {
                 self.end(None);

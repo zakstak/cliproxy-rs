@@ -745,6 +745,21 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
         &data[at..]
     );
     let split_error = "event: error\ndata: {\"type\":\"error\",\ndata: \"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}}\n\n".to_owned();
+    // The Responses framer delivers the joined event before its blank line, which the
+    // upstream withholds here: the stream still ends with it.
+    let case = "completed without its blank line";
+    let unended = split_completed.strip_suffix('\n').unwrap().to_owned();
+    let pieces = vec![responses::created(model), responses::delta(), unended];
+    let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
+    let mut conn = p.request(Client::Responses).await;
+    read_all(&mut conn, case).await;
+    p.upstream_closed(case).await;
+    p.settled(stats(1, 0, 0), case).await;
+    assert_eq!(
+        outcome(&p.record(case).await),
+        (false, 200, String::new(), 7, 10),
+        "{case}"
+    );
     for client in CLIENTS {
         let case = format!("completed/{client:?}");
         let pieces = vec![responses::created(model), responses::delta(), split_completed.clone()];
