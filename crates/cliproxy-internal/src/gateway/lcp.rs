@@ -1128,15 +1128,24 @@ impl Matcher {
         true
     }
 
-    /// Go `InvalidateAuth`.
-    pub fn invalidate(&mut self, auth: &str) {
+    /// Go `InvalidateAuth`: drops every sequence bound to `auth`; returns how many were
+    /// live at `now`.
+    pub fn invalidate(&mut self, auth: &str, now: Instant) -> usize {
         if auth.is_empty() {
-            return;
+            return 0;
         }
         let ids: Vec<u64> = self.ordered_ids(|g| g.auth == auth);
+        let live = ids.iter().filter(|id| now < self.groups[*id].expires).count();
         ids.into_iter().for_each(|id| {
             self.remove_group(id);
         });
+        live
+    }
+
+    /// The latest access generation: every later find or bind returns a [`Match`] with a
+    /// greater [`Match::access`].
+    pub fn generation(&self) -> u64 {
+        self.access
     }
 
     /// Drops the bindings `keep` rejects, by credential and canonical model (removed

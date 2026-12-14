@@ -1786,7 +1786,8 @@ mod tests {
 
     /// Go `TestSIWCManagementRouteAccessControl`: the v8 SIWC bind route answers its
     /// own validation once authorized, 401 without the key, and 404 when management is
-    /// disabled or the node runs in Home mode.
+    /// disabled or the node runs in Home mode. The session-affinity release route (#254)
+    /// follows the same rules.
     #[tokio::test]
     async fn siwc_bind_route_follows_management_availability() {
         use tower::ServiceExt as _;
@@ -1795,12 +1796,27 @@ mod tests {
         let path = dir.join("config.yaml");
         std::fs::write(&path, format!("auth-dir: '{}'\n", dir.join("auth").display())).unwrap();
         let config = Config::load(&path).unwrap();
-        for (name, enabled, home, authorized, want) in [
+        let routes = [
+            (
+                "POST",
+                "/v8/management/oauth/siwc/bind",
+                &br#"{"error":"name is required"}"#[..],
+            ),
+            (
+                "DELETE",
+                "/v8/management/routing/session-affinity",
+                &br#"{"error":"session_id, auth_index, or name is required"}"#[..],
+            ),
+        ];
+        for ((name, enabled, home, authorized, want), (method, route, invalid)) in [
             ("authorized invalid target", true, false, true, 400),
             ("missing management key", true, false, false, 401),
             ("management disabled", false, false, true, 404),
             ("home disabled local API", true, true, true, 404),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| routes.map(|route| (case, route)))
+        {
             let executors = Executors {
                 claude: ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
                 codex: Default::default(),
@@ -1825,7 +1841,9 @@ mod tests {
             };
             let management =
                 cliproxy_internal::gateway::management::Management::with_options(rt.clone(), path.clone(), options);
-            let mut request = axum::http::Request::post("/v8/management/oauth/siwc/bind")
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(route)
                 .header("content-type", "application/json")
                 .extension(axum::extract::ConnectInfo(SocketAddr::from((
                     Ipv4Addr::LOCALHOST,
@@ -1840,11 +1858,11 @@ mod tests {
                 .unwrap();
             let status = response.status().as_u16();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(status, want, "{name}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(status, want, "{name} {route}: {}", String::from_utf8_lossy(&body));
             match want {
-                400 => assert_eq!(&body[..], br#"{"error":"name is required"}"#, "{name}"),
+                400 => assert_eq!(&body[..], invalid, "{name} {route}"),
                 // gin `AbortWithStatus`: no body.
-                404 => assert!(body.is_empty(), "{name}: {}", String::from_utf8_lossy(&body)),
+                404 => assert!(body.is_empty(), "{name} {route}: {}", String::from_utf8_lossy(&body)),
                 _ => {}
             }
         }

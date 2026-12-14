@@ -888,6 +888,20 @@ pub(crate) struct Scheduler {
     /// Terminal Claude renewal failures. A still-valid access token can serve after an
     /// expired refresh token, but the failed grant is never sent again.
     claude_renewal: HashMap<String, (std::sync::Arc<Credential>, RenewalRejection)>,
+    /// Operator releases of a credential's bindings (#254): the LCP access generation
+    /// ([`crate::gateway::lcp::Matcher::generation`]) at the credential's latest release.
+    /// A lease whose LCP match is not newer was picked before it, and its success does
+    /// not bind its sequence again ([`Self::session_result`]). One entry per credential,
+    /// dropped with the credential.
+    lcp_released: HashMap<String, u64>,
+}
+
+/// What an operator release removed (#254): live session-cache groups (a session and
+/// its aliases on one scope and model) and live conversation-prefix sequences.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Release {
+    pub cache: usize,
+    pub lcp: usize,
 }
 
 /// Why [`Scheduler::pick_session`] picked nothing.
@@ -1337,8 +1351,16 @@ impl Scheduler {
         };
         if let Some(request) = selection.lcp.as_deref() {
             let namespace = request.namespace(&selection.model);
+            // A touch binds a missing sequence: a lease picked before an operator released
+            // its credential must not bind the released sequence again.
+            let released = self
+                .lcp_released
+                .get(&c.id)
+                .is_some_and(|at| lcp.is_none_or(|m| m.access <= *at));
             if success {
-                self.lcp.touch(&namespace, request.prepared(), &c.id, now);
+                if !released {
+                    self.lcp.touch(&namespace, request.prepared(), &c.id, now);
+                }
             } else {
                 let generation = lcp.map_or(0, |m| m.access);
                 self.lcp
@@ -2055,6 +2077,33 @@ impl Scheduler {
         }
     }
 
+    /// Operator release of one explicit session (#254, Go `InvalidateSession`): the
+    /// session-cache groups that have one of its [candidate
+    /// keys](crate::protocol::session::affinity_candidates) as an alias, with their other
+    /// aliases. Conversation-prefix (LCP) sequences have no explicit session and stay.
+    /// A lease picked before cannot bind the session again: its success only refreshes
+    /// a binding that is still there ([`crate::runtime::affinity::Cache::touch`]).
+    pub fn release_session(&mut self, session: &str, now: Instant) -> Release {
+        let candidates = crate::protocol::session::affinity_candidates(session);
+        Release {
+            cache: self.affinity.release(&candidates, now),
+            lcp: 0,
+        }
+    }
+
+    /// Operator release of every binding to one credential (#254, Go
+    /// `InvalidateAuthSessionAffinity`): its session-cache groups and its LCP sequences,
+    /// whatever the rebind policy. The credential, its cooldowns and other credentials'
+    /// bindings stay. Leases picked before cannot bind its sequences again
+    /// ([`Self::lcp_released`]).
+    pub fn release_credential(&mut self, id: &str, now: Instant) -> Release {
+        self.lcp_released.insert(id.to_owned(), self.lcp.generation());
+        Release {
+            cache: self.affinity.invalidate(id, now),
+            lcp: self.lcp.invalidate(id, now),
+        }
+    }
+
     /// Clears every cooldown of one credential (Go `ResetQuota`), returning the models
     /// that were cooling.
     pub fn reset(&mut self, id: &str) -> Vec<String> {
@@ -2497,6 +2546,8 @@ impl Scheduler {
         self.affinity.retain(keep);
         self.lcp.retain(keep);
         self.probes.retain(|id, _| credentials.iter().any(|c| c.id == *id));
+        self.lcp_released
+            .retain(|id, _| credentials.iter().any(|c| c.id == *id));
         self.rejected.retain(|id, _| credentials.iter().any(|c| c.id == *id));
         self.claude_renewal.retain(|id, (old, _)| {
             credentials.iter().any(|c| {
