@@ -296,27 +296,39 @@ fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec
 /// The removed root keyword a reference in `schema` may point into, read in one walk of
 /// its subschemas (data such as `const` or `default` holds no reference). Each `$id`
 /// names a resource, resolved against the enclosing one's URI (RFC 3986 §5.2), and a
-/// reference against the closest enclosing resource; it points into the root when it
-/// names the root's resource and its fragment, percent-decoded, is a JSON Pointer whose
-/// first segment is a removed keyword (no removed keyword holds `~` or `/`). Resolution
-/// is charged against [`UriCache`]'s budget, linear in the schema's size; past it, or
-/// past [`WALK_DEPTH_LIMIT`], a removed keyword is reported.
-/// ponytail: URIs are compared after resolution and dot-segment removal only, as in
-/// [`super::claude_property_keys`].
+/// reference against the closest enclosing resource. A reference whose fragment,
+/// percent-decoded, is a JSON Pointer starting at a removed keyword (none holds `~` or
+/// `/`) points into the root unless it names another resource: a fragment-only one
+/// inside a nested resource, or one whose URI resolves to a nested `$id`'s exactly. URIs
+/// are not normalized, so one that names the root's only after normalization (case,
+/// percent-encoding) counts as the root's, as does any URI ASCII-case-insensitively
+/// equal to it; without a root `$id`, a URI names no resource here. Resolution is
+/// charged against [`UriCache`]'s budget, linear in the schema's size; past it, or past
+/// [`WALK_DEPTH_LIMIT`], a removed keyword is reported.
 fn reference_into(schema: &[u8], removed: &[&'static str], root_id: Option<&[u8]>) -> Option<&'static str> {
     let mut walk = References {
         removed,
-        root: vec![],
+        root: None,
         uris: UriCache::new(schema),
+        resources: HashSet::new(),
+        pending: vec![],
     };
+    let mut base = vec![];
     if let Some(id) = root_id.filter(|id| id.first() != Some(&b'#')) {
         let Some(root) = walk.uris.resolve(b"", without_fragment(id)) else {
             return Some(removed[0]);
         };
-        walk.root = root;
+        walk.root = Some(root.clone());
+        base = root;
     }
-    let root = walk.root.clone();
-    walk.schema(&gj::parse(schema), 0, &root).err()
+    if let Err(keyword) = walk.schema(&gj::parse(schema), 0, &base, true) {
+        return Some(keyword);
+    }
+    let References { pending, resources, .. } = walk;
+    pending
+        .into_iter()
+        .find(|(uri, _)| !resources.contains(uri))
+        .map(|(_, keyword)| keyword)
 }
 
 fn without_fragment(uri: &[u8]) -> &[u8] {
@@ -326,14 +338,23 @@ fn without_fragment(uri: &[u8]) -> &[u8] {
 /// [`reference_into`]'s walk.
 struct References<'a> {
     removed: &'a [&'static str],
-    /// The root resource's URI: its `$id`, resolved, or empty.
-    root: Vec<u8>,
+    /// The root resource's URI: its `$id`, resolved.
+    root: Option<Vec<u8>>,
     uris: UriCache,
+    /// The URIs nested `$id`s name, other than the root's.
+    resources: HashSet<Vec<u8>>,
+    /// References with a URI part into a removed keyword: their resolved URI.
+    pending: Vec<(Vec<u8>, &'static str)>,
 }
 
 impl References<'_> {
-    /// A subschema of the resource `base` names.
-    fn schema(&mut self, value: &Res<'_>, depth: usize, base: &[u8]) -> Result<(), &'static str> {
+    /// Whether a resolved URI may name the root's resource.
+    fn is_root(&self, uri: &[u8]) -> bool {
+        self.root.as_deref().is_some_and(|root| root.eq_ignore_ascii_case(uri))
+    }
+
+    /// A subschema of the resource `base` names; `in_root` when that is the root's.
+    fn schema(&mut self, value: &Res<'_>, depth: usize, base: &[u8], in_root: bool) -> Result<(), &'static str> {
         if !value.is_object() {
             return Ok(());
         }
@@ -343,27 +364,38 @@ impl References<'_> {
         // A nested `$id` other than a plain-name fragment starts another resource.
         let id = value.get("$id");
         let own;
-        let base = if depth > 0 && id.kind == Kind::String && id.s.first() != Some(&b'#') {
+        let (base, in_root) = if depth > 0 && id.kind == Kind::String && id.s.first() != Some(&b'#') {
             own = self
                 .uris
                 .resolve(base, without_fragment(&id.s))
                 .ok_or(self.removed[0])?;
-            &own[..]
+            let in_root = self.is_root(&own) || self.root.is_none() && own.is_empty();
+            if !in_root {
+                self.resources.insert(own.clone());
+            }
+            (&own[..], in_root)
         } else {
-            base
+            (base, in_root)
         };
         let mut found = Ok(());
         value.each(|key, member| {
-            found = self.member(&key.s, &member, depth, base);
+            found = self.member(&key.s, &member, depth, base, in_root);
             found.is_ok()
         });
         found
     }
 
-    fn member(&mut self, key: &[u8], member: &Res<'_>, depth: usize, base: &[u8]) -> Result<(), &'static str> {
+    fn member(
+        &mut self,
+        key: &[u8],
+        member: &Res<'_>,
+        depth: usize,
+        base: &[u8],
+        in_root: bool,
+    ) -> Result<(), &'static str> {
         if REFERENCES.iter().any(|r| r.as_bytes() == key) {
             return match member.kind {
-                Kind::String => self.reference(&member.s, base),
+                Kind::String => self.reference(&member.s, base, in_root),
                 _ => Ok(()),
             };
         }
@@ -371,20 +403,20 @@ impl References<'_> {
         let list = value_keyword && member.is_array() || SCHEMA_MAP_KEYWORDS.contains(&key) && member.is_object();
         if !list {
             return if value_keyword {
-                self.schema(member, depth + 1, base)
+                self.schema(member, depth + 1, base, in_root)
             } else {
                 Ok(())
             };
         }
         let mut found = Ok(());
         member.each(|_, schema| {
-            found = self.schema(&schema, depth + 1, base);
+            found = self.schema(&schema, depth + 1, base, in_root);
             found.is_ok()
         });
         found
     }
 
-    fn reference(&mut self, reference: &[u8], base: &[u8]) -> Result<(), &'static str> {
+    fn reference(&mut self, reference: &[u8], base: &[u8], in_root: bool) -> Result<(), &'static str> {
         let Some(hash) = reference.iter().position(|&b| b == b'#') else {
             return Ok(());
         };
@@ -398,12 +430,18 @@ impl References<'_> {
         let Some(&keyword) = self.removed.iter().find(|k| k.as_bytes() == first) else {
             return Ok(());
         };
-        let names_root = if hash == 0 {
-            base == self.root
-        } else {
-            self.uris.resolve(base, &reference[..hash]).ok_or(keyword)? == self.root
-        };
-        if names_root { Err(keyword) } else { Ok(()) }
+        if hash == 0 {
+            return if in_root { Err(keyword) } else { Ok(()) };
+        }
+        if self.root.is_none() {
+            return Ok(());
+        }
+        let uri = self.uris.resolve(base, &reference[..hash]).ok_or(keyword)?;
+        if self.is_root(&uri) {
+            return Err(keyword);
+        }
+        self.pending.push((uri, keyword));
+        Ok(())
     }
 }
 
@@ -1310,6 +1348,17 @@ mod tests {
             (
                 all_of(json!({"$id": "https://example.test/t.json",
                     "$defs": {"n": {"$id": "child.json", "$ref": "t.json#/allOf/0"}}})),
+                reference,
+            ),
+            // URIs are not normalized: one that may name the root counts as the root's.
+            (
+                all_of(json!({"$id": "https://example.test/t.json",
+                    "properties": {"c": {"$ref": "https://EXAMPLE.test/t.json#/allOf/0/properties/b"}}})),
+                reference,
+            ),
+            (
+                all_of(json!({"$id": "https://example.test/t.json",
+                    "properties": {"c": {"$ref": "https://example.test/%74.json#/allOf/0"}}})),
                 reference,
             ),
             // A plain-name fragment `$id` is an anchor and starts no resource.
