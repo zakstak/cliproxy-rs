@@ -779,21 +779,34 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
     let untyped = "event: error\ndata: {\"error\":{\"type\":\"invalid_request_error\",\ndata: \"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}}\n\n".to_owned();
     let late_name =
         "data: {\"code\":\"invalid_argument\",\nevent: error\ndata: \"message\":\"Multiline error.\"}\n\n".to_owned();
+    let name_after_whole = "data: {\"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}\nevent: error\n\n";
     let (_, plain) = Client::Responses.request(model);
     let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
     with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
     for (case, event, body) in [
-        ("error without its blank line", &split_error, plain.clone()),
-        ("untyped error without its blank line", &untyped, plain.clone()),
-        ("error name after the first data line", &late_name, plain.clone()),
+        (
+            "error without its blank line",
+            split_error.strip_suffix('\n').unwrap(),
+            plain.clone(),
+        ),
+        (
+            "untyped error without its blank line",
+            untyped.strip_suffix('\n').unwrap(),
+            plain.clone(),
+        ),
+        (
+            "error name after the first data line",
+            late_name.strip_suffix('\n').unwrap(),
+            plain.clone(),
+        ),
+        ("error name after a whole payload", name_after_whole, plain.clone()),
         (
             "error without its blank line, apply_patch declared",
-            &split_error,
+            split_error.strip_suffix('\n').unwrap(),
             with_patch.to_string(),
         ),
     ] {
-        let unended = event.strip_suffix('\n').unwrap().to_owned();
-        let pieces = vec![responses::created(model), responses::delta(), unended];
+        let pieces = vec![responses::created(model), responses::delta(), event.to_owned()];
         let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
         let mut conn = p.send("/v1/responses", body).await;
         let body = read_all(&mut conn, case).await;
@@ -831,5 +844,37 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
         p.settled(stats(0, 1, 0), &case).await;
         let (failed, status, _, _, _) = outcome(&p.record(&case).await);
         assert_eq!((failed, status), (true, 400), "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn muse_settles_a_terminal_responses_frame_split_across_data_lines() {
+    let model = Provider::Meta.model();
+    let completed = responses::completed(model);
+    let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
+    let split_at = data.find(',').unwrap() + 1;
+    for name in ["event: response.completed\n", ""] {
+        let case = if name.is_empty() {
+            "unnamed Muse completion"
+        } else {
+            "named Muse completion"
+        };
+        let terminal = format!("{name}data: {}\ndata: {}\n\n", &data[..split_at], &data[split_at..]);
+        let pieces = vec![responses::created(model), responses::delta(), terminal];
+        let mut p = proxy(Provider::Meta, Upstream::Sse(pieces, After::Open)).await;
+        let mut conn = p.request(Client::Responses).await;
+        let body = read_all(&mut conn, case).await;
+        assert_eq!(
+            body.matches("\"type\":\"response.completed\"").count(),
+            1,
+            "{case}: {body}"
+        );
+        p.upstream_closed(case).await;
+        p.settled(stats(1, 0, 0), case).await;
+        assert_eq!(
+            outcome(&p.record(case).await),
+            (false, 200, String::new(), 7, 10),
+            "{case}"
+        );
     }
 }

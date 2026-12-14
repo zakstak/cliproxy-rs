@@ -639,11 +639,10 @@ Usage accounting changes from [#99](https://github.com/zakstak/cliproxy-rs/issue
 
 Usage accounting changes from [#178](https://github.com/zakstak/cliproxy-rs/issues/178):
 
-- Grok and Muse records read the usage of a `response.failed` event. A buffered Grok
-  answer and every Muse answer that end in it record a failure with that usage. A Grok
-  stream passes the event to the client like any other, and its record keeps the usage
-  without being a failure. Go v8.0.35 records zero tokens for each failure, and Muse
-  also drops the usage of a `response.completed` that an `error` event follows.
+- Grok and Muse requests that end with `response.failed` record a failure with the
+  event's usage, including streamed Grok responses ([#262](https://github.com/zakstak/cliproxy-rs/issues/262)).
+  Go v8.0.35 records zero tokens for each failure and drops the usage of a Muse
+  `response.completed` followed by an `error` event.
 - `ttft_ms` of a Grok stream (HTTP and WebSocket), of a Codex WebSocket turn on a
   credential with `websockets`, and of each response on a response-steering
   connection runs to the first upstream event that carries output, as the #99 entry

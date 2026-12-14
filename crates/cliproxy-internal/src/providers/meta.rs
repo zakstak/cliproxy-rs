@@ -15,6 +15,7 @@
 //! the custom tool.
 
 use crate::text::GoStr;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -859,6 +860,33 @@ fn stream_events(
         )
     }
     impl State {
+        fn queue_frames(&mut self, frames: Vec<Bytes>) {
+            for frame in frames.into_iter().filter(|frame| !frame.is_empty()) {
+                // The per-line usage tap cannot see a terminal payload split across
+                // data lines. Settle it when the Responses framer delivers it whole.
+                if self.responses_client
+                    && !self.terminal
+                    && let Some(Cow::Owned(payload)) = crate::translation::sse::frame_data(&frame)
+                    && matches!(
+                        &*gj::get(&payload, "type").bytes(),
+                        b"response.completed" | b"response.incomplete"
+                    )
+                    && gj::valid(&payload)
+                {
+                    self.terminal = true;
+                    self.usage.sink().response_usage_line(Format::Codex, &payload);
+                }
+                self.ready.push_back(Ok(frame));
+            }
+        }
+
+        fn flush_responses(&mut self) {
+            if self.responses_client {
+                let frames = self.translator.flush_frames();
+                self.queue_frames(frames);
+            }
+        }
+
         /// Translates bridge output lines; false when a translator error ended the stream.
         fn translate_all(&mut self, lines: Vec<Vec<u8>>) -> bool {
             for line in lines {
@@ -880,7 +908,7 @@ fn stream_events(
                         if complete && self.responses_client {
                             frames.extend(self.translator.flush_frames());
                         }
-                        self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok));
+                        self.queue_frames(frames);
                     }
                     Err(error) => {
                         self.done = true;
@@ -920,7 +948,11 @@ fn stream_events(
 
         fn line(&mut self, line: &[u8]) {
             let Some(event) = data_payload(line) else {
-                return self.emit(line.to_vec());
+                self.emit(line.to_vec());
+                if line.is_empty() && !self.done {
+                    self.flush_responses();
+                }
+                return;
             };
             if let Some(error) = stream_event_error(event) {
                 crate::providers::helpers::capture_error(&self.capture, &error);
@@ -968,22 +1000,14 @@ fn stream_events(
             let mut out = b"data: ".to_vec();
             out.extend_from_slice(&event);
             self.emit(out);
-            // #262: the terminal event ends the response. The stream ends on its data
-            // line, before any later read, so the attempt settles with the event's usage
-            // even when the client leaves as soon as it has the event (Go
-            // `terminalDelivered`).
-            if self.terminal && !self.done {
-                if self.responses_client {
-                    let frames = self.translator.flush_frames();
-                    self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok));
-                }
-                self.end(None);
-            }
         }
 
         /// The end of the upstream lines: `FinishStream`, then the scan error or a clean end.
         fn end(&mut self, scan_error: Option<ExecError>) {
             self.done = true;
+            if scan_error.is_none() {
+                self.flush_responses();
+            }
             let (events, bridge_failed) = self.bridge.finish_stream();
             if !self.translate_all(events) {
                 return;
@@ -1045,7 +1069,14 @@ fn stream_events(
                     return None;
                 }
                 match st.upstream.next().await {
-                    Some(Ok(line)) => st.line(&line),
+                    Some(Ok(line)) => {
+                        st.line(&line);
+                        // Settle before delivering the terminal frame so a client
+                        // closing on it still records the completed attempt (#262).
+                        if st.terminal && !st.done {
+                            st.end(None);
+                        }
+                    }
                     Some(Err(error)) => st.end(Some(error)),
                     None => st.end(None),
                 }

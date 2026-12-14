@@ -438,7 +438,7 @@ impl Writer for ChatSse {
             return vec![respond::ensure_frame(event)];
         }
         let frame = respond::ensure_frame(event);
-        let Some(payload) = respond::data_payload(&frame) else {
+        let Some(payload) = crate::translation::sse::frame_data(&frame) else {
             return Vec::new();
         };
         let Ok(root) = serde_json::from_slice::<Value>(&payload) else {
@@ -878,10 +878,10 @@ impl ResponsesSse {
         if !event.is_empty() && self.private(&event) {
             return None;
         }
-        let Some(payload) = respond::data_payload(&frame).filter(|p| !p.is_empty()) else {
+        let Some(payload) = crate::translation::sse::frame_data(&frame).filter(|p| !p.is_empty()) else {
             return Some(frame);
         };
-        if payload == b"[DONE]" {
+        if payload.as_ref() == b"[DONE]" {
             self.data_frames += 1;
             return Some(frame);
         }
@@ -965,7 +965,7 @@ impl ResponsesSse {
                 else {
                     return Some(frame);
                 };
-                if repaired != payload {
+                if repaired.as_slice() != payload.as_ref() {
                     return Some(frame_with_data(&frame, &repaired));
                 }
             }

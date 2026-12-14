@@ -1213,11 +1213,14 @@ impl Pipeline {
     /// One scanned upstream line; false ends the stream.
     fn line(&mut self, line: &[u8]) -> bool {
         if let Some(name) = line.strip_prefix(b"event:") {
-            // A named whole event has already been classified and framed. The next
-            // name starts its own payload even if the upstream omitted the blank line.
-            if self.event_whole && !self.event_name.is_empty() {
-                self.event_data.clear();
-                self.event_lines = 0;
+            if self.event_whole {
+                // A previously named event is complete even if its blank line was
+                // omitted. Otherwise the new name belongs to the held payload, which
+                // was classified without a name and needs another look at its boundary.
+                if !self.event_name.is_empty() {
+                    self.event_data.clear();
+                    self.event_lines = 0;
+                }
                 self.event_whole = false;
             }
             // The SSE event field can follow the first data line of a split payload.
