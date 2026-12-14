@@ -918,7 +918,8 @@ impl Duplex {
     /// required input waits for the client instead.
     // ponytail: one response runs at a time, as on the default lane, where requests never
     // overlap. Concurrent `stream_id` lanes (unused, CONTRACT.md) would need per-response
-    // running state here and in the failure ownership above.
+    // running state here and in the failure ownership above; until then a shutdown drain
+    // can close such a connection once its latest response ends, cancelling the other.
     fn waits_for_upstream(&self) -> bool {
         !self.pending.is_empty()
             || self.response_active

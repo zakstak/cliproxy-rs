@@ -484,18 +484,26 @@ async fn shutdown_signal() {
     }
 }
 
-/// SIGINT or SIGTERM, registered when called: a signal that arrives before the future
-/// is awaited still resolves it.
-fn signal_registered() -> impl std::future::Future<Output = ()> {
+/// Every SIGINT and SIGTERM from now on, one message each: the first stops the server,
+/// a second one during a shutdown drain closes what still runs. One set of handlers,
+/// registered here, serves both, so no signal falls between them.
+fn shutdown_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler installs");
     let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler installs");
-    async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = term.recv() => {}
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = term.recv() => {}
+            }
+            if tx.send(()).is_err() {
+                return;
+            }
         }
-    }
+    });
+    rx
 }
 
 /// Go `LoadConfigOptional`: in cloud deploy mode a missing, empty or undecodable file
@@ -806,7 +814,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         args.password,
         args.local_model,
         home_config,
-        shutdown_signal(),
+        shutdown_signals(),
         None,
     )
     .await
@@ -917,10 +925,7 @@ async fn standalone_tui(
     } else {
         password
     };
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let shutdown = async {
-        let _ = stopped.await;
-    };
+    let (stop, stopped) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (listening, listener) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(serve(
         config,
@@ -928,7 +933,7 @@ async fn standalone_tui(
         password.clone(),
         local_model,
         home_config,
-        shutdown,
+        stopped,
         Some(listening),
     ));
     // No listener means serve failed; its error is logged below.
@@ -1129,7 +1134,9 @@ fn app(
     cliproxy_internal::gateway::observability::router(rt, app)
 }
 
-/// `listening` (standalone TUI only) receives the bound address and whether TLS is on.
+/// `stop`'s first message, or its senders all dropping, stops the server; a second message
+/// during a shutdown drain closes what still runs. `listening` (standalone TUI only)
+/// receives the bound address and whether TLS is on.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     config: Config,
@@ -1137,7 +1144,7 @@ async fn serve(
     password: String,
     local_model: bool,
     home_config: Option<cliproxy_internal::home::HomeConfig>,
-    shutdown: impl std::future::Future<Output = ()>,
+    mut stop: tokio::sync::mpsc::UnboundedReceiver<()>,
     listening: Option<tokio::sync::oneshot::Sender<(SocketAddr, bool)>>,
 ) -> anyhow::Result<()> {
     if config.api_keys.is_empty() && home_config.is_none() {
@@ -1273,7 +1280,7 @@ async fn serve(
             server_done = true;
             r.map_err(anyhow::Error::from)
         },
-        _ = shutdown => Ok(()),
+        _ = stop.recv() => Ok(()),
         _ = home_stopped => {
             home_failed = true;
             Err(anyhow::anyhow!("home subscriber stopped; shutting down"))
@@ -1290,8 +1297,12 @@ async fn serve(
     }
     let budget = budget.filter(|_| home.is_none());
     if let Some(budget) = budget {
-        // Registered now, so a second signal during the cleanup below counts too.
-        let interrupted = signal_registered();
+        // A second stop message, during the cleanup below too.
+        let interrupted = async {
+            if stop.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        };
         // Server.Stop with a budget (http.Server.Shutdown): the listener stops accepting
         // at once, and running work drains while pprof and discovery stop.
         drop(server);
@@ -1693,7 +1704,7 @@ mod tests {
         .unwrap();
         let config = Config::load(&path).unwrap();
         assert!(config.management.secret_key.is_empty());
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (listening, listener) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve(
             config,
@@ -1701,9 +1712,7 @@ mod tests {
             "fake-tui-password".into(),
             true,
             None,
-            async {
-                let _ = stopped.await;
-            },
+            stopped,
             Some(listening),
         ));
         let base = standalone_base_url(listener.await.unwrap()).unwrap();
@@ -1735,7 +1744,7 @@ mod tests {
             )
             .unwrap();
             let config = Config::load(&path).unwrap();
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (stop, stopped) = tokio::sync::mpsc::unbounded_channel::<()>();
             let (listening, listener) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(serve(
                 config,
@@ -1743,9 +1752,7 @@ mod tests {
                 "fake-tui-password".into(),
                 true,
                 None,
-                async {
-                    let _ = stopped.await;
-                },
+                stopped,
                 Some(listening),
             ));
             let (addr, _) = listener.await.unwrap();
