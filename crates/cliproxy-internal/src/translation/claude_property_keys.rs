@@ -1668,7 +1668,7 @@ impl Tree {
 /// a long base URI costs that base.
 /// ponytail: a structurally shared base URI (prefix hashes) would lift the budget if
 /// real schemas ever reach it.
-struct UriCache {
+pub(crate) struct UriCache {
     targets: HashMap<(NodeId, Vec<u8>), Option<NodeId>>,
     /// Bytes of resolution left.
     budget: usize,
@@ -1691,7 +1691,7 @@ impl Default for UriCache {
 }
 
 impl UriCache {
-    fn new(schema: &[u8]) -> Self {
+    pub(crate) fn new(schema: &[u8]) -> Self {
         UriCache {
             budget: schema.len() * URI_BUDGET_PER_BYTE + URI_SLACK,
             ..UriCache::default()
@@ -1699,7 +1699,7 @@ impl UriCache {
     }
 
     /// `reference` resolved against `base`, or `None` once the budget is spent.
-    fn resolve(&mut self, base: &[u8], reference: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn resolve(&mut self, base: &[u8], reference: &[u8]) -> Option<Vec<u8>> {
         match self.budget.checked_sub(base.len() + reference.len()) {
             Some(left) if !self.spent => self.budget = left,
             _ => {
@@ -1726,7 +1726,7 @@ impl UriCache {
 
 /// `text` percent-decoded, and where each decoded byte starts in it (one past the end
 /// last), or `None` for an invalid `%` escape.
-fn percent_decode(text: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
+pub(crate) fn percent_decode(text: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
     let mut decoded = Vec::with_capacity(text.len());
     let mut from = Vec::with_capacity(text.len() + 1);
     let mut i = 0;
@@ -1767,14 +1767,14 @@ fn dynamic_reference(keyword: &[u8], value: &[u8]) -> bool {
 }
 
 /// A URI reference split into its RFC 3986 components, fragment excluded.
-struct UriParts<'a> {
-    scheme: Option<&'a [u8]>,
-    authority: Option<&'a [u8]>,
-    path: &'a [u8],
-    query: Option<&'a [u8]>,
+pub(crate) struct UriParts<'a> {
+    pub(crate) scheme: Option<&'a [u8]>,
+    pub(crate) authority: Option<&'a [u8]>,
+    pub(crate) path: &'a [u8],
+    pub(crate) query: Option<&'a [u8]>,
 }
 
-fn uri_parts(uri: &[u8]) -> UriParts<'_> {
+pub(crate) fn uri_parts(uri: &[u8]) -> UriParts<'_> {
     let uri = &uri[..uri.iter().position(|&b| b == b'#').unwrap_or(uri.len())];
     let (scheme, rest) = match uri.iter().position(|&b| matches!(b, b':' | b'/' | b'?')) {
         Some(n)
@@ -1811,7 +1811,7 @@ fn uri_parts(uri: &[u8]) -> UriParts<'_> {
 }
 
 /// RFC 3986 §5.2.4: `path` without its `.` and `..` segments.
-fn remove_dot_segments(path: &[u8]) -> Vec<u8> {
+pub(crate) fn remove_dot_segments(path: &[u8]) -> Vec<u8> {
     let mut out: Vec<&[u8]> = vec![];
     let absolute = path.first() == Some(&b'/');
     let segments: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
