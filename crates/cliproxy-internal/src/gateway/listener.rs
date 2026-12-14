@@ -109,7 +109,7 @@ const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct Drain {
     /// Shutdown started draining: accept nothing, start no new request, close what is
     /// idle.
-    draining: tokio_util::sync::CancellationToken,
+    draining: Arc<crate::execution::DrainAdmission>,
     /// The budget ran out: close what is still open.
     closing: tokio_util::sync::CancellationToken,
     tasks: tokio_util::task::TaskTracker,
@@ -136,7 +136,7 @@ impl Drain {
     /// upgraded socket closes once its handler has nothing running. Whatever is still
     /// open when the budget runs out is closed ([`Drain::close`]).
     pub async fn drain(&self, budget: std::time::Duration) -> Drained {
-        self.draining.cancel();
+        self.draining.start();
         self.tasks.close();
         if tokio::time::timeout(budget, self.tasks.wait()).await.is_ok() {
             return Drained::Finished;
@@ -151,7 +151,7 @@ impl Drain {
     /// cancels its turn and closes. Waits at most [`CLOSE_GRACE`] for those handlers.
     pub async fn close(&self) {
         let deadline = *self.closed_by.get_or_init(|| tokio::time::Instant::now() + CLOSE_GRACE);
-        self.draining.cancel();
+        self.draining.start();
         self.closing.cancel();
         self.tasks.close();
         let _ = tokio::time::timeout_at(deadline, self.tasks.wait()).await;
@@ -164,18 +164,18 @@ impl Drain {
         self.tasks.token()
     }
 
-    /// The token that fires when draining starts, for work that only takes a token.
-    pub(crate) fn draining_token(&self) -> tokio_util::sync::CancellationToken {
+    /// The drain shared with executors that admit more work on an open connection.
+    pub(crate) fn admission(&self) -> Arc<crate::execution::DrainAdmission> {
         self.draining.clone()
     }
 
     /// Resolves once draining starts.
     pub(crate) async fn draining(&self) {
-        self.draining.cancelled().await;
+        self.draining.draining().await;
     }
 
     pub(crate) fn is_draining(&self) -> bool {
-        self.draining.is_cancelled()
+        self.draining.is_draining()
     }
 
     /// Resolves once the drain's budget ran out and everything must close now.
@@ -303,7 +303,7 @@ async fn accept(
             let Some(acceptor) = tls else {
                 let mut first = [0u8; 1];
                 let peek = tokio::time::timeout_at(deadline, stream.peek(&mut first));
-                match drain.draining.run_until_cancelled(peek).await {
+                match drain.draining.run_until_draining(peek).await {
                     Some(Ok(Ok(n))) if n > 0 => {}
                     _ => return,
                 }
@@ -317,7 +317,7 @@ async fn accept(
                 return serve_connection(stream, peer, app, false, limit, drain).await;
             };
             let handshake = handshake(&acceptor, stream, peer, deadline);
-            let Some(Some(mut tls)) = drain.draining.run_until_cancelled(handshake).await else {
+            let Some(Some(mut tls)) = drain.draining.run_until_draining(handshake).await else {
                 return;
             };
             match tls.ssl().selected_alpn_protocol() {
@@ -326,7 +326,7 @@ async fn accept(
                 _ => {}
             }
             let read = tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls));
-            let first = match drain.draining.run_until_cancelled(read).await {
+            let first = match drain.draining.run_until_draining(read).await {
                 Some(Ok(Ok(byte))) => byte,
                 _ => return,
             };

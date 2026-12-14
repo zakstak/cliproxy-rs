@@ -552,8 +552,8 @@ During the drain:
   nothing, by the executor's own account of what runs. Until then, a steer for a
   response that runs still goes upstream. A new `response.create`, and one still queued
   behind a steer, is held back and never sent, and no later frame is read. A create the
-  connection had already handed to its upstream socket's writer before the drain
-  started is accepted work: it is sent, even if the socket only takes it during the
+  connection reserved a slot for in its upstream socket's writer queue before the
+  drain started is accepted work. It is sent even if the socket only takes it during the
   drain, and the drain waits for its response. The connection tracks one running
   response at a time, as on the default lane. A client that runs responses on
   concurrent `stream_id` lanes, which first-party Codex does not use, can have its

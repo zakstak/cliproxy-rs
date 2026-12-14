@@ -93,7 +93,7 @@ pub struct SteeringInput {
     frames: ClientFrames,
     enabled: Box<Enabled>,
     /// Fires when the server starts draining for shutdown ([`SteeringInput::draining`]).
-    draining: tokio_util::sync::CancellationToken,
+    draining: Arc<crate::execution::DrainAdmission>,
 }
 
 impl SteeringInput {
@@ -104,20 +104,20 @@ impl SteeringInput {
         Self {
             frames,
             enabled: Box::new(enabled),
-            draining: tokio_util::sync::CancellationToken::new(),
+            draining: Arc::default(),
         }
     }
 
-    /// The server's shutdown drain (`server.shutdown-timeout`). Once `token` fires, the
-    /// stream starts no new request: it reads client frames only while it still serves
+    /// The server's shutdown drain (`server.shutdown-timeout`). Once the drain starts,
+    /// the stream admits no new request: it reads client frames only while it still serves
     /// one, sends a steer upstream while upstream still owes a reply, and holds back the
     /// first frame that asks for a new response, or any frame once upstream owes
     /// nothing. A held frame never goes upstream and stops further reads; the
     /// connection then closes once nothing runs, and the client replays it on a new
     /// connection.
     #[must_use]
-    pub fn draining(mut self, token: tokio_util::sync::CancellationToken) -> Self {
-        self.draining = token;
+    pub(crate) fn draining(mut self, drain: Arc<crate::execution::DrainAdmission>) -> Self {
+        self.draining = drain;
         self
     }
 }
@@ -581,7 +581,7 @@ impl Duplex {
             let live = !self.done && self.failing.is_none();
             let writable = self.writes.capacity() > 0;
             // While the server drains, frames are read only for the requests that run.
-            let draining = self.input.draining.is_cancelled() && (self.drain_held || !self.serving());
+            let draining = self.input.draining.is_draining() && (self.drain_held || !self.serving());
             let read_client = live
                 && self.input_ready
                 && self.deferred_steer.is_none()
@@ -963,13 +963,13 @@ impl Duplex {
         // A shutdown drain sends no create still queued here: it never reached upstream,
         // and the client replays it after the connection closes
         // ([`SteeringInput::draining`]).
-        if self.input.draining.is_cancelled() && !self.queued_creates.is_empty() {
+        if self.input.draining.is_draining() && !self.queued_creates.is_empty() {
             self.queued_creates.clear();
             self.drain_held = true;
         }
         // Nor a deferred steer once upstream owes nothing (its pending creates were
         // rejected): it would start new work.
-        if self.input.draining.is_cancelled() && self.deferred_steer.is_some() && !self.waits_for_upstream() {
+        if self.input.draining.is_draining() && self.deferred_steer.is_some() && !self.waits_for_upstream() {
             self.deferred_steer = None;
             self.drain_held = true;
         }
@@ -983,7 +983,7 @@ impl Duplex {
         // The drain is checked for each create: it can start while this runs.
         while !self.done
             && self.failing.is_none()
-            && !self.input.draining.is_cancelled()
+            && !self.input.draining.is_draining()
             && !self.queued_creates.is_empty()
             && self.ready_for_create()
             && self.writes.capacity() > 0
@@ -1018,7 +1018,7 @@ impl Duplex {
         // ([`SteeringInput::draining`]): only a steer for what upstream still owes a
         // reply goes on. Decided when the frame is handled, so a read that raced the
         // drain's start is held too.
-        let draining = self.input.draining.is_cancelled();
+        let draining = self.input.draining.is_draining();
         if draining && !self.waits_for_upstream() {
             self.drain_held = true;
             return;
@@ -1167,10 +1167,35 @@ impl Duplex {
             self.fail(local("too many outstanding response.create requests"));
             return;
         }
+        let frame = body.routed(&upstream, false);
+        // Reserving a writer slot is the admission boundary. Publish the activity
+        // before releasing the drain gate so the gateway cannot close this connection
+        // while the admitted create is still being recorded or sent.
+        let Some(reserved) = self.input.draining.admit(|| {
+            let reserved = self.writes.try_reserve();
+            if reserved.is_ok()
+                && let Some(activity) = &self.activity
+            {
+                activity.update(|state| state.serving = true);
+            }
+            reserved
+        }) else {
+            self.drain_held = true;
+            return;
+        };
+        let permit = match reserved {
+            Ok(permit) => permit,
+            // The writer reports its own error through its handle.
+            Err(mpsc::error::TrySendError::Closed(())) => return,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.fail(local("websocket write queue is full"));
+                return;
+            }
+        };
         // Client facts must precede routing: the alias names what the client selected.
         // Report the reasoning effort from the routed frame, as for the bootstrap.
         let usage = self.current.usage.successor(Some(payload.as_bytes()));
-        let frame = match body.routed(&upstream, false) {
+        let frame = match frame {
             std::borrow::Cow::Borrowed(_) => payload,
             std::borrow::Cow::Owned(bytes) => String::from_utf8(bytes).expect("Codex boundary validated UTF-8"),
         };
@@ -1187,7 +1212,7 @@ impl Duplex {
         };
         self.renew_if_idle();
         self.pending.push_back(Pending { prepared, accounting });
-        self.write(frame);
+        permit.send(Outgoing { frame });
     }
 
     /// Whether one more steer fits under [`MAX_STEERS`]. Every insertion into

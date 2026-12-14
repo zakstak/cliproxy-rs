@@ -1077,7 +1077,7 @@ impl Connection {
             self.rt.executors.codex.attach_steering(&self.session, {
                 let input = SteeringInput::new(client.frames.clone(), enabled);
                 match &self.drain {
-                    Some(drain) => input.draining(drain.draining_token()),
+                    Some(drain) => input.draining(drain.admission()),
                     None => input,
                 }
             });

@@ -1526,6 +1526,85 @@ async fn later_creates_keep_unknown_bytes_after_a_boundary_refusal() {
     up.finish().await;
 }
 
+#[tokio::test]
+async fn shutdown_orders_later_creates_at_the_writer_reservation() {
+    use crate::execution::{DrainAdmission, TurnActivity, UsageObserver, UsageSink};
+    use crate::runtime::in_flight::{Handle, InFlight};
+    use futures_util::FutureExt;
+
+    struct StartDrain {
+        drain: Arc<DrainAdmission>,
+        activity: Handle,
+    }
+
+    impl UsageObserver for StartDrain {
+        fn response_body(&self, _: Format, _: &[u8]) {}
+        fn response_line(&self, _: Format, _: &[u8]) {}
+        fn request(&self, _: Format, _: &[u8]) {}
+
+        fn successor(&self, request: Option<&[u8]>) -> Option<Arc<dyn UsageObserver>> {
+            assert!(request.is_some(), "only the explicit create starts another response");
+            self.drain.start();
+            assert!(
+                self.activity.idle().now_or_never().is_none(),
+                "the gateway must see the admitted create as active as soon as the drain starts"
+            );
+            None
+        }
+    }
+
+    for admit_before_drain in [true, false] {
+        let up = Scripted::start(move |mut peer: Peer| async move {
+            peer.read().await;
+            peer.write(&event("response.created", "r1")).await;
+            peer.write(&event("response.completed", "r1")).await;
+            if admit_before_drain {
+                if peer.read().await != tiered("next") {
+                    peer.error("the admitted create must reach the writer".into());
+                }
+                peer.write(&event("response.created", "r2")).await;
+                peer.write(&event("response.completed", "r2")).await;
+            }
+            peer.idle().await;
+        })
+        .await;
+        let drain = Arc::<DrainAdmission>::default();
+        let tracker = Arc::<InFlight>::default();
+        let counted = tracker.begin();
+        let handle = counted.handle();
+        let mut client = Client::new("drain-admission");
+        client.activity = Some(TurnActivity(Arc::new(handle.clone())));
+        client.executor.attach_steering(
+            &client.session,
+            SteeringInput::new(client.frames.clone(), |_| true).draining(drain.clone()),
+        );
+        let usage = UsageSink::new(Arc::new(StartDrain {
+            drain: drain.clone(),
+            activity: handle.clone(),
+        }));
+        let mut stream = client.start_with(&up.url, &tiered("first"), Format::Codex, usage).await;
+        while get(&next(&mut stream).await.unwrap().unwrap(), "type") != "response.completed" {}
+        assert!(
+            stream.next().now_or_never().is_none(),
+            "nothing is owed after the first completion"
+        );
+        tokio::time::timeout(Duration::from_secs(5), handle.idle())
+            .await
+            .expect("the first response settled");
+        if admit_before_drain {
+            client.send(&tiered("next")).await;
+            while get(&next(&mut stream).await.unwrap().unwrap(), "type") != "response.completed" {}
+            assert!(drain.is_draining(), "the usage observer started the drain");
+        } else {
+            drain.start();
+            client.input.send(Bytes::from(tiered("next"))).await.unwrap();
+            assert!(handle.idle().now_or_never().is_some(), "the held create never runs");
+        }
+        drop(stream);
+        up.finish().await;
+    }
+}
+
 /// #24 (refs #3): on a duplex connection, an explicit later `response.create` is a client
 /// request, so it gets the socket's upgrade `openai-model` alone, right before the
 /// `response.created` that starts it. Turn state never repeats. An automatic successor is
