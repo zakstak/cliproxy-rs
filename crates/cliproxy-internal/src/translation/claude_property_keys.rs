@@ -1668,7 +1668,7 @@ impl Tree {
 /// a long base URI costs that base.
 /// ponytail: a structurally shared base URI (prefix hashes) would lift the budget if
 /// real schemas ever reach it.
-struct UriCache {
+pub(crate) struct UriCache {
     targets: HashMap<(NodeId, Vec<u8>), Option<NodeId>>,
     /// Bytes of resolution left.
     budget: usize,
@@ -1691,7 +1691,7 @@ impl Default for UriCache {
 }
 
 impl UriCache {
-    fn new(schema: &[u8]) -> Self {
+    pub(crate) fn new(schema: &[u8]) -> Self {
         UriCache {
             budget: schema.len() * URI_BUDGET_PER_BYTE + URI_SLACK,
             ..UriCache::default()
@@ -1699,7 +1699,7 @@ impl UriCache {
     }
 
     /// `reference` resolved against `base`, or `None` once the budget is spent.
-    fn resolve(&mut self, base: &[u8], reference: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn resolve(&mut self, base: &[u8], reference: &[u8]) -> Option<Vec<u8>> {
         match self.budget.checked_sub(base.len() + reference.len()) {
             Some(left) if !self.spent => self.budget = left,
             _ => {

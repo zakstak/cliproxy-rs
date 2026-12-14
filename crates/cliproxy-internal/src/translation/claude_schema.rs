@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::protocol::json::{self as gj, Kind, Res, WALK_DEPTH_LIMIT};
 use crate::protocol::schema::{SCHEMA_MAP_KEYWORDS, SCHEMA_VALUE_KEYWORDS};
 use crate::translation::Error;
+use crate::translation::claude_property_keys::{UriCache, percent_decode};
 
 const EMPTY_SCHEMA: &[u8] = br#"{"type":"object","properties":{}}"#;
 
@@ -152,7 +153,14 @@ pub(crate) fn tool_input_schema(schema: Option<&[u8]>) -> ToolSchema {
     }
     if widened.is_none()
         && !removed.is_empty()
-        && let Some(keyword) = reference_into(schema.unwrap_or_default(), &removed, root.contains_key("$id"))
+        && let Some(keyword) = reference_into(
+            schema.unwrap_or_default(),
+            &removed,
+            root.get("$id")
+                .and_then(|id| gj::go_unquote(id))
+                .as_deref()
+                .map(str::as_bytes),
+        )
     {
         widened = Some(Widened::Reference(keyword));
     }
@@ -286,79 +294,117 @@ fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec
 }
 
 /// The removed root keyword a reference in `schema` may point into, read in one walk of
-/// its subschemas (data such as `const` or `default` holds no reference). A reference
-/// without a URI part resolves against the closest enclosing `$id`, so it points into
-/// the root only outside every nested resource. Its fragment is percent-decoded and its
-/// first JSON Pointer segment compared (no removed keyword holds `~` or `/`). Past
-/// [`WALK_DEPTH_LIMIT`], the first removed keyword is reported.
-/// ponytail: a reference with a URI part is taken to name the root whenever the root
-/// has an `$id`, so `child.json#/allOf/0` into an embedded `child.json` is refused too;
-/// resolving URIs against nested `$id`s within a linear budget, as
-/// [`super::claude_property_keys`] does, is the upgrade.
-fn reference_into(schema: &[u8], removed: &[&'static str], root_has_id: bool) -> Option<&'static str> {
-    fn points_into(
-        reference: &[u8],
-        removed: &[&'static str],
-        in_root: bool,
-        root_has_id: bool,
-    ) -> Option<&'static str> {
-        let hash = reference.iter().position(|&b| b == b'#')?;
-        if !(if hash == 0 { in_root } else { root_has_id }) {
-            return None;
-        }
-        let decoded = crate::translation::claude_property_keys::percent_decode(&reference[hash + 1..])?.0;
-        let pointer = decoded.strip_prefix(b"/")?;
-        let first = pointer.split(|&b| b == b'/').next().unwrap_or_default();
-        removed.iter().copied().find(|k| k.as_bytes() == first)
+/// its subschemas (data such as `const` or `default` holds no reference). Each `$id`
+/// names a resource, resolved against the enclosing one's URI (RFC 3986 §5.2), and a
+/// reference against the closest enclosing resource; it points into the root when it
+/// names the root's resource and its fragment, percent-decoded, is a JSON Pointer whose
+/// first segment is a removed keyword (no removed keyword holds `~` or `/`). Resolution
+/// is charged against [`UriCache`]'s budget, linear in the schema's size; past it, or
+/// past [`WALK_DEPTH_LIMIT`], a removed keyword is reported.
+/// ponytail: URIs are compared after resolution and dot-segment removal only, as in
+/// [`super::claude_property_keys`].
+fn reference_into(schema: &[u8], removed: &[&'static str], root_id: Option<&[u8]>) -> Option<&'static str> {
+    let mut walk = References {
+        removed,
+        root: vec![],
+        uris: UriCache::new(schema),
+    };
+    if let Some(id) = root_id.filter(|id| id.first() != Some(&b'#')) {
+        let Some(root) = walk.uris.resolve(b"", without_fragment(id)) else {
+            return Some(removed[0]);
+        };
+        walk.root = root;
     }
-    fn walk(
-        value: &Res<'_>,
-        depth: usize,
-        in_root: bool,
-        removed: &[&'static str],
-        root_has_id: bool,
-    ) -> Result<(), &'static str> {
-        if !matches!(value.kind, Kind::Json) {
-            return Ok(());
-        }
-        if depth >= WALK_DEPTH_LIMIT {
-            return Err(removed[0]);
-        }
+    let root = walk.root.clone();
+    walk.schema(&gj::parse(schema), 0, &root).err()
+}
+
+fn without_fragment(uri: &[u8]) -> &[u8] {
+    &uri[..uri.iter().position(|&b| b == b'#').unwrap_or(uri.len())]
+}
+
+/// [`reference_into`]'s walk.
+struct References<'a> {
+    removed: &'a [&'static str],
+    /// The root resource's URI: its `$id`, resolved, or empty.
+    root: Vec<u8>,
+    uris: UriCache,
+}
+
+impl References<'_> {
+    /// A subschema of the resource `base` names.
+    fn schema(&mut self, value: &Res<'_>, depth: usize, base: &[u8]) -> Result<(), &'static str> {
         if !value.is_object() {
             return Ok(());
         }
+        if depth >= WALK_DEPTH_LIMIT {
+            return Err(self.removed[0]);
+        }
         // A nested `$id` other than a plain-name fragment starts another resource.
         let id = value.get("$id");
-        let in_root = in_root && (depth == 0 || id.kind != Kind::String || id.s.first() == Some(&b'#'));
+        let own;
+        let base = if depth > 0 && id.kind == Kind::String && id.s.first() != Some(&b'#') {
+            own = self
+                .uris
+                .resolve(base, without_fragment(&id.s))
+                .ok_or(self.removed[0])?;
+            &own[..]
+        } else {
+            base
+        };
         let mut found = Ok(());
         value.each(|key, member| {
-            let key = &*key.s;
-            let mut subschema = |schema: &Res<'_>| {
-                found = walk(schema, depth + 1, in_root, removed, root_has_id);
-                found.is_ok()
-            };
-            if REFERENCES.iter().any(|r| r.as_bytes() == key) {
-                if member.kind == Kind::String
-                    && let Some(keyword) = points_into(&member.s, removed, in_root, root_has_id)
-                {
-                    found = Err(keyword);
-                }
-            } else if SCHEMA_MAP_KEYWORDS.contains(&key) {
-                if member.is_object() {
-                    member.each(|_, schema| subschema(&schema));
-                }
-            } else if SCHEMA_VALUE_KEYWORDS.contains(&key) {
-                if member.is_array() {
-                    member.each(|_, schema| subschema(&schema));
-                } else {
-                    subschema(&member);
-                }
-            }
+            found = self.member(&key.s, &member, depth, base);
             found.is_ok()
         });
         found
     }
-    walk(&gj::parse(schema), 0, true, removed, root_has_id).err()
+
+    fn member(&mut self, key: &[u8], member: &Res<'_>, depth: usize, base: &[u8]) -> Result<(), &'static str> {
+        if REFERENCES.iter().any(|r| r.as_bytes() == key) {
+            return match member.kind {
+                Kind::String => self.reference(&member.s, base),
+                _ => Ok(()),
+            };
+        }
+        let value_keyword = SCHEMA_VALUE_KEYWORDS.contains(&key);
+        let list = value_keyword && member.is_array() || SCHEMA_MAP_KEYWORDS.contains(&key) && member.is_object();
+        if !list {
+            return if value_keyword {
+                self.schema(member, depth + 1, base)
+            } else {
+                Ok(())
+            };
+        }
+        let mut found = Ok(());
+        member.each(|_, schema| {
+            found = self.schema(&schema, depth + 1, base);
+            found.is_ok()
+        });
+        found
+    }
+
+    fn reference(&mut self, reference: &[u8], base: &[u8]) -> Result<(), &'static str> {
+        let Some(hash) = reference.iter().position(|&b| b == b'#') else {
+            return Ok(());
+        };
+        let Some((decoded, _)) = percent_decode(&reference[hash + 1..]) else {
+            return Ok(());
+        };
+        let Some(pointer) = decoded.strip_prefix(b"/") else {
+            return Ok(());
+        };
+        let first = pointer.split(|&b| b == b'/').next().unwrap_or_default();
+        let Some(&keyword) = self.removed.iter().find(|k| k.as_bytes() == first) else {
+            return Ok(());
+        };
+        let names_root = if hash == 0 {
+            base == self.root
+        } else {
+            self.uris.resolve(base, &reference[..hash]).ok_or(keyword)? == self.root
+        };
+        if names_root { Err(keyword) } else { Ok(()) }
+    }
 }
 
 /// A property schema, as a merge reads it.
@@ -1248,6 +1294,23 @@ mod tests {
             (
                 all_of(json!({"properties": {"c": {"$ref": "other.json#/allOf/0"}}})),
                 None,
+            ),
+            // Under the root's `$id`, a URI part names the resource it resolves to.
+            (
+                all_of(json!({"$id": "https://example.test/t.json",
+                    "$defs": {"n": {"$id": "child.json", "allOf": [{"type": "string"}]}},
+                    "properties": {"c": {"$ref": "child.json#/allOf/0"}}})),
+                None,
+            ),
+            (
+                all_of(json!({"$id": "https://example.test/dir/t.json",
+                    "properties": {"c": {"$ref": "../dir/t.json#/allOf/0"}}})),
+                reference,
+            ),
+            (
+                all_of(json!({"$id": "https://example.test/t.json",
+                    "$defs": {"n": {"$id": "child.json", "$ref": "t.json#/allOf/0"}}})),
+                reference,
             ),
             // A plain-name fragment `$id` is an anchor and starts no resource.
             (
