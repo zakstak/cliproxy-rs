@@ -47,8 +47,16 @@ impl Gate {
         self.arrived.send_replace(0);
     }
 
+    /// Waits for `calls` held calls; fails instead of hanging when they go elsewhere.
     async fn wait_for(&self, calls: usize) {
-        self.arrived.subscribe().wait_for(|n| *n >= calls).await.unwrap();
+        let mut arrived = self.arrived.subscribe();
+        let wait = arrived.wait_for(|n| *n >= calls);
+        if tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .is_err()
+        {
+            panic!("{} of {calls} held calls arrived", *self.arrived.borrow());
+        }
     }
 
     fn release(&self) {
