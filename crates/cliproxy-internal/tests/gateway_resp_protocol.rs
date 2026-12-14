@@ -67,6 +67,7 @@ async fn server_with(
         app,
         None,
         Some(management),
+        cliproxy_internal::gateway::listener::Drain::default(),
     ));
     Server { addr, rt, _dir: dir }
 }

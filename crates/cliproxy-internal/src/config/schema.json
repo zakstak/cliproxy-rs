@@ -76,6 +76,7 @@
             "key": "string"
           }
         },
+        "shutdown-timeout": "int",
         "commercial-mode": "bool",
         "discovery": {
           "fields": {

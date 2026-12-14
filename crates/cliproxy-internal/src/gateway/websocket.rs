@@ -29,6 +29,17 @@
 //! with the connection; its usage is recorded per upstream response as each one settles
 //! (the executor detaches the turn's record), not when the turn ends.
 //!
+//! Shutdown drain (`server.shutdown-timeout`, [`crate::gateway::listener::Drain`]): the
+//! connection holds the listener's drain for its whole life. Once draining starts it
+//! takes no new request: an idle connection, or one whose turn just ended, closes with
+//! 1012 (service restart), which tells the client to reconnect and replay; frames still
+//! queued are never sent upstream. A turn that runs finishes first. A steering
+//! connection closes once its duplex stream serves nothing, by the executor's own report
+//! (`crate::runtime::in_flight::Handle::idle`), and its duplex holds back new creates
+//! meanwhile (`crate::providers::codex::SteeringInput::draining`). When the drain's
+//! budget runs out, the turn is cancelled as if the client had left, and the connection
+//! closes with 1012.
+//!
 //! Handshake metadata: this 101 precedes the first request, which chooses the credential
 //! and the model, so the upstream socket's handshake comes later. A turn that opens a
 //! Codex socket passes its `x-codex-turn-state` and `openai-model` on as a
@@ -81,6 +92,8 @@ pub fn routes() -> Router<Arc<Runtime>> {
 const CLOSE_REASON_MAX: usize = 123;
 /// Close code 1012 (service restart): the client must replay over HTTP.
 const CLOSE_SERVICE_RESTART: u16 = 1012;
+/// The reason of the 1012 close that ends a connection for a shutdown.
+const CLOSE_SHUTDOWN_REASON: &str = "server shutting down";
 /// Close code 1009 (message too big).
 const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 const TURN_STATE: &str = "x-codex-turn-state";
@@ -202,6 +215,7 @@ pub(crate) fn upgrade_rejected() -> Response {
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upgrade(
     State(rt): State<Arc<Runtime>>,
     Extension(caller): Extension<Caller>,
@@ -209,6 +223,7 @@ async fn upgrade(
     matched: axum::extract::MatchedPath,
     headers: HeaderMap,
     uri: axum::http::Uri,
+    drain: Option<Extension<crate::gateway::listener::Drain>>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Ok(ws) = ws else {
@@ -234,6 +249,10 @@ async fn upgrade(
     // Go `request_path` metadata: gin FullPath of the upgrade route.
     connection.request_path = matched.as_str().to_owned();
     connection.peer = peer;
+    // Taken while the upgrade's HTTP connection still runs, so a drain never misses the
+    // socket in between.
+    let hold = drain.as_ref().map(|Extension(drain)| drain.hold());
+    connection.drain = drain.map(|Extension(drain)| drain);
     // The upgrade request's log: Go writes the WebSocket timeline and every turn's
     // upstream capture into the gin context of the upgrade.
     if let Some(log) = crate::gateway::request_logging::current() {
@@ -241,10 +260,13 @@ async fn upgrade(
         connection.request_id = Some(log.request_id()).filter(|id| !id.is_empty());
         connection.timeline = log.detach_websocket();
     }
-    let mut response = ws
-        .max_message_size(MAX_MESSAGE)
-        .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| connection.run(socket));
+    let mut response =
+        ws.max_message_size(MAX_MESSAGE)
+            .max_frame_size(MAX_MESSAGE)
+            .on_upgrade(move |socket| async move {
+                let _hold = hold;
+                connection.run(socket).await;
+            });
     if let Some(turn_state) = turn_state {
         response.headers_mut().insert(TURN_STATE, turn_state);
     }
@@ -270,6 +292,16 @@ enum Mode {
 enum Flow {
     Next,
     End,
+}
+
+/// Why the connection stopped a turn before it ended.
+enum Stop {
+    /// The session's upstream socket was lost.
+    Lost(ExecError),
+    /// The client went away.
+    Left,
+    /// A shutdown drain's budget ran out.
+    Closing,
 }
 
 /// A terminal turn failure and how the downstream connection learns about it.
@@ -542,6 +574,8 @@ struct Connection {
     home: Arc<crate::gateway::home_session::SessionHome>,
     /// Lets the reader end the HTTP turn in flight (`responsesLocalInterrupt`).
     local: Arc<LocalInterrupt>,
+    /// The listener's shutdown drain; `None` when the router is served without one.
+    drain: Option<crate::gateway::listener::Drain>,
 }
 
 /// The downstream reader task and the queue it fills.
@@ -998,6 +1032,7 @@ impl Connection {
             timeline: None,
             home: Arc::default(),
             local: Arc::default(),
+            drain: None,
         }
     }
 
@@ -1039,10 +1074,13 @@ impl Connection {
             // `WithWebsocketAuthCheck`. ponytail: Go falls back to the execution session's
             // snapshot of a credential removed since; a missing credential counts as enabled.
             let enabled = move |id: &str| store.get(id).is_none_or(|c| !c.disabled);
-            self.rt
-                .executors
-                .codex
-                .attach_steering(&self.session, SteeringInput::new(client.frames.clone(), enabled));
+            self.rt.executors.codex.attach_steering(&self.session, {
+                let input = SteeringInput::new(client.frames.clone(), enabled);
+                match &self.drain {
+                    Some(drain) => input.draining(drain.admission()),
+                    None => input,
+                }
+            });
             self.steering = true;
         }
         let (duplex, replays, serving) = (self.duplex.clone(), self.replays.clone(), self.serving.clone());
@@ -1051,8 +1089,15 @@ impl Connection {
         // later socket's loss still does.
         let mut lost = self.rt.executors.session_losses(&self.session);
         self.losses = Some(lost.codex().clone());
+        let drain = self.drain.clone();
         loop {
             let frame = tokio::select! {
+                biased;
+                // A shutdown drain starts no new turn: frames still queued are never sent.
+                () = draining(drain.as_ref()) => {
+                    close_for_shutdown(&mut sink).await;
+                    break;
+                }
                 frame = client.next() => frame,
                 loss = lost.next() => {
                     close_for_upstream_loss(&mut sink, &loss.error, self.codex_client).await;
@@ -1077,6 +1122,9 @@ impl Connection {
                 tokio::select! {
                     biased;
                     flow = &mut turn => Ok(flow),
+                    // The drain's budget ran out: the turn is cancelled as if the client
+                    // had left.
+                    () = closing(drain.as_ref()) => Err(Stop::Closing),
                     loss = lost.next() => {
                         let error = loss.error;
                         // A pinned continuation's own 401/429 lost the socket: the turn
@@ -1095,27 +1143,37 @@ impl Connection {
                             tokio::select! {
                                 biased;
                                 flow = &mut turn => Ok(flow),
-                                () = client.gone() => Err(None),
+                                () = closing(drain.as_ref()) => Err(Stop::Closing),
+                                () = client.gone() => Err(Stop::Left),
                             }
                         } else {
-                            Err(Some(error))
+                            Err(Stop::Lost(error))
                         }
                     }
-                    () = client.gone() => Err(None),
+                    () = client.gone() => Err(Stop::Left),
                 }
             };
             // A finished turn wakes idle work such as the heap trim (one atomic load).
             crate::protocol::idle::activity();
             match flow {
+                // The turn's reply went out; a drain closes the connection now.
+                Ok(Flow::Next) if drain.as_ref().is_some_and(crate::gateway::listener::Drain::is_draining) => {
+                    close_for_shutdown(&mut sink).await;
+                    break;
+                }
                 Ok(Flow::Next) => {}
                 Ok(Flow::End) => break,
-                Err(Some(error)) => {
+                Err(Stop::Lost(error)) => {
                     close_for_upstream_loss(&mut sink, &error, self.codex_client).await;
                     break;
                 }
                 // The client left mid-turn: Go's forward returns the cancelled context.
-                Err(None) => {
+                Err(Stop::Left) => {
                     sink.terminate("context canceled");
+                    break;
+                }
+                Err(Stop::Closing) => {
+                    close_for_shutdown(&mut sink).await;
                     break;
                 }
             }
@@ -1742,6 +1800,13 @@ impl Connection {
                     deadline = keepalive.map(|k| tokio::time::Instant::now() + k);
                     continue;
                 }
+                // A duplex stream lasts as long as the connection: during a shutdown
+                // drain the connection ends once the stream serves nothing. Every item
+                // it handed over was written before this poll.
+                () = drained(self.drain.as_ref(), in_flight.as_ref()), if duplex => {
+                    close_for_shutdown(socket).await;
+                    return Forwarded::End;
+                }
             };
             let chunk = match item {
                 // A duplex stream ends with its socket, not with a response: close the
@@ -1974,6 +2039,35 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+/// Resolves once `drain` starts draining; never without one.
+async fn draining(drain: Option<&crate::gateway::listener::Drain>) {
+    match drain {
+        Some(drain) => drain.draining().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves once `drain`'s budget ran out; never without one.
+async fn closing(drain: Option<&crate::gateway::listener::Drain>) {
+    match drain {
+        Some(drain) => drain.closing().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves once `drain` drains and the duplex stream behind `in_flight` serves nothing
+/// ([`crate::runtime::in_flight::Handle::idle`]). Never without both.
+async fn drained(
+    drain: Option<&crate::gateway::listener::Drain>,
+    in_flight: Option<&crate::runtime::in_flight::Handle>,
+) {
+    let (Some(drain), Some(in_flight)) = (drain, in_flight) else {
+        return std::future::pending().await;
+    };
+    drain.draining().await;
+    in_flight.idle().await;
+}
+
 /// Runs a turn's bootstrap (`work`, until its first event) and sends the client a ping
 /// every `keepalive` while it waits, so a turn is pinged whenever it is idle, not only
 /// once events flow (#114). A failed ping stops the pings; the reader sees the client
@@ -2045,6 +2139,13 @@ async fn close_with_code(socket: &mut Sink, code: u16, reason: &str) {
         reason: reason.into(),
     }));
     let _ = tokio::time::timeout(TERMINAL_WRITE, socket.send(close)).await;
+}
+
+/// Ends the connection for a shutdown: close 1012 (service restart), which tells the
+/// client to reconnect and replay, within `TERMINAL_WRITE`.
+async fn close_for_shutdown(socket: &mut Sink) {
+    close_with_code(socket, CLOSE_SERVICE_RESTART, CLOSE_SHUTDOWN_REASON).await;
+    socket.terminate(CLOSE_SENT);
 }
 
 /// `websocketClosePayloadForUpstreamError`: replay and message-too-big failures map to
