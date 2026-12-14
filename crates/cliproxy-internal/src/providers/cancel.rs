@@ -44,6 +44,8 @@ pub(crate) async fn fail_if_canceled<F: std::future::Future>(usage: &UsageSink, 
 pub(crate) struct StreamOutcome {
     usage: UsageSink,
     on_drop: OnDrop,
+    /// A cancellation record keeps the usage the provider reported before it.
+    keep_usage: bool,
 }
 
 enum OnDrop {
@@ -60,6 +62,18 @@ impl StreamOutcome {
         Self {
             usage,
             on_drop: OnDrop::Canceled,
+            keep_usage: false,
+        }
+    }
+
+    /// [`Self::new`] for a provider whose stream reports usage before its terminal
+    /// event (Claude's `message_start`): the cancellation record keeps that usage, as
+    /// Go's `StreamUsageBuffer.PublishFailure` does.
+    pub(crate) fn keeping_usage(usage: UsageSink) -> Self {
+        Self {
+            usage,
+            on_drop: OnDrop::Canceled,
+            keep_usage: true,
         }
     }
 
@@ -81,6 +95,7 @@ impl StreamOutcome {
 impl Drop for StreamOutcome {
     fn drop(&mut self) {
         match &self.on_drop {
+            OnDrop::Canceled if self.keep_usage => self.usage.publish_failure_with_usage(STATUS, BODY),
             OnDrop::Canceled => self.usage.publish_failure(STATUS, BODY),
             OnDrop::Failed(error) => crate::providers::openai_http::publish_failure(&self.usage, error),
             OnDrop::Settled => {}

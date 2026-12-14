@@ -77,6 +77,34 @@ pub(super) fn codex_compat(cfg: &super::Config) -> Result<()> {
     Ok(())
 }
 
+/// Go v8.1 (a44702ef) lets one API key override `multimedia.disable-image-generation`
+/// (`codex-api-key[].disable-image-generation`, v8 `api-keys.codex[].keys[]`). cliproxy-rs
+/// has only the global mode (#247, docs/NOT-ADOPTED.md). Ignoring the override would send
+/// image requests to a credential its operator excluded, so a non-null value on any key is
+/// refused at startup, on a reload (the running config stays) and on a Management API
+/// write. Null is Go's "inherit" and loads. A group-level value is refused with the same
+/// message by [`super::v8_group_error`].
+pub(super) fn per_key_image_generation(cfg: &super::Config) -> Result<()> {
+    let Some(families) = cfg.document.get("api-keys").and_then(Value::as_mapping) else {
+        return Ok(());
+    };
+    for (family, groups) in families {
+        let family = family.as_str().unwrap_or_default();
+        for (g, group) in groups.as_sequence().into_iter().flatten().enumerate() {
+            let keys = group.get("keys").and_then(Value::as_sequence).into_iter().flatten();
+            for (k, key) in keys.enumerate() {
+                if key.get("disable-image-generation").is_some_and(|v| !v.is_null()) {
+                    bail!(
+                        "api-keys.{family}[{g}].keys[{k}].disable-image-generation: {}",
+                        super::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// v8.0.35 `CatalogSources.Validate` (internal/registry/catalog_config.go): each model
 /// catalog source is empty, an absolute local path (`filepath.IsAbs`) or an http(s) URL
 /// with a host. Go walks a map, so with several invalid sources it names any one of
@@ -433,6 +461,56 @@ mod tests {
             "codex-api-key: [{api-key: k, base-url: https://x.test, models: [{name: a}]}]\n",
             "claude-api-key: [{api-key: k, base-url: https://x.test, models: [{name: a, alias: b, is-compat: true}]}]\n",
             "xai-api-key: [{api-key: k, models: [{name: a, alias: b, is-compat: true}]}]\n",
+        ] {
+            assert!(crate::config::Config::parse(yaml).is_ok(), "{yaml}");
+        }
+    }
+
+    /// #247: Go v8.1's per-credential `disable-image-generation` is refused wherever Go
+    /// accepts it (legacy key, v8 key, v8 Codex group), with every mode Go parses, at
+    /// load and on a Management API write. Null (Go's "inherit") loads, and so does the
+    /// global setting. Another family's key is refused too, as Go refuses it there.
+    #[test]
+    fn per_credential_image_generation_is_refused() {
+        let unsupported = crate::config::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED;
+        let mut refused = Vec::new();
+        for mode in ["true", "false", "chat", "passthrough", "' CHAT '"] {
+            refused.push((
+                format!(
+                    "codex-api-key: [{{api-key: k, base-url: https://x.test, disable-image-generation: {mode}}}]\n"
+                ),
+                "api-keys.codex[0].keys[0].disable-image-generation: ",
+            ));
+            refused.push((
+                format!(
+                    "config-version: 8\napi-keys:\n  codex:\n    - base-url: https://x.test\n      keys: [{{api-key: a}}, {{api-key: b, disable-image-generation: {mode}}}]\n"
+                ),
+                "api-keys.codex[0].keys[1].disable-image-generation: ",
+            ));
+            refused.push((
+                format!(
+                    "config-version: 8\napi-keys:\n  codex:\n    - base-url: https://x.test\n      disable-image-generation: {mode}\n      keys: [{{api-key: k}}]\n"
+                ),
+                "api-keys.codex[0].disable-image-generation: ",
+            ));
+        }
+        refused.push((
+            "xai-api-key: [{api-key: k, disable-image-generation: true}]\n".to_owned(),
+            "api-keys.xai[0].keys[0].disable-image-generation: ",
+        ));
+        for (yaml, path) in &refused {
+            let error = crate::config::Config::parse(yaml).expect_err(yaml).to_string();
+            assert_eq!(error, format!("{path}{unsupported}"), "{yaml}");
+            assert!(
+                crate::config::Config::parse_payload(yaml).is_err(),
+                "{yaml}: Management API writes too"
+            );
+        }
+        for yaml in [
+            "codex-api-key: [{api-key: k, base-url: https://x.test, disable-image-generation: null}]\n",
+            "config-version: 8\napi-keys:\n  codex:\n    - base-url: https://x.test\n      keys: [{api-key: k, disable-image-generation: ~}]\n",
+            "multimedia: {disable-image-generation: chat}\ncodex-api-key: [{api-key: k, base-url: https://x.test}]\n",
+            "disable-image-generation: true\ncodex-api-key: [{api-key: k, base-url: https://x.test}]\n",
         ] {
             assert!(crate::config::Config::parse(yaml).is_ok(), "{yaml}");
         }

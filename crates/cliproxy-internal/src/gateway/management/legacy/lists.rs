@@ -295,11 +295,33 @@ fn cloak_mode(o: &Map<String, Value>) -> Option<String> {
     Some(text(cloak, "mode"))
 }
 
+/// Go v8.1's PUT keeps a key's `disable-image-generation` (a44702ef); the typed entry
+/// here would drop it without a word, so a non-null value is refused (#247). The body is
+/// read by the same decoder as the PUT itself, with the field as a `json.RawMessage`, so
+/// the same names match (Go's case folding) and a wrapped `items` list counts.
+fn per_key_image_generation(family: &str, body: &[u8]) -> Result<(), Fail> {
+    const FIELD: &str = "disable-image-generation";
+    let shape = Shape {
+        elem: Some(Box::new(decode::record(vec![decode::field(FIELD, "raw", false, None)]))),
+        ..view::field(family).clone()
+    };
+    let list = decode::put_collection(&shape, body, true).unwrap_or_default();
+    let set = |e: &Map<String, Value>| e.get(FIELD).and_then(Value::as_str).is_some_and(|raw| raw != "null");
+    match entries(&list).iter().position(set) {
+        None => Ok(()),
+        Some(i) => Err(Fail::bad(format!(
+            "{family}[{i}].{FIELD}: {}",
+            crate::config::credentials::PER_CREDENTIAL_IMAGE_GENERATION_UNSUPPORTED
+        ))),
+    }
+}
+
 /// PUT: the replacement list (before the sanitizer), or Go's 400.
 fn put(family: &str, old: &Value, body: &[u8]) -> Result<Value, Fail> {
     let Some(list) = decode::put_collection(view::field(family), body, true) else {
         return Err(Fail::bad("invalid body"));
     };
+    per_key_image_generation(family, body)?;
     let nil = list.is_null();
     let mut list = entries(&list);
     let weight = |i: usize, e: &Map<String, Value>| check_weight(&format!("{family}[{i}].weight"), e.get("weight"));
