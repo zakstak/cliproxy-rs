@@ -1532,6 +1532,7 @@ async fn shutdown_orders_later_creates_at_the_writer_reservation() {
     use crate::runtime::in_flight::{Handle, InFlight};
     use futures_util::FutureExt;
 
+    #[derive(Clone)]
     struct StartDrain {
         drain: Arc<DrainAdmission>,
         activity: Handle,
@@ -1541,6 +1542,10 @@ async fn shutdown_orders_later_creates_at_the_writer_reservation() {
         fn response_body(&self, _: Format, _: &[u8]) {}
         fn response_line(&self, _: Format, _: &[u8]) {}
         fn request(&self, _: Format, _: &[u8]) {}
+
+        fn detach(&self) -> Option<Arc<dyn UsageObserver>> {
+            Some(Arc::new(self.clone()))
+        }
 
         fn successor(&self, request: Option<&[u8]>) -> Option<Arc<dyn UsageObserver>> {
             assert!(request.is_some(), "only the explicit create starts another response");
