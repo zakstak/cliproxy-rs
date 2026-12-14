@@ -1564,8 +1564,12 @@ async fn shutdown_orders_later_creates_at_the_writer_reservation() {
                 }
                 peer.write(&event("response.created", "r2")).await;
                 peer.write(&event("response.completed", "r2")).await;
+                peer.idle().await;
+            } else if let Ok(Some(Ok(AxMessage::Text(frame)))) =
+                tokio::time::timeout(Duration::from_secs(5), peer.socket.recv()).await
+            {
+                peer.error(format!("a create after the drain reached upstream: {frame}"));
             }
-            peer.idle().await;
         })
         .await;
         let drain = Arc::<DrainAdmission>::default();

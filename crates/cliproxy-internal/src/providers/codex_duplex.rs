@@ -1172,7 +1172,7 @@ impl Duplex {
         // before releasing the drain gate so the gateway cannot close this connection
         // while the admitted create is still being recorded or sent.
         let Some(reserved) = self.input.draining.admit(|| {
-            let reserved = self.writes.try_reserve();
+            let reserved = self.writes.clone().try_reserve_owned();
             if reserved.is_ok()
                 && let Some(activity) = &self.activity
             {
@@ -1186,8 +1186,8 @@ impl Duplex {
         let permit = match reserved {
             Ok(permit) => permit,
             // The writer reports its own error through its handle.
-            Err(mpsc::error::TrySendError::Closed(())) => return,
-            Err(mpsc::error::TrySendError::Full(())) => {
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => {
                 self.fail(local("websocket write queue is full"));
                 return;
             }
