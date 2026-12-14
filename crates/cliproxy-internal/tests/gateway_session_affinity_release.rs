@@ -401,6 +401,16 @@ async fn a_released_credential_frees_its_sessions_and_conversations() {
         "c",
         "another credential's conversation stays"
     );
+    // An `auth_index` the credential no longer has (a file replaced since the lookup)
+    // releases nothing.
+    assert_eq!(
+        server
+            .rt
+            .store()
+            .release_credential_affinity(&server.id("c"), "stale-index"),
+        None
+    );
+    assert_eq!(server.send(Who::Session(V)).await, "c", "kept");
     // By name (the credential ID), now with nothing bound.
     let (status, answer) = server.release(&format!("?name={}", server.id("b"))).await;
     assert_eq!(status, 200, "{answer}");

@@ -97,12 +97,16 @@ pub(crate) async fn release(State(state): State<Arc<Management>>, RawQuery(raw):
             let Some(c) = credential(&state, &auth_index, &name) else {
                 return fail(StatusCode::NOT_FOUND, "auth not found");
             };
+            let index = credentials::auth_index(&c);
             let release = if active {
-                store.release_credential_affinity(&c.id)
+                // The credential may have been replaced since the lookup.
+                match store.release_credential_affinity(&c.id, &index) {
+                    Some(release) => release,
+                    None => return fail(StatusCode::NOT_FOUND, "auth not found"),
+                }
             } else {
                 Release::default()
             };
-            let index = credentials::auth_index(&c);
             tracing::info!(
                 auth_index = %index,
                 removed = release.cache + release.lcp,

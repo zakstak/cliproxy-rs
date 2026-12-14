@@ -3536,12 +3536,24 @@ impl CredentialStore {
 
     /// Operator release of every affinity binding to credential `id` (#254, Go
     /// `InvalidateAuthSessionAffinity`): its session-cache and conversation-prefix
-    /// bindings. The credential stays selectable.
-    pub fn release_credential_affinity(&self, id: &str) -> crate::runtime::scheduler::Release {
-        self.scheduler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release_credential(id, Instant::now())
+    /// bindings. The credential stays selectable. `None` when `id` no longer has
+    /// `auth_index`: a file replaced since the operator's lookup keeps its bindings.
+    pub fn release_credential_affinity(
+        &self,
+        id: &str,
+        auth_index: &str,
+    ) -> Option<crate::runtime::scheduler::Release> {
+        let inner = self.read();
+        inner
+            .creds
+            .iter()
+            .any(|c| c.id == id && crate::config::credentials::auth_index(c) == auth_index)
+            .then(|| {
+                self.scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .release_credential(id, Instant::now())
+            })
     }
 
     /// Clears the cooldowns of one credential (Go `Manager.ResetQuota`); returns the
