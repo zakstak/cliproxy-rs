@@ -6,7 +6,27 @@
 //! Provider-specific normalization (line endings, stopping at `message_stop`) belongs in
 //! the executor, not here.
 
+use std::borrow::Cow;
+
 use bytes::{Bytes, BytesMut};
+
+/// The payload of one LF or CRLF SSE frame, borrowed for a single data line.
+/// Multiple data lines are joined with newlines.
+pub(crate) fn frame_data(frame: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let mut lines = frame
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| line.trim_ascii().strip_prefix(b"data:").map(<[u8]>::trim_ascii));
+    let first = lines.next()?;
+    let Some(second) = lines.next() else {
+        return Some(Cow::Borrowed(first));
+    };
+    let mut joined = [first, b"\n", second].concat();
+    for line in lines {
+        joined.push(b'\n');
+        joined.extend_from_slice(line);
+    }
+    Some(Cow::Owned(joined))
+}
 
 /// Largest single event accepted by default. Claude events are far smaller; this only
 /// stops a broken or hostile upstream from growing the buffer without bound.

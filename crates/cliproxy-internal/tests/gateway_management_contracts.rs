@@ -603,8 +603,10 @@ mod access {
                 ],
             ),
         ];
+        // Five wrong keys ban; the missing key between them does not count, where Go
+        // counts it (docs/DIFFERENCES-FROM-GO.md "Management ban counting").
         let mut banned_local = (0..5).map(|_| step(local, wrong(), 401)).collect::<Vec<_>>();
-        banned_local[2] = step(local, vec![], 401);
+        banned_local.insert(2, step(local, vec![], 401));
         banned_local.push(step(local, valid(), 403));
         banned_local.push(step("[::1]:2", valid(), 200));
         cases.push(("local_failures_are_counted_per_ip", seed(false), banned_local));
@@ -777,21 +779,17 @@ mod routes {
             let response = request.send().await.unwrap();
             assert_eq!(response.status().as_u16(), status, "{method} {path}");
             assert_eq!(response.headers().contains_key("x-cpa-version"), version, "{path}");
-            assert_eq!(response.headers()["access-control-allow-origin"], "*");
-            let methods = response.headers()["access-control-allow-methods"].to_str().unwrap();
-            for supported in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
-                assert!(methods.split(',').any(|v| v.trim() == supported));
-            }
-            let allowed = response.headers()["access-control-allow-headers"].to_str().unwrap();
+            // Go grants every response CORS. cliproxy-rs grants management routes none,
+            // and this keyless proxy none to a request without a loopback Origin, which
+            // is every step here (docs/DIFFERENCES-FROM-GO.md "CORS"). Keyed CORS is
+            // covered by tests/gateway_cors_preflight.rs.
             assert!(
-                allowed
-                    .split(',')
-                    .any(|v| v.trim().eq_ignore_ascii_case("Authorization"))
+                !response
+                    .headers()
+                    .keys()
+                    .any(|name| name.as_str().starts_with("access-control-")),
+                "{method} {path}"
             );
-            let exposed = response.headers()["access-control-expose-headers"].to_str().unwrap();
-            for required in ["x-cpa-version", "retry-after", "location"] {
-                assert!(exposed.split(',').any(|v| v.trim().eq_ignore_ascii_case(required)));
-            }
             if version {
                 assert_eq!(response.headers()["x-cpa-support-plugin"], "0");
                 assert!(response.headers().contains_key("x-cpa-commit"));

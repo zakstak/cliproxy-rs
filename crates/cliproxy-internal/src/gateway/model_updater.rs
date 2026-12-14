@@ -9,9 +9,13 @@
 //!
 //! A source is an absolute local path, an http(s) URL, empty for the router-for-me
 //! downloads, `embed` (the catalog built into the binary, published once) or `disabled`
-//! (no updates; the published catalog stays). Remote reads use Go's `http.DefaultClient`
-//! rules (environment proxy, Go's redirects) and are bounded to 30 seconds; Go sets no
-//! timeout.
+//! (no updates; the published catalog stays). Remote reads, the empty source included,
+//! go through the configured `proxy-url` (Go CLIProxyAPI `63b80cfd`, after v8.0.35):
+//! unset inherits the environment proxy, `direct` or `none` bypasses every proxy, and a
+//! value that is not a usable proxy URL fails the read without sending it directly. They
+//! follow Go's redirects and are bounded to 30 seconds per source. Local files,
+//! `embed` and `disabled` ignore the proxy. A config reload that changes the proxy of a
+//! remote source restarts its updater, as a source change does.
 //!
 //! The empty source of the Codex client catalog starts lazily outside Home mode: with the
 //! first Codex credential or the first request from a Codex client that needs the
@@ -35,6 +39,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::proxy::Proxy;
 use crate::runtime::Runtime;
 
 /// Go `modelsURLs`, tried in order.
@@ -78,7 +83,9 @@ pub(crate) struct Unavailable {
     source: String,
 }
 
-type Fetch = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Read, Unavailable>> + Send>> + Send + Sync>;
+/// Reads one source through one proxy ([`route`]).
+type Fetch =
+    Arc<dyn Fn(String, Proxy) -> Pin<Box<dyn Future<Output = Result<Read, Unavailable>> + Send>> + Send + Sync>;
 /// Installs a catalog and returns the providers whose models changed.
 type Publish = Box<dyn Fn(&[u8]) -> Result<Vec<String>, String> + Send + Sync>;
 type Validate = fn(&[u8]) -> Result<(), String>;
@@ -206,6 +213,8 @@ impl Lifetime {
 #[derive(Default)]
 struct State {
     source: String,
+    /// The proxy the current source is read through ([`route`]).
+    proxy: Proxy,
     generation: u64,
     /// The lifetime the current source runs under, and the token that stops it.
     run: Option<(u64, CancellationToken)>,
@@ -218,13 +227,14 @@ struct State {
     manual: Option<Manual>,
 }
 
-/// What an on-demand read reads, under which generation and lifetime: requests share a
-/// read only when all three match.
+/// What an on-demand read reads, through which proxy, under which generation, lifetime
+/// and config revision: requests share a read only when all of them match.
 #[derive(Clone, PartialEq, Eq)]
 struct ManualKey {
     generation: u64,
     lifetime: Option<u64>,
     source: String,
+    proxy: Proxy,
     revision: Option<crate::runtime::CatalogRevision>,
 }
 
@@ -279,19 +289,21 @@ impl Updater {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Go `catalogUpdater.configure`: nothing when `source` already runs under
-    /// `lifetime`; otherwise stops the old loop and starts one for `source` (none for
-    /// `disabled`, and none yet when `lazy`).
-    fn configure(self: &Arc<Self>, lifetime: &Lifetime, source: &str, lazy: bool) {
+    /// Go `catalogUpdater.configureWithProxy`: nothing when `source` already runs
+    /// through the same proxy ([`route`]) under `lifetime`; otherwise stops the old loop
+    /// and starts one for `source` (none for `disabled`, and none yet when `lazy`).
+    fn configure(self: &Arc<Self>, lifetime: &Lifetime, source: &str, proxy: &Proxy, lazy: bool) {
+        let proxy = route(source, proxy);
         let mut state = self.lock();
         if let Some((id, token)) = &state.run {
-            if state.source == source && *id == lifetime.id && !token.is_cancelled() {
+            if state.source == source && state.proxy == proxy && *id == lifetime.id && !token.is_cancelled() {
                 return;
             }
             token.cancel();
         }
         state.generation += 1;
         state.source = source.to_owned();
+        state.proxy = proxy.clone();
         let token = lifetime.token.child_token();
         state.run = Some((lifetime.id, token.clone()));
         let pending = lazy && source != DISABLED;
@@ -299,7 +311,7 @@ impl Updater {
         if source == DISABLED || pending {
             return;
         }
-        self.spawn(token, source.to_owned(), state.generation);
+        self.spawn(token, source.to_owned(), proxy, state.generation);
     }
 
     /// Starts a source [`Updater::configure`] left waiting. Cost when none waits: one
@@ -313,15 +325,20 @@ impl Updater {
             return;
         }
         if let Some((_, token)) = &state.run {
-            self.spawn(token.clone(), state.source.clone(), state.generation);
+            self.spawn(
+                token.clone(),
+                state.source.clone(),
+                state.proxy.clone(),
+                state.generation,
+            );
         }
     }
 
-    fn spawn(self: &Arc<Self>, token: CancellationToken, source: String, generation: u64) {
+    fn spawn(self: &Arc<Self>, token: CancellationToken, source: String, proxy: Proxy, generation: u64) {
         let this = self.clone();
         tokio::spawn(async move {
             let run = async {
-                this.refresh(&token, &source, generation).await;
+                this.refresh(&token, &source, &proxy, generation).await;
                 if source == EMBED {
                     return;
                 }
@@ -329,7 +346,7 @@ impl Updater {
                 let mut ticker = tokio::time::interval_at(start, REFRESH_INTERVAL);
                 loop {
                     ticker.tick().await;
-                    this.refresh(&token, &source, generation).await;
+                    this.refresh(&token, &source, &proxy, generation).await;
                 }
             };
             token.run_until_cancelled(run).await;
@@ -372,9 +389,9 @@ impl Updater {
     }
 
     /// Go `catalogUpdater.refresh`: publishes only while `generation` is current.
-    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) {
+    async fn refresh(&self, token: &CancellationToken, source: &str, proxy: &Proxy, generation: u64) {
         let seq = self.begin();
-        let read = match (self.fetch)(source.to_owned()).await {
+        let read = match (self.fetch)(source.to_owned(), proxy.clone()).await {
             Ok(read) => read,
             Err(_) => {
                 if !token.is_cancelled() {
@@ -390,15 +407,17 @@ impl Updater {
         }
     }
 
-    /// Go `catalogUpdater.refreshOnDemand`: one read of the current source, joined with
-    /// an on-demand read of the same source already in flight. Under `lifetime`'s
-    /// running loop the configured source is read and fenced by that loop; otherwise
-    /// (no loop for this lifetime yet) `fallback`, the source the current config
-    /// resolves to. `None` is a runtime whose updaters were never started.
+    /// Go `catalogUpdater.refreshOnDemandWithProxy`: one read of the current source,
+    /// joined with an on-demand read of the same source through the same proxy already in
+    /// flight. Under `lifetime`'s running loop the configured source is read through its
+    /// proxy and fenced by that loop; otherwise (no loop for this lifetime yet)
+    /// `fallback` through `fallback_proxy`, what the current config resolves to. `None`
+    /// is a runtime whose updaters were never started.
     async fn refresh_now(
         self: &Arc<Self>,
         lifetime: Option<&Lifetime>,
         fallback: &str,
+        fallback_proxy: &Proxy,
         revision: Option<crate::runtime::CatalogRevision>,
     ) -> Status {
         let (display, mut done) = {
@@ -410,13 +429,14 @@ impl Updater {
                 _ => None,
             };
             let revision = if running.is_none() { revision } else { None };
-            let (source, token) = match (running, lifetime) {
-                (Some(token), _) => (state.source.clone(), token),
+            let fallback_route = || (fallback.to_owned(), route(fallback, fallback_proxy));
+            let ((source, proxy), token) = match (running, lifetime) {
+                (Some(token), _) => ((state.source.clone(), state.proxy.clone()), token),
                 (None, Some(lifetime)) if lifetime.token.is_cancelled() => {
                     return Status::failed(self.display(fallback), STOPPED);
                 }
-                (None, Some(lifetime)) => (fallback.to_owned(), lifetime.token.child_token()),
-                (None, None) => (fallback.to_owned(), CancellationToken::new()),
+                (None, Some(lifetime)) => (fallback_route(), lifetime.token.child_token()),
+                (None, None) => (fallback_route(), CancellationToken::new()),
             };
             if source == DISABLED || source == EMBED {
                 return Status {
@@ -429,6 +449,7 @@ impl Updater {
                 generation: state.generation,
                 lifetime: lifetime.map(|l| l.id),
                 source,
+                proxy,
                 revision,
             };
             let joined = state.manual.as_ref().filter(|m| m.key == key).map(|m| m.done.clone());
@@ -485,7 +506,7 @@ impl Updater {
         let read = token
             .run_until_cancelled(tokio::time::timeout(
                 REFRESH_NOW_TIMEOUT,
-                (self.fetch)(key.source.clone()),
+                (self.fetch)(key.source.clone(), key.proxy.clone()),
             ))
             .await;
         let stale = || {
@@ -538,6 +559,9 @@ impl Updater {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadError {
     File,
+    /// The configured proxy is not a usable proxy URL, or no client could be built for
+    /// it. Go `63b80cfd` fails the read too, rather than sending it without the proxy.
+    Proxy,
     Request,
     /// A source Go reads that would not go out as Go sends it
     /// ([`crate::providers::proxy::go_target`]).
@@ -556,10 +580,47 @@ fn go_target_of(source: &str) -> Option<axum::http::Uri> {
     crate::providers::proxy::go_target(&url)
 }
 
+/// Whether reading `source` goes over the network: neither a local path nor `embed` or
+/// `disabled` (Go `isRemoteCatalogSource`). The empty source reads the defaults.
+fn is_remote(source: &str) -> bool {
+    source != EMBED && source != DISABLED && !crate::config::go_is_abs(source)
+}
+
+/// The proxy a read of `source` goes through: `proxy` for a remote source, none for any
+/// other, so that a proxy change neither restarts nor separates reads that never use it.
+fn route(source: &str, proxy: &Proxy) -> Proxy {
+    if is_remote(source) {
+        proxy.clone()
+    } else {
+        Proxy::Inherit
+    }
+}
+
+/// The proxy catalog reads use: the configured `proxy-url` (`requests.proxy-url`), as
+/// for every upstream request without a credential (Go `63b80cfd` passes `cfg.ProxyURL`).
+fn configured_proxy(config: &crate::config::Config) -> Proxy {
+    Proxy::parse(&Proxy::global_url(config))
+}
+
+/// Go `catalogHTTPClient`: the client for a remote read through `proxy`. Unset inherits
+/// the environment proxy (Go's default transport), `direct` bypasses every proxy, and an
+/// unusable proxy is refused, never replaced by a direct connection. Redirects are
+/// followed by [`crate::providers::proxy::request`] through the same client, so every
+/// hop goes through the same proxy.
+fn client_for(proxy: &Proxy) -> Result<wreq::Client, ReadError> {
+    if *proxy == Proxy::Invalid {
+        return Err(ReadError::Proxy);
+    }
+    proxy
+        .apply(wreq::Client::builder().redirect(wreq::redirect::Policy::none()), true)
+        .and_then(wreq::ClientBuilder::build)
+        .map_err(|_| ReadError::Proxy)
+}
+
 /// Go `readCatalogSource`: an absolute path is read from disk, anything else is fetched
-/// with Go's request target (`URL.RequestURI`) and must answer 200. Either is capped at
-/// 8 MiB.
-async fn read_source(source: &str) -> Result<Vec<u8>, ReadError> {
+/// through `proxy` ([`client_for`]) with Go's request target (`URL.RequestURI`) within
+/// `timeout` and must answer 200. Either is capped at 8 MiB.
+async fn read_source(source: &str, proxy: &Proxy, timeout: Duration) -> Result<Vec<u8>, ReadError> {
     let data = if crate::config::go_is_abs(source) {
         use tokio::io::AsyncReadExt;
         let file = tokio::fs::File::open(source).await.map_err(|_| ReadError::File)?;
@@ -574,11 +635,11 @@ async fn read_source(source: &str) -> Result<Vec<u8>, ReadError> {
             return Err(ReadError::Rewritten);
         }
         // A client per read: reads are hours apart and the client is tied to no runtime.
-        let client = crate::providers::proxy::default_client();
+        let client = client_for(proxy)?;
         let mut headers = crate::providers::proxy::GoHeaders::new();
         headers.exact_target();
         let response =
-            crate::providers::proxy::request(&client, wreq::Method::GET, source, headers, None, Some(FETCH_TIMEOUT))
+            crate::providers::proxy::request(&client, wreq::Method::GET, source, headers, None, Some(timeout))
                 .await
                 .map_err(|_| ReadError::Request)?;
         if response.status != 200 {
@@ -596,12 +657,13 @@ async fn read_source(source: &str) -> Result<Vec<u8>, ReadError> {
 }
 
 /// Go `catalogFetcher`: `embed` is the built-in catalog, the empty source tries
-/// `defaults` in order, and any other source is the only one tried. A candidate must
-/// pass `validate`. Go `catalogFetcherWithSource` (`10417e5b`) also names the candidate
-/// that served the catalog, or the first one tried.
-fn fetcher(embedded: &'static [u8], defaults: Vec<String>, validate: Validate) -> Fetch {
+/// `defaults` in order, and any other source is the only one tried. Each remote
+/// candidate is read through the given proxy within `timeout`, so a stalled mirror fails
+/// over to the next. A candidate must pass `validate`. Go `catalogFetcherWithSource`
+/// (`10417e5b`) also names the candidate that served the catalog, or the first one tried.
+fn fetcher(embedded: &'static [u8], defaults: Vec<String>, validate: Validate, timeout: Duration) -> Fetch {
     let defaults: Arc<[String]> = defaults.into();
-    Arc::new(move |source: String| {
+    Arc::new(move |source: String, proxy: Proxy| {
         let defaults = defaults.clone();
         Box::pin(async move {
             if source == EMBED {
@@ -616,7 +678,7 @@ fn fetcher(embedded: &'static [u8], defaults: Vec<String>, validate: Validate) -
                 vec![source]
             };
             for candidate in &candidates {
-                let read = read_source(candidate).await;
+                let read = read_source(candidate, &proxy, timeout).await;
                 match read.and_then(|data| validate(&data).map(|()| data).map_err(|_| ReadError::Invalid)) {
                     Ok(data) => {
                         return Ok(Read {
@@ -638,10 +700,13 @@ fn owned(urls: &[&str]) -> Vec<String> {
     urls.iter().map(|u| (*u).to_owned()).collect()
 }
 
-fn general_fetcher(defaults: Vec<String>) -> Fetch {
-    fetcher(crate::catalog::MODELS_JSON.as_bytes(), defaults, |data| {
-        crate::catalog::validate_catalog_json(&String::from_utf8_lossy(data))
-    })
+fn general_fetcher(defaults: Vec<String>, timeout: Duration) -> Fetch {
+    fetcher(
+        crate::catalog::MODELS_JSON.as_bytes(),
+        defaults,
+        |data| crate::catalog::validate_catalog_json(&String::from_utf8_lossy(data)),
+        timeout,
+    )
 }
 
 /// Go `publishCatalogBytes`: a changed section rebuilds the registries that use it
@@ -655,7 +720,7 @@ fn publish_general(data: &[u8]) -> Result<Vec<String>, String> {
 static CATALOGS: LazyLock<[Arc<Updater>; 2]> = LazyLock::new(|| {
     [
         Updater::with_default(
-            general_fetcher(owned(&MODELS_URLS)),
+            general_fetcher(owned(&MODELS_URLS), FETCH_TIMEOUT),
             Box::new(publish_general),
             MODELS_URLS[0],
         ),
@@ -664,6 +729,7 @@ static CATALOGS: LazyLock<[Arc<Updater>; 2]> = LazyLock::new(|| {
                 crate::protocol::codex_client::CLIENT_MODELS_JSON.as_bytes(),
                 owned(&CODEX_URLS),
                 crate::protocol::codex_catalog::validate,
+                FETCH_TIMEOUT,
             ),
             // Go reports no changed provider for the Codex client catalog.
             Box::new(|data| crate::protocol::codex_catalog::load(data).map(|_| Vec::new())),
@@ -692,16 +758,23 @@ struct Policy {
     deny_default: bool,
 }
 
-/// Go `configureCatalogs` for sources the config load already validated. At startup the
-/// empty Codex source waits outside Home mode.
-fn configure(updaters: &[Arc<Updater>; 2], lifetime: &Lifetime, sources: &[String; 2], policy: Policy, startup: bool) {
+/// Go `configureCatalogs` for sources the config load already validated, read through
+/// `proxy`. At startup the empty Codex source waits outside Home mode.
+fn configure(
+    updaters: &[Arc<Updater>; 2],
+    lifetime: &Lifetime,
+    sources: &[String; 2],
+    proxy: &Proxy,
+    policy: Policy,
+    startup: bool,
+) {
     // Go `UpdateModelCatalogSources`: nothing after shutdown.
     if lifetime.token.is_cancelled() {
         return;
     }
     for (index, (updater, source)) in updaters.iter().zip(resolve(sources, policy)).enumerate() {
         let lazy = startup && !policy.home && index > 0 && source.is_empty();
-        updater.configure(lifetime, &source, lazy);
+        updater.configure(lifetime, &source, proxy, lazy);
     }
 }
 
@@ -717,17 +790,19 @@ fn resolve(sources: &[String; 2], policy: Policy) -> [String; 2] {
     })
 }
 
-/// Go `RefreshModelCatalogsWithPolicy` for both updaters at once: reads each current
-/// source once and publishes it as the periodic read would ([`Updater::refresh_now`]).
-/// Under a started runtime the running loops' sources are read; a runtime whose updaters
-/// were never started reads the sources its current config resolves to under its
-/// `--local-model` and test policy, as Go falls back to the handler's config (Home mode
+/// Go `RefreshModelCatalogsWithPolicyAndProxy` for both updaters at once: reads each
+/// current source once and publishes it as the periodic read would
+/// ([`Updater::refresh_now`]). Under a started runtime the running loops' sources are
+/// read through their proxy; a runtime whose updaters were never started reads the
+/// sources its current config resolves to under its `--local-model` and test policy,
+/// through the config's `proxy-url`, as Go falls back to the handler's config (Home mode
 /// is only known once started).
 pub async fn refresh_now(rt: &Runtime) -> Report {
-    let (started, sources, revision) = rt.with_catalogs(|session, config, revision| {
+    let (started, sources, proxy, revision) = rt.with_catalogs(|session, config, revision| {
         (
             session.map(|s| (s.lifetime.clone(), s.policy)),
             config.catalog_sources(),
+            configured_proxy(config),
             revision,
         )
     });
@@ -744,8 +819,8 @@ pub async fn refresh_now(rt: &Runtime) -> Report {
     };
     let [catalog, codex] = resolve(&sources, policy);
     let (catalog, codex_catalog) = tokio::join!(
-        CATALOGS[0].refresh_now(lifetime.as_ref(), &catalog, Some(revision.clone())),
-        CATALOGS[1].refresh_now(lifetime.as_ref(), &codex, Some(revision)),
+        CATALOGS[0].refresh_now(lifetime.as_ref(), &catalog, &proxy, Some(revision.clone())),
+        CATALOGS[1].refresh_now(lifetime.as_ref(), &codex, &proxy, Some(revision)),
     );
     Report { catalog, codex_catalog }
 }
@@ -771,6 +846,7 @@ impl Session {
             &CATALOGS,
             &self.lifetime,
             &config.catalog_sources(),
+            &configured_proxy(config),
             self.policy,
             startup,
         );
@@ -845,9 +921,10 @@ fn test_runtime(rt: &Runtime) -> bool {
 }
 
 /// One models.json refresh from the first of `urls` that serves a valid catalog (the
-/// empty source's reader with other defaults). For tests against local mocks.
+/// empty source's reader with other defaults), without a configured proxy. For tests
+/// against local mocks.
 pub async fn refresh(urls: &[String]) {
-    match general_fetcher(urls.to_vec())(String::new()).await {
+    match general_fetcher(urls.to_vec(), FETCH_TIMEOUT)(String::new(), Proxy::Inherit).await {
         Ok(read) => {
             if publish_general(&read.data).is_err() {
                 tracing::warn!("{REJECTED}");
@@ -879,7 +956,7 @@ mod tests {
     /// the returned channel.
     fn echo() -> (Arc<Updater>, UnboundedReceiver<String>) {
         let (tx, rx) = unbounded_channel();
-        let fetch: Fetch = Arc::new(|source: String| Box::pin(async move { Ok(read(source)) }));
+        let fetch: Fetch = Arc::new(|source: String, _: Proxy| Box::pin(async move { Ok(read(source)) }));
         let publish: Publish = Box::new(move |data| {
             tx.send(String::from_utf8_lossy(data).into_owned()).unwrap();
             Ok(Vec::new())
@@ -945,7 +1022,7 @@ mod tests {
         let started_tx = Mutex::new(Some(started_tx));
         let release = Arc::new(tokio::sync::Notify::new());
         let held = release.clone();
-        let fetch: Fetch = Arc::new(move |source: String| {
+        let fetch: Fetch = Arc::new(move |source: String, _: Proxy| {
             let started = (source == "old").then(|| started_tx.lock().unwrap().take()).flatten();
             let release = held.clone();
             Box::pin(async move {
@@ -968,15 +1045,15 @@ mod tests {
         let lifetime = Lifetime::new();
         let old = {
             let (u, token) = (u.clone(), lifetime.token.clone());
-            tokio::spawn(async move { u.refresh(&token, "old", 1).await })
+            tokio::spawn(async move { u.refresh(&token, "old", &Proxy::Inherit, 1).await })
         };
         started_rx.await.unwrap();
-        u.configure(&lifetime, "new", false);
+        u.configure(&lifetime, "new", &Proxy::Inherit, false);
         assert_eq!(next(&mut published).await, "new");
         release.notify_one();
         old.await.unwrap();
         assert!(published.try_recv().is_err(), "stale publication");
-        u.configure(&lifetime, "new", false);
+        u.configure(&lifetime, "new", &Proxy::Inherit, false);
         assert_eq!(generation(&u), 2, "unchanged source restarted");
     }
 
@@ -998,20 +1075,20 @@ mod tests {
             )
         };
         let token = CancellationToken::new();
-        let unavailable: Fetch = Arc::new(|_| Box::pin(async { Err(Unavailable { source: String::new() }) }));
-        keep(unavailable, true).refresh(&token, "", 0).await;
-        let invalid: Fetch = Arc::new(|_| Box::pin(async { Ok(read("invalid".into())) }));
-        keep(invalid, false).refresh(&token, "", 0).await;
+        let unavailable: Fetch = Arc::new(|_, _| Box::pin(async { Err(Unavailable { source: String::new() }) }));
+        keep(unavailable, true).refresh(&token, "", &Proxy::Inherit, 0).await;
+        let invalid: Fetch = Arc::new(|_, _| Box::pin(async { Ok(read("invalid".into())) }));
+        keep(invalid, false).refresh(&token, "", &Proxy::Inherit, 0).await;
         assert_eq!(*last.lock().unwrap(), "last valid");
 
         let reads = Arc::new(AtomicU64::new(0));
         let counted = reads.clone();
-        let fetch: Fetch = Arc::new(move |_| {
+        let fetch: Fetch = Arc::new(move |_, _| {
             counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(read(String::new())) })
         });
         let u = keep(fetch, true);
-        u.configure(&Lifetime::new(), DISABLED, false);
+        u.configure(&Lifetime::new(), DISABLED, &Proxy::Inherit, false);
         u.wake();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!((source(&u), reads.load(Ordering::SeqCst)), (DISABLED.to_owned(), 0));
@@ -1024,10 +1101,13 @@ mod tests {
     #[tokio::test]
     async fn unavailable_discovery_keeps_the_embedded_k1_catalog() {
         // Port 1 on loopback refuses connections; nothing leaves the host.
-        let fetch = general_fetcher(vec![
-            "http://127.0.0.1:1/models.json".to_owned(),
-            "http://127.0.0.1:1/fallback/models.json".to_owned(),
-        ]);
+        let fetch = general_fetcher(
+            vec![
+                "http://127.0.0.1:1/models.json".to_owned(),
+                "http://127.0.0.1:1/fallback/models.json".to_owned(),
+            ],
+            FETCH_TIMEOUT,
+        );
         let published = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let sink = published.clone();
         let u = Updater::new(
@@ -1037,11 +1117,17 @@ mod tests {
                 Ok(Vec::new())
             }),
         );
-        assert!(fetch(String::new()).await.is_err(), "a refused default source was read");
-        u.refresh(&CancellationToken::new(), "", 0).await;
+        assert!(
+            fetch(String::new(), Proxy::Inherit).await.is_err(),
+            "a refused default source was read"
+        );
+        u.refresh(&CancellationToken::new(), "", &Proxy::Inherit, 0).await;
         assert!(published.lock().unwrap().is_empty(), "an unavailable source published");
 
-        let embedded = fetch(EMBED.to_owned()).await.expect("embed always reads").data;
+        let embedded = fetch(EMBED.to_owned(), Proxy::Inherit)
+            .await
+            .expect("embed always reads")
+            .data;
         let catalog = crate::catalog::Catalog::parse(std::str::from_utf8(&embedded).unwrap()).unwrap();
         let ids = |channel: &str| {
             catalog
@@ -1118,7 +1204,8 @@ mod tests {
             let path = dir.join(format!("{name}.json"));
             std::fs::write(&path, data).unwrap();
             let path = path.to_str().unwrap().to_owned();
-            let fetch = fetcher(data, vec![format!("{base}/official")], validate);
+            let fetch = fetcher(data, vec![format!("{base}/official")], validate, FETCH_TIMEOUT);
+            let fetch = move |source: String| fetch(source, Proxy::Inherit);
             for source in [EMBED.to_owned(), format!("{base}/custom"), path.clone()] {
                 assert_eq!(
                     fetch(source.clone()).await.map(|r| r.data).as_deref(),
@@ -1197,7 +1284,9 @@ mod tests {
             crate::protocol::codex_client::CLIENT_MODELS_JSON.as_bytes(),
             Vec::new(),
             crate::protocol::codex_catalog::validate,
+            FETCH_TIMEOUT,
         );
+        let fetch = move |source: String| fetch(source, Proxy::Inherit);
         for path in [
             "/a/../catalog.json",
             "/my catalogs/../catalog.json",
@@ -1221,7 +1310,11 @@ mod tests {
             "http://127.0.0.1:080/catalog.json",
             "https://127.0.0.1:443/catalog.json",
         ] {
-            assert_eq!(read_source(source).await, Err(ReadError::Rewritten), "{source}");
+            assert_eq!(
+                read_source(source, &Proxy::Inherit, FETCH_TIMEOUT).await,
+                Err(ReadError::Rewritten),
+                "{source}"
+            );
         }
         // http.NewRequest drops the first hop's empty port, so Go's Host header has none
         // either: the source is accepted. Not sent: port 80 belongs to no test.
@@ -1249,6 +1342,263 @@ mod tests {
         );
     }
 
+    /// A local forward proxy for the catalog tests: it records each request target (the
+    /// absolute URL a client sends a proxy) and answers it itself, so the synthetic
+    /// `.invalid` hosts are never resolved or dialled. `/redirect` sends the client to a
+    /// second synthetic host, `/stall-headers` never answers and `/stall-body` sends its
+    /// headers and one byte, then nothing more.
+    async fn catalog_proxy() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use futures_util::StreamExt;
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let target = request.uri().to_string();
+            record.lock().unwrap().push(target.clone());
+            async move {
+                use axum::response::IntoResponse;
+                let path = target.parse::<axum::http::Uri>().unwrap().path().to_owned();
+                match path.as_str() {
+                    "/redirect" => (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "http://mirror.catalog.invalid/codex.json")],
+                    )
+                        .into_response(),
+                    "/stall-headers" => std::future::pending().await,
+                    "/stall-body" => {
+                        let first = futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{"))
+                        });
+                        let body = first.chain(futures_util::stream::pending());
+                        axum::body::Body::from_stream(body).into_response()
+                    }
+                    _ => crate::protocol::codex_client::CLIENT_MODELS_JSON.into_response(),
+                }
+            }
+        });
+        (serve(app).await, seen)
+    }
+
+    /// A loopback catalog server that counts the requests reaching it directly.
+    async fn direct_catalog() -> (std::net::SocketAddr, Arc<AtomicU64>) {
+        let hits = Arc::new(AtomicU64::new(0));
+        let counted = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { crate::protocol::codex_client::CLIENT_MODELS_JSON }
+        });
+        (serve(app).await, hits)
+    }
+
+    /// Issue #253 (Go CLIProxyAPI `63b80cfd`): a remote catalog read, every redirect hop
+    /// included, goes through the configured proxy, a loopback source too; `direct`
+    /// connects to the source itself; an unusable proxy fails the read without sending
+    /// it anywhere; local files and `embed` ignore the proxy.
+    #[tokio::test]
+    async fn remote_reads_follow_the_configured_proxy() {
+        let (proxy_addr, seen) = catalog_proxy().await;
+        let (direct_addr, direct_hits) = direct_catalog().await;
+        let proxy = Proxy::parse(&format!("http://{proxy_addr}"));
+        assert!(matches!(proxy, Proxy::Url(_)));
+        let data = crate::protocol::codex_client::CLIENT_MODELS_JSON.as_bytes();
+        let fetch = fetcher(
+            data,
+            Vec::new(),
+            crate::protocol::codex_catalog::validate,
+            FETCH_TIMEOUT,
+        );
+
+        for source in [
+            "http://catalog.invalid/codex.json".to_owned(),
+            format!("http://{direct_addr}/codex.json"),
+            "http://catalog.invalid/redirect".to_owned(),
+        ] {
+            let read = fetch(source.clone(), proxy.clone()).await.expect(&source);
+            assert_eq!((read.data.as_slice(), read.source.as_str()), (data, source.as_str()));
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "http://catalog.invalid/codex.json".to_owned(),
+                format!("http://{direct_addr}/codex.json"),
+                "http://catalog.invalid/redirect".to_owned(),
+                "http://mirror.catalog.invalid/codex.json".to_owned(),
+            ]
+        );
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "a proxied read went direct");
+
+        // `direct` and `none` bypass the proxy.
+        for setting in ["direct", "NONE"] {
+            let read = fetch(format!("http://{direct_addr}/codex.json"), Proxy::parse(setting)).await;
+            assert_eq!(read.map(|r| r.data).as_deref(), Ok(data), "{setting}");
+        }
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(seen.lock().unwrap().len(), 4, "a direct read used the proxy");
+
+        // An unusable proxy: no request at all, and nothing of the setting in the result.
+        for setting in ["ftp://user:secret@127.0.0.1:21", "http://", "127.0.0.1:3128"] {
+            let invalid = Proxy::parse(setting);
+            assert_eq!(invalid, Proxy::Invalid, "{setting}");
+            let source = format!("http://{direct_addr}/codex.json");
+            assert_eq!(
+                read_source(&source, &invalid, FETCH_TIMEOUT).await,
+                Err(ReadError::Proxy)
+            );
+            assert_eq!(
+                fetch(source.clone(), invalid.clone()).await,
+                Err(Unavailable { source })
+            );
+        }
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2, "an unusable proxy went direct");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+
+        // Local sources never use the proxy, usable or not.
+        let dir = std::env::temp_dir().join(format!("cpa-catalog-proxy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("codex.json");
+        std::fs::write(&path, data).unwrap();
+        for proxy in [Proxy::Invalid, proxy.clone()] {
+            for source in [path.to_str().unwrap().to_owned(), EMBED.to_owned()] {
+                let read = fetch(source.clone(), proxy.clone()).await;
+                assert_eq!(read.map(|r| r.data).as_deref(), Ok(data), "{source} {proxy:?}");
+            }
+        }
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The default mirrors are read through the configured proxy in order, each within
+    /// its own bound: a mirror that never answers and one whose body stalls fail over to
+    /// the next. An unusable proxy fails every mirror without a request.
+    #[tokio::test]
+    async fn default_mirrors_fail_over_through_the_proxy_within_the_read_bound() {
+        let (proxy_addr, seen) = catalog_proxy().await;
+        let proxy = Proxy::parse(&format!("http://{proxy_addr}"));
+        let mirrors = [
+            "http://stalled.catalog.invalid/stall-headers",
+            "http://slow.catalog.invalid/stall-body",
+            "http://mirror.catalog.invalid/codex.json",
+        ];
+        let data = crate::protocol::codex_client::CLIENT_MODELS_JSON.as_bytes();
+        let fetch = fetcher(
+            data,
+            owned(&mirrors),
+            crate::protocol::codex_catalog::validate,
+            Duration::from_millis(300),
+        );
+        // The bound under test is the 300 ms per mirror; 10 seconds only stops a broken
+        // test from hanging.
+        let read = tokio::time::timeout(Duration::from_secs(10), fetch(String::new(), proxy))
+            .await
+            .expect("a stalled mirror held the read")
+            .expect("the last mirror serves the catalog");
+        assert_eq!((read.data.as_slice(), read.source.as_str()), (data, mirrors[2]));
+        assert_eq!(*seen.lock().unwrap(), mirrors);
+
+        assert_eq!(
+            fetch(String::new(), Proxy::Invalid).await,
+            Err(Unavailable {
+                source: mirrors[0].to_owned()
+            })
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// An updater keys its loop on the source and, for a remote source, the proxy: a
+    /// proxy change restarts a remote source's loop at once and leaves a local one alone.
+    /// On-demand reads use the running loop's proxy, or the fallback's for a runtime
+    /// whose loop is not running, and share a read only through the same proxy.
+    #[tokio::test]
+    async fn proxy_changes_restart_remote_sources_and_key_on_demand_reads() {
+        use futures_util::poll;
+        let (tx, mut rx) = unbounded_channel::<(String, Proxy)>();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = hold.clone();
+        let fetch: Fetch = Arc::new(move |source: String, proxy: Proxy| {
+            tx.send((source.clone(), proxy)).unwrap();
+            let gate = gate.clone();
+            Box::pin(async move {
+                if source == "https://held.example/catalog.json" {
+                    gate.acquire().await.unwrap().forget();
+                }
+                Ok(read(source))
+            })
+        });
+        let (u, _published) = recording(fetch);
+        let (a, b) = (
+            Proxy::Url("http://a.invalid:1".into()),
+            Proxy::Url("http://b.invalid:1".into()),
+        );
+        let url = "https://catalog.example/models.json";
+        let lifetime = Lifetime::new();
+        let mut reads = async || {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("no read started")
+                .unwrap()
+        };
+
+        u.configure(&lifetime, url, &a, false);
+        assert_eq!(reads().await, (url.to_owned(), a.clone()));
+        let running = generation(&u);
+        u.configure(&lifetime, url, &a, false);
+        assert_eq!(generation(&u), running, "the same proxy restarted the loop");
+        u.configure(&lifetime, url, &b, false);
+        assert_eq!(reads().await, (url.to_owned(), b.clone()));
+        assert_eq!(generation(&u), running + 1);
+        // The empty source reads the default mirrors, which are remote too.
+        u.configure(&lifetime, "", &a, false);
+        assert_eq!(reads().await, (String::new(), a.clone()));
+
+        // On demand: the running loop's proxy, not the fallback's.
+        assert_eq!(
+            u.refresh_now(Some(&lifetime), url, &b, None).await,
+            refreshed("", &["claude"])
+        );
+        assert_eq!(reads().await, (String::new(), a.clone()));
+        // No running loop for this lifetime: the fallback and its proxy.
+        let other = Lifetime::new();
+        assert_eq!(
+            u.refresh_now(Some(&other), url, &b, None).await,
+            refreshed(url, &["claude"])
+        );
+        assert_eq!(reads().await, (url.to_owned(), b.clone()));
+
+        // Local sources: read without a proxy, and a proxy change restarts nothing.
+        let path = "/catalogs/models.json";
+        u.configure(&lifetime, path, &a, false);
+        assert_eq!(reads().await, (path.to_owned(), Proxy::Inherit));
+        let local = generation(&u);
+        u.configure(&lifetime, path, &Proxy::Invalid, false);
+        u.configure(&lifetime, path, &Proxy::Direct, false);
+        assert_eq!(generation(&u), local, "a proxy change restarted a local source");
+        assert_eq!(
+            u.refresh_now(None, path, &Proxy::Invalid, None).await,
+            refreshed(path, &["claude"])
+        );
+        assert_eq!(reads().await, (path.to_owned(), Proxy::Inherit));
+
+        // Concurrent on-demand reads of one source share a read only through one proxy.
+        let held = "https://held.example/catalog.json";
+        let mut first = Box::pin(u.refresh_now(None, held, &a, None));
+        let mut joined = Box::pin(u.refresh_now(None, held, &a, None));
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(joined.as_mut()).is_pending());
+        assert_eq!(reads().await, (held.to_owned(), a.clone()));
+        let mut separate = Box::pin(u.refresh_now(None, held, &b, None));
+        assert!(poll!(separate.as_mut()).is_pending());
+        assert_eq!(reads().await, (held.to_owned(), b.clone()));
+        hold.add_permits(2);
+        let ok = refreshed(held, &["claude"]);
+        let (first, joined, separate) = tokio::join!(first, joined, separate);
+        assert_eq!(first, ok);
+        assert_eq!(joined, ok);
+        // A read through `b` started later and published first, or the other way around;
+        // either way both reads succeeded.
+        assert!(matches!(separate.outcome, Outcome::Refreshed { .. }), "{separate:?}");
+        assert!(rx.try_recv().is_err(), "a joined request read again");
+    }
+
     /// Go TestCatalogPolicyHotReload, then the lazy default: at startup outside Home the
     /// empty Codex source waits for a wake, and a reload that changes it starts it at once.
     #[tokio::test]
@@ -1264,23 +1614,45 @@ mod tests {
         };
         let lifetime = Lifetime::new();
         let (url, codex_url) = ("https://example.com/general", "https://example.com/codex");
-        configure(&updaters, &lifetime, &sources(url, ""), policy(true, false), true);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources(url, ""),
+            &Proxy::Inherit,
+            policy(true, false),
+            true,
+        );
         assert_eq!(next(&mut general_rx).await, url);
         assert_eq!(next(&mut codex_rx).await, EMBED);
         configure(
             &updaters,
             &lifetime,
             &sources("", codex_url),
+            &Proxy::Inherit,
             policy(true, false),
             false,
         );
         assert_eq!(next(&mut general_rx).await, EMBED);
         assert_eq!(next(&mut codex_rx).await, codex_url);
         let ignored = "https://example.com/ignored";
-        configure(&updaters, &lifetime, &sources(ignored, ""), policy(true, true), false);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources(ignored, ""),
+            &Proxy::Inherit,
+            policy(true, true),
+            false,
+        );
         assert_eq!(next(&mut codex_rx).await, EMBED);
         assert_eq!(source(&general), DISABLED);
-        configure(&updaters, &lifetime, &sources("", ""), policy(true, false), false);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources("", ""),
+            &Proxy::Inherit,
+            policy(true, false),
+            false,
+        );
         assert_eq!(next(&mut general_rx).await, EMBED);
 
         // Shutdown fences reloads; a new lifetime restarts the same sources.
@@ -1290,27 +1662,56 @@ mod tests {
             &updaters,
             &lifetime,
             &sources("", "https://example.com/stopped"),
+            &Proxy::Inherit,
             policy(true, false),
             false,
         );
         assert_eq!(generation(&codex), stopped, "reload after shutdown restarted a reader");
         let lifetime = Lifetime::new();
-        configure(&updaters, &lifetime, &sources(ignored, ""), policy(true, true), true);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources(ignored, ""),
+            &Proxy::Inherit,
+            policy(true, true),
+            true,
+        );
         assert_eq!(next(&mut codex_rx).await, EMBED);
         assert_eq!(source(&general), DISABLED);
 
         // The default source: models.json starts, Codex waits.
         let lifetime = Lifetime::new();
-        configure(&updaters, &lifetime, &sources("", ""), policy(false, false), true);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources("", ""),
+            &Proxy::Inherit,
+            policy(false, false),
+            true,
+        );
         assert_eq!(next(&mut general_rx).await, "");
-        configure(&updaters, &lifetime, &sources("", ""), policy(false, false), false);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources("", ""),
+            &Proxy::Inherit,
+            policy(false, false),
+            false,
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(codex_rx.try_recv().is_err());
         codex.wake();
         assert_eq!(next(&mut codex_rx).await, "");
         // In Home mode the Codex default starts at launch.
         let lifetime = Lifetime::new();
-        configure(&updaters, &lifetime, &sources("", ""), policy(false, true), true);
+        configure(
+            &updaters,
+            &lifetime,
+            &sources("", ""),
+            &Proxy::Inherit,
+            policy(false, true),
+            true,
+        );
         assert_eq!(next(&mut codex_rx).await, "");
     }
 
@@ -1349,7 +1750,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let (counted, gate) = (reads.clone(), release.clone());
         let (hold, result) = (Arc::new(hold), Arc::new(result));
-        let fetch: Fetch = Arc::new(move |source: String| {
+        let fetch: Fetch = Arc::new(move |source: String, _: Proxy| {
             let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
             let (gate, hold, result) = (gate.clone(), hold.clone(), result.clone());
             Box::pin(async move {
@@ -1408,12 +1809,12 @@ mod tests {
         let (u, published) = recording(fetch);
         let lifetime = Lifetime::new();
         // Configured and waiting (the lazy default's state): no periodic read runs.
-        u.configure(&lifetime, "src", true);
-        let mut first = Box::pin(u.refresh_now(Some(&lifetime), "fallback", None));
+        u.configure(&lifetime, "src", &Proxy::Inherit, true);
+        let mut first = Box::pin(u.refresh_now(Some(&lifetime), "fallback", &Proxy::Inherit, None));
         assert!(poll!(first.as_mut()).is_pending());
         until("the first read", || reads.load(Ordering::SeqCst) == 1).await;
-        let mut second = Box::pin(u.refresh_now(Some(&lifetime), "fallback", None));
-        let mut third = Box::pin(u.refresh_now(Some(&lifetime), "fallback", None));
+        let mut second = Box::pin(u.refresh_now(Some(&lifetime), "fallback", &Proxy::Inherit, None));
+        let mut third = Box::pin(u.refresh_now(Some(&lifetime), "fallback", &Proxy::Inherit, None));
         assert!(poll!(second.as_mut()).is_pending() && poll!(third.as_mut()).is_pending());
         drop(first);
         release.add_permits(1);
@@ -1425,7 +1826,7 @@ mod tests {
 
         release.add_permits(1);
         assert_eq!(
-            u.refresh_now(Some(&lifetime), "fallback", None).await,
+            u.refresh_now(Some(&lifetime), "fallback", &Proxy::Inherit, None).await,
             refreshed("src", &["claude"])
         );
         assert_eq!(reads.load(Ordering::SeqCst), 2, "a finished read was joined");
@@ -1441,9 +1842,9 @@ mod tests {
         let lifetime = Lifetime::new();
         let (fetch, reads, release) = gated(|_, _| true, |_, source| Err(Unavailable { source }));
         let (u, published) = recording(fetch);
-        u.configure(&lifetime, "src", true);
-        let mut a = Box::pin(u.refresh_now(Some(&lifetime), "", None));
-        let mut b = Box::pin(u.refresh_now(Some(&lifetime), "", None));
+        u.configure(&lifetime, "src", &Proxy::Inherit, true);
+        let mut a = Box::pin(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None));
+        let mut b = Box::pin(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None));
         assert!(poll!(a.as_mut()).is_pending() && poll!(b.as_mut()).is_pending());
         release.add_permits(1);
         let failed = Status::failed("src".into(), UNAVAILABLE);
@@ -1451,11 +1852,11 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
         // A read that never ends is bounded (virtual time).
-        let never: Fetch = Arc::new(|_| Box::pin(std::future::pending()));
+        let never: Fetch = Arc::new(|_, _| Box::pin(std::future::pending()));
         let (u, never_published) = recording(never);
-        u.configure(&lifetime, "src", true);
-        let mut a = Box::pin(u.refresh_now(Some(&lifetime), "", None));
-        let mut b = Box::pin(u.refresh_now(Some(&lifetime), "", None));
+        u.configure(&lifetime, "src", &Proxy::Inherit, true);
+        let mut a = Box::pin(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None));
+        let mut b = Box::pin(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None));
         assert!(poll!(a.as_mut()).is_pending() && poll!(b.as_mut()).is_pending());
         let started = tokio::time::Instant::now();
         let timed_out = Status::failed("src".into(), TIMED_OUT);
@@ -1470,15 +1871,15 @@ mod tests {
         // A read whose task panics answers its waiters and is forgotten.
         let panics = Arc::new(AtomicU64::new(0));
         let counted = panics.clone();
-        let panicking: Fetch = Arc::new(move |_| {
+        let panicking: Fetch = Arc::new(move |_, _| {
             counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { panic!("synthetic catalog read panic") })
         });
         let (u, panic_published) = recording(panicking);
-        u.configure(&lifetime, "src", true);
+        u.configure(&lifetime, "src", &Proxy::Inherit, true);
         let aborted = Status::failed("src".into(), ABORTED);
-        assert_eq!(u.refresh_now(Some(&lifetime), "", None).await, aborted);
-        assert_eq!(u.refresh_now(Some(&lifetime), "", None).await, aborted);
+        assert_eq!(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None).await, aborted);
+        assert_eq!(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None).await, aborted);
         assert_eq!(panics.load(Ordering::SeqCst), 2, "a dead read was joined");
         for published in [published, never_published, panic_published] {
             assert!(published.lock().unwrap().is_empty());
@@ -1496,35 +1897,35 @@ mod tests {
         let (fetch, reads, release) = gated(|_, source| source == "old", |_, source| Ok(read(source)));
         let (u, published) = recording(fetch);
         let lifetime = Lifetime::new();
-        u.configure(&lifetime, "old", true);
-        let mut manual = Box::pin(u.refresh_now(Some(&lifetime), "old", None));
+        u.configure(&lifetime, "old", &Proxy::Inherit, true);
+        let mut manual = Box::pin(u.refresh_now(Some(&lifetime), "old", &Proxy::Inherit, None));
         assert!(poll!(manual.as_mut()).is_pending());
         until("the old read", || reads.load(Ordering::SeqCst) == 1).await;
-        u.configure(&lifetime, "new", false);
+        u.configure(&lifetime, "new", &Proxy::Inherit, false);
         assert_eq!(manual.await, Status::failed("old".into(), SOURCE_CHANGED));
         until("the new source", || published.lock().unwrap().len() == 1).await;
         assert_eq!(*published.lock().unwrap(), ["new"]);
 
         // A fallback read is not stopped by the loop; its publication is refused.
         let other = Lifetime::new();
-        let mut fallback = Box::pin(u.refresh_now(Some(&other), "old", None));
+        let mut fallback = Box::pin(u.refresh_now(Some(&other), "old", &Proxy::Inherit, None));
         assert!(poll!(fallback.as_mut()).is_pending());
         until("the fallback read", || reads.load(Ordering::SeqCst) == 3).await;
-        u.configure(&lifetime, "newer", false);
+        u.configure(&lifetime, "newer", &Proxy::Inherit, false);
         until("the newer source", || published.lock().unwrap().len() == 2).await;
         release.add_permits(1);
         assert_eq!(fallback.await, Status::failed("old".into(), SOURCE_CHANGED));
         assert_eq!(*published.lock().unwrap(), ["new", "newer"], "stale publication");
 
         let lifetime = Lifetime::new();
-        u.configure(&lifetime, "old", true);
-        let mut manual = Box::pin(u.refresh_now(Some(&lifetime), "old", None));
+        u.configure(&lifetime, "old", &Proxy::Inherit, true);
+        let mut manual = Box::pin(u.refresh_now(Some(&lifetime), "old", &Proxy::Inherit, None));
         assert!(poll!(manual.as_mut()).is_pending());
         until("the second old read", || reads.load(Ordering::SeqCst) == 5).await;
         lifetime.token.cancel();
         assert_eq!(manual.await, Status::failed("old".into(), STOPPED));
         assert_eq!(
-            u.refresh_now(Some(&lifetime), "old", None).await,
+            u.refresh_now(Some(&lifetime), "old", &Proxy::Inherit, None).await,
             Status::failed("old".into(), STOPPED)
         );
         assert_eq!(reads.load(Ordering::SeqCst), 5, "read after shutdown");
@@ -1541,7 +1942,7 @@ mod tests {
         let (fetch, reads, release) = gated(|n, _| n % 2 == 1, |n, source| Ok(served(source, format!("v{n}"))));
         let (u, published) = recording(fetch);
         let lifetime = Lifetime::new();
-        u.configure(&lifetime, "same", true);
+        u.configure(&lifetime, "same", &Proxy::Inherit, true);
         let (generation, token) = {
             let state = u.lock();
             (state.generation, state.run.as_ref().unwrap().1.clone())
@@ -1550,11 +1951,11 @@ mod tests {
         // A slow periodic read, then an on-demand one that finishes first.
         let periodic = {
             let (u, token) = (u.clone(), token.clone());
-            tokio::spawn(async move { u.refresh(&token, "same", generation).await })
+            tokio::spawn(async move { u.refresh(&token, "same", &Proxy::Inherit, generation).await })
         };
         until("the periodic read", || reads.load(Ordering::SeqCst) == 1).await;
         assert_eq!(
-            u.refresh_now(Some(&lifetime), "", None).await,
+            u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None).await,
             refreshed("same", &["claude"])
         );
         release.add_permits(1);
@@ -1566,10 +1967,10 @@ mod tests {
         );
 
         // A slow on-demand read, then a periodic one that finishes first.
-        let mut manual = Box::pin(u.refresh_now(Some(&lifetime), "", None));
+        let mut manual = Box::pin(u.refresh_now(Some(&lifetime), "", &Proxy::Inherit, None));
         assert!(poll!(manual.as_mut()).is_pending());
         until("the on-demand read", || reads.load(Ordering::SeqCst) == 3).await;
-        u.refresh(&token, "same", generation).await;
+        u.refresh(&token, "same", &Proxy::Inherit, generation).await;
         release.add_permits(1);
         assert_eq!(
             manual.await,
@@ -1595,12 +1996,17 @@ mod tests {
                 source: source.to_owned(),
                 outcome: Outcome::Skipped,
             };
-            assert_eq!(u.refresh_now(None, source, None).await, skipped);
+            assert_eq!(u.refresh_now(None, source, &Proxy::Inherit, None).await, skipped);
         }
         let lifetime = Lifetime::new();
-        u.configure(&lifetime, DISABLED, false);
+        u.configure(&lifetime, DISABLED, &Proxy::Inherit, false);
         let status = u
-            .refresh_now(Some(&lifetime), "https://example.com/catalog.json", None)
+            .refresh_now(
+                Some(&lifetime),
+                "https://example.com/catalog.json",
+                &Proxy::Inherit,
+                None,
+            )
             .await;
         assert_eq!(status.outcome, Outcome::Skipped);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -1608,7 +2014,8 @@ mod tests {
         // Another lifetime's loop runs: this lifetime's fallback is read.
         let other = Lifetime::new();
         assert_eq!(
-            u.refresh_now(Some(&other), "/catalog.json", None).await,
+            u.refresh_now(Some(&other), "/catalog.json", &Proxy::Inherit, None)
+                .await,
             refreshed("/catalog.json", &["claude"])
         );
         assert_eq!(*published.lock().unwrap(), ["/catalog.json"]);

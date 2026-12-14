@@ -5,6 +5,14 @@
 //! an event. The relay stops after the event carrying `message_stop`, so anything an
 //! upstream appends after the terminal event is never forwarded. A transport read
 //! failure before `message_stop` becomes Go's `unexpected EOF`.
+//!
+//! Only `message_stop` completes a stream (#262, Go v8.0.35 `observeClaudeSSEEvent`).
+//! An `error` event ends it once the event is relayed, and a clean end of the body
+//! after relayed events but before `message_stop` ends it too: each is the attempt's
+//! 502 failure, after the events the client already has. A consumer that drops the
+//! stream before either ending records the attempt as canceled
+//! ([`crate::providers::cancel`]), keeping the usage reported so far, as Go's
+//! `StreamUsageBuffer.PublishFailure` does for Claude.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,8 +27,9 @@ use crate::protocol::rawjson;
 /// Go `bufio.Scanner` buffer limit (50 MB).
 const MAX_LINE: usize = 52_428_800;
 
-/// `observeClaudeStreamLine`.
-fn observe(line: &[u8], message_id: &mut String, completed: &mut bool) {
+/// `observeClaudeStreamLine`, and the first `error` event's payload (Go
+/// `observeClaudeSSEEvent`'s `streamErr`).
+fn observe(line: &[u8], message_id: &mut String, completed: &mut bool, error: &mut Option<String>) {
     let line = line.trim_ascii();
     let Some(payload) = line.strip_prefix(b"data:") else {
         return;
@@ -39,8 +48,15 @@ fn observe(line: &[u8], message_id: &mut String, completed: &mut bool) {
             }
         }
         "message_stop" => *completed = true,
+        "error" if error.is_none() => *error = Some(payload.to_owned()),
         _ => {}
     }
+}
+
+/// The failure that ends a stream without `message_stop`: Go's `statusErr{502}`,
+/// classified by status like any upstream 502.
+fn unfinished(message: String) -> ExecError {
+    ExecError::local(502, crate::providers::upstream::scope_for(502), message)
 }
 
 /// `reverseRemapOAuthToolNamesFromStreamLine` on one raw line.
@@ -75,6 +91,11 @@ struct Relay {
     ready: VecDeque<Result<Bytes, ExecError>>,
     message_id: String,
     completed: bool,
+    /// The payload of the first `error` event.
+    stream_error: Option<String>,
+    /// An event reached the output: a later end without `message_stop` is a failure,
+    /// not an empty stream.
+    relayed: bool,
     finished: bool,
     /// Translated clients: end on the `message_stop` data line itself, as Go's
     /// translated loop does, instead of waiting for the event's blank line.
@@ -85,6 +106,8 @@ struct Relay {
     /// Request logs: every scanner line before restore (`AppendAPIResponseChunk`) and
     /// the error that ends the stream (`RecordAPIResponseError`).
     capture: crate::execution::CaptureSink,
+    /// The attempt's record if the consumer drops the stream first.
+    outcome: crate::providers::cancel::StreamOutcome,
 }
 
 impl Relay {
@@ -93,7 +116,7 @@ impl Relay {
         if self.finished {
             return false;
         }
-        observe(line, &mut self.message_id, &mut self.completed);
+        observe(line, &mut self.message_id, &mut self.completed, &mut self.stream_error);
         // reporter.ObserveResponseModel and StreamUsageBuffer.ObserveClaudeStream.
         self.usage.response_line(crate::format::Format::Claude, line);
         self.capture.record(crate::execution::CaptureEvent::ResponseChunk(line));
@@ -119,6 +142,10 @@ impl Relay {
                 self.finish();
                 return false;
             }
+            if let Some(message) = self.stream_error.take() {
+                self.fail(unfinished(message));
+                return false;
+            }
         }
         true
     }
@@ -138,11 +165,13 @@ impl Relay {
         if !self.event.is_empty() {
             let event = std::mem::take(&mut self.event).freeze();
             self.ready.push_back(Ok(event));
+            self.relayed = true;
         }
     }
 
     fn fail(&mut self, error: ExecError) {
         self.capture_error(&error);
+        self.outcome.failed(&error);
         self.event.clear();
         self.ready.push_back(Err(error));
         self.finished = true;
@@ -159,10 +188,11 @@ impl Relay {
 
     fn finish(&mut self) {
         self.finished = true;
-        if self.completed
-            && let Some(done) = self.done.take()
-        {
-            done(std::mem::take(&mut self.message_id));
+        if self.completed {
+            self.outcome.settled();
+            if let Some(done) = self.done.take() {
+                done(std::mem::take(&mut self.message_id));
+            }
         }
     }
 
@@ -196,14 +226,27 @@ impl Relay {
             return;
         }
         self.flush();
-        if !self.completed
-            && let Some(mut error) = error
-        {
-            if error.scope == FailureScope::Transport {
-                error.body = Bytes::from_static(b"unexpected EOF");
+        if !self.completed {
+            // Go: the scanner's error, else the `error` event's, else the clean end of
+            // a stream that relayed events.
+            let error = match (error, self.stream_error.take()) {
+                (Some(mut error), _) => {
+                    if error.scope == FailureScope::Transport {
+                        error.body = Bytes::from_static(b"unexpected EOF");
+                    }
+                    Some(error)
+                }
+                (None, Some(message)) => Some(unfinished(message)),
+                (None, None) if self.relayed => Some(unfinished("upstream stream closed before message_stop".into())),
+                // Nothing reached the output: the dispatcher records the empty stream.
+                (None, None) => {
+                    self.outcome.settled();
+                    None
+                }
+            };
+            if let Some(error) = error {
+                return self.fail(error);
             }
-            self.capture_error(&error);
-            self.ready.push_back(Err(error));
         }
         self.finish();
     }
@@ -242,6 +285,7 @@ fn relay_with(
     capture: crate::execution::CaptureSink,
 ) -> ExecStream {
     let relay = Relay {
+        outcome: crate::providers::cancel::StreamOutcome::keeping_usage(usage.clone()),
         usage,
         capture,
         body,
@@ -251,6 +295,8 @@ fn relay_with(
         ready: VecDeque::new(),
         message_id: String::new(),
         completed: false,
+        stream_error: None,
+        relayed: false,
         finished: false,
         eager_terminal,
         done: Some(done),
@@ -258,6 +304,10 @@ fn relay_with(
     futures_util::stream::unfold(relay, |mut st| async move {
         loop {
             if let Some(item) = st.ready.pop_front() {
+                if item.is_err() {
+                    // The consumer settles the failure it takes (always the last item).
+                    st.outcome.settled();
+                }
                 return Some((item, st));
             }
             if st.finished {
@@ -339,7 +389,7 @@ pub(crate) fn validate_buffered(data: &[u8]) -> Result<(), ExecError> {
 pub(crate) fn buffered_message_id(data: &[u8]) -> String {
     let (mut id, mut completed) = (String::new(), false);
     for line in data.split(|b| *b == b'\n') {
-        observe(line, &mut id, &mut completed);
+        observe(line, &mut id, &mut completed, &mut None);
     }
     if completed { id } else { String::new() }
 }
@@ -438,9 +488,11 @@ mod tests {
     }
 
     /// A caller that abandons a stream releases its upstream stream immediately.
-    /// Cancellation must not claim a completed message or manufacture a provider error.
+    /// Cancellation must not claim a completed message or manufacture a provider error:
+    /// the attempt records the client leaving once (the proxy's 499 `context canceled`,
+    /// `crate::providers::cancel`), with the usage reported so far, and captures nothing.
     #[tokio::test]
-    async fn dropping_a_partial_stream_releases_upstream_without_completion_or_failure() {
+    async fn dropping_a_partial_stream_releases_upstream_and_records_one_cancellation() {
         struct HeldStream(std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl futures_util::Stream for HeldStream {
             type Item = Result<Bytes, ExecError>;
@@ -481,13 +533,18 @@ mod tests {
             }
             drop(output);
             assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
-            assert!(
-                !usage
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(kind, _, _)| kind.contains("failure"))
+            let failures: Vec<_> = usage
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(kind, _, _)| kind.contains("failure"))
+                .map(|(kind, _, value)| (*kind, value.clone()))
+                .collect();
+            assert_eq!(
+                failures,
+                [("publish_failure_with_usage", "499 context canceled".to_owned())],
+                "started={started}"
             );
             assert!(
                 !capture
@@ -585,5 +642,76 @@ mod tests {
                 "",
             ]
         );
+    }
+
+    /// #262 (Go v8.0.35 `observeClaudeSSEEvent`): only `message_stop` completes a stream.
+    /// An `error` event reaches the output whole and then ends the stream with a 502
+    /// carrying its payload, before anything later is read; a clean end after relayed
+    /// events is a 502 too. A body that relayed nothing ends empty for the dispatcher.
+    #[tokio::test]
+    async fn streams_without_message_stop_end_in_one_failure() {
+        const START: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n";
+        const ERROR: &str = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        // The upstream stays open after its last event: the relay ends on its own.
+        let run = |items: Vec<Result<&'static [u8], ExecError>>, translated: bool| {
+            relay_with(
+                chunks(items).chain(futures_util::stream::pending()).boxed(),
+                Arc::default(),
+                Box::new(|_| panic!("not completed")),
+                translated,
+                Default::default(),
+                Default::default(),
+            )
+            .collect::<Vec<_>>()
+        };
+        let error_event = format!("event: error\ndata: {ERROR}\n\n");
+        for translated in [false, true] {
+            let body: &'static [u8] = Box::leak(
+                [
+                    START,
+                    error_event.as_bytes(),
+                    b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                ]
+                .concat()
+                .into_boxed_slice(),
+            );
+            let out = run(vec![Ok(body)], translated).await;
+            assert_eq!(out.len(), 3, "translated={translated}: {out:?}");
+            assert_eq!(out[0].as_ref().unwrap().as_ref(), START);
+            assert_eq!(out[1].as_ref().unwrap().as_ref(), error_event.as_bytes());
+            let error = out[2].as_ref().unwrap_err();
+            assert_eq!((error.status, error.body.as_ref()), (502, ERROR.as_bytes()));
+        }
+        // A clean end after an event, the body closed by the upstream (no pending tail).
+        for translated in [false, true] {
+            let out: Vec<_> = relay_with(
+                chunks(vec![Ok(START)]),
+                Arc::default(),
+                Box::new(|_| panic!("not completed")),
+                translated,
+                Default::default(),
+                Default::default(),
+            )
+            .collect()
+            .await;
+            assert_eq!(out.len(), 2, "translated={translated}: {out:?}");
+            assert_eq!(out[0].as_ref().unwrap().as_ref(), START);
+            let error = out[1].as_ref().unwrap_err();
+            assert_eq!(
+                (error.status, error.body.as_ref()),
+                (502, &b"upstream stream closed before message_stop"[..])
+            );
+            let empty: Vec<_> = relay_with(
+                chunks(vec![]),
+                Arc::default(),
+                Box::new(|_| panic!("not completed")),
+                translated,
+                Default::default(),
+                Default::default(),
+            )
+            .collect()
+            .await;
+            assert!(empty.is_empty(), "{empty:?}");
+        }
     }
 }

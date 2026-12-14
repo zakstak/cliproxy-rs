@@ -3,7 +3,7 @@
   // and nowhere else; what an account consumed is on Usage, one link away.
   // Filters, search and sort narrow a long list; selected accounts take batch actions.
   import { Effect } from "effect";
-  import { accountName as credName, accountWithProvider, isApiKey, keyHint, keyLink } from "../account";
+  import { accountName as credName, accountWithProvider, isApiKey, keyHint, keyLink, planName } from "../account";
   import { api } from "../api";
   import { download } from "../api";
   import { accountRow, canSignInAgain, label, provider, signIns, span, type Bar, type Data } from "../core";
@@ -34,7 +34,7 @@
   const providers = $derived(signIns.filter((p) => all.some((r) => provider(r.a) === p)));
   const needle = $derived(view.q.trim().toLowerCase());
   const matches = (r: Row) =>
-    !needle || [credName(r.a), r.a.name, r.a.note, r.a.label, r.a.id_token?.plan_type, label(provider(r.a))].some((v) => typeof v === "string" && v.toLowerCase().includes(needle));
+    !needle || [credName(r.a), r.a.name, r.a.note, r.a.label, planName(r.a), label(provider(r.a))].some((v) => typeof v === "string" && v.toLowerCase().includes(needle));
   const inProvider = $derived(all.filter((r) => view.provider === "all" || provider(r.a) === view.provider));
   const rows = $derived(
     inProvider
@@ -78,7 +78,7 @@
       app.redirect("accounts");
     }
   });
-  const subtitle = (a: Data) => [isApiKey(a) ? `${label(provider(a))} API key` : label(provider(a)), a.id_token?.plan_type && `${a.id_token.plan_type} plan`, a.note].filter(Boolean).join(", ");
+  const subtitle = (a: Data) => [isApiKey(a) ? `${label(provider(a))} API key` : label(provider(a)), planName(a) && `${planName(a)} plan`, a.note].filter(Boolean).join(", ");
   const meter = (b: Bar) => ("used" in b ? { used: b.used, note: b.reset, why: "" } : { used: null, note: "", why: b.why });
 
   // One failed action at a time is kept with what it was and whom it was for, so it can be read

@@ -520,6 +520,16 @@ fn de_go_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Err
     Ok(go_string(&Value::deserialize(d)?))
 }
 
+/// yaml.v3 decoding a sequence into a Go `[]string`: each scalar as a string; null is
+/// empty.
+fn de_go_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Vec::new()),
+        Value::Sequence(items) => Ok(items.iter().map(go_string).collect()),
+        _ => Err(serde::de::Error::custom("expected a list of strings")),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RoutingConfig {
@@ -534,6 +544,10 @@ pub struct RoutingConfig {
     /// account is unavailable; anything else (Go's default `any`) moves it.
     #[serde(deserialize_with = "de_go_string", skip_serializing_if = "String::is_empty")]
     pub session_affinity_rebind_on: String,
+    /// Route models whose sessions never move, whatever `session_affinity_rebind_on`
+    /// says (Go e4c08be1, #255). Unlisted models keep that policy.
+    #[serde(deserialize_with = "de_go_strings", skip_serializing_if = "Vec::is_empty")]
+    pub session_affinity_rebind_on_models: Vec<String>,
     pub retry: RetryConfig,
     pub cooldown: CooldownConfig,
 }
@@ -879,7 +893,20 @@ impl Config {
             derived: Derived::default(),
         };
         validate::codex_compat(&cfg)?;
+        validate::per_key_image_generation(&cfg)?;
         Ok(cfg)
+    }
+
+    /// `access.allow-open-access` (a cliproxy-rs addition, off by default): with no client
+    /// keys, serve every client that reaches the port and grant CORS to any origin, as Go
+    /// does. Without it a keyless proxy serves local clients only
+    /// (docs/DIFFERENCES-FROM-GO.md "Keyless proxy"). Only a YAML `true` opens it.
+    pub fn allow_open_access(&self) -> bool {
+        self.document
+            .get("access")
+            .and_then(|a| a.get("allow-open-access"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     /// `server.max-request-body-bytes` (legacy root `max-request-body-bytes`), Go
@@ -1011,6 +1038,32 @@ mod tests {
         PathBuf::from(std::env::var("HOME").unwrap())
     }
 
+    /// Only a YAML boolean `true` opens a keyless proxy; a value of another type does
+    /// not load, so a typo cannot open it either.
+    #[test]
+    fn allow_open_access_needs_an_explicit_true() {
+        let open = |yaml: &str| Config::parse(yaml).unwrap().allow_open_access();
+        assert!(open("access: {allow-open-access: true}"));
+        for yaml in [
+            "port: 1",
+            "access: {api-keys: []}",
+            "access: {allow-open-access: false}",
+            "access: {allow-open-access: null}",
+        ] {
+            assert!(!open(yaml), "{yaml}");
+        }
+        for yaml in [
+            "access: {allow-open-access: 'true'}",
+            "access: {allow-open-access: [true]}",
+        ] {
+            let Err(error) = Config::parse(yaml) else {
+                panic!("{yaml} loaded");
+            };
+            let error = error.to_string();
+            assert!(error.contains("access.allow-open-access"), "{yaml}: {error}");
+        }
+    }
+
     #[test]
     fn v8_wins_by_presence_even_when_null_or_empty() {
         let cfg = Config::parse(
@@ -1102,6 +1155,25 @@ mod tests {
             assert!(Config::parse(yaml).is_err(), "{yaml}");
         }
         assert!(Config::parse("api-keys: {claude: [{keys: [{weight: 0}]}]}").is_ok());
+    }
+
+    /// #255: `routing.session-affinity-rebind-on-models` is a list of route models
+    /// (scalars read as strings, like yaml.v3 into `[]string`); omitted or null is empty,
+    /// and a non-list is refused.
+    #[test]
+    fn rebind_on_models_reads_a_list_of_model_names() {
+        let read = |yaml: &str| Config::parse(yaml).map(|c| c.routing.session_affinity_rebind_on_models);
+        assert_eq!(
+            read("routing:\n  session-affinity-rebind-on-models: [claude-opus-4-6, 5, ' Fable(high) ']\n").unwrap(),
+            ["claude-opus-4-6", "5", " Fable(high) "]
+        );
+        assert!(read("routing: {}\n").unwrap().is_empty());
+        assert!(
+            read("routing:\n  session-affinity-rebind-on-models:\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read("routing:\n  session-affinity-rebind-on-models: claude-opus-4-6\n").is_err());
     }
 
     #[test]

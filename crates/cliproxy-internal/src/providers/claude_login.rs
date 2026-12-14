@@ -529,6 +529,10 @@ fn merge_existing(target: &mut BTreeMap<String, Value>, existing: &serde_json::M
         if held && matches!(key.as_str(), "disabled" | "disabled_reason") {
             continue;
         }
+        // The plan belongs to this login's profile read, not to the file it replaces (#257).
+        if crate::providers::oauth::PLAN_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         if !is_token_payload_key(&key.trim().go_lower()) && !target.contains_key(key) {
             target.insert(key.clone(), value.clone());
         }

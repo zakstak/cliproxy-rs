@@ -513,6 +513,9 @@ fn copy_nonempty(patch: &mut MetadataPatch, value: &Value, fields: &[(&str, &str
     }
 }
 
+/// A successful profile read. Identity fields fill in only when present; the plan
+/// fields describe the organization as it is now, so the profile decides them
+/// together (see [`PLAN_KEYS`]).
 fn copy_profile(patch: &mut MetadataPatch, profile: &Value) {
     copy_nonempty(
         patch,
@@ -524,6 +527,35 @@ fn copy_profile(patch: &mut MetadataPatch, profile: &Value) {
             ("/organization/name", "organization_name"),
         ],
     );
+    let organization = profile.get("organization");
+    for key in PLAN_KEYS {
+        match organization.and_then(|o| o.get(key)).and_then(plan_value) {
+            Some(value) => {
+                patch.set.insert(key.into(), value.into());
+            }
+            None => patch.remove.push(key.into()),
+        }
+    }
+}
+
+/// The Claude plan a credential keeps: `organization.organization_type` (for example
+/// `claude_max`) and `organization.rate_limit_tier` (for example `default_claude_max_20x`)
+/// from the OAuth profile, where Claude Code reads its subscription and rate-limit tier
+/// (crates/cliproxy-internal/tests/providers/reference/claude/plan.md). The token
+/// response is not a source: Claude Code takes neither field from it.
+///
+/// A successful profile read sets both or removes the one it lacks, so a new plan never
+/// sits beside the previous plan's tier. A failed or skipped read keeps the saved values.
+/// A login never inherits them from the file it replaces.
+pub(crate) const PLAN_KEYS: [&str; 2] = ["organization_type", "rate_limit_tier"];
+
+/// A plan value fit to keep and show: a trimmed identifier of at most 64 ASCII letters,
+/// digits, `_`, `-` or `.`. Anything else (another type, blank, free text) counts as
+/// absent, so a credential file or profile cannot put arbitrary text in the listing.
+pub(crate) fn plan_value(value: &Value) -> Option<&str> {
+    let value = value.as_str()?.trim();
+    let token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    (!value.is_empty() && value.len() <= 64 && value.bytes().all(token)).then_some(value)
 }
 
 /// Go `NormalizeDeviceIDPool` for the one-device pool: the first valid ID, trimmed

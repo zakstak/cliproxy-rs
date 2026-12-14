@@ -1451,6 +1451,7 @@ async fn session_turns_honour_pin_callback_and_session() {
                 id: "ws-1".into(),
                 continuation,
                 lease: None,
+                activity: None,
             },
             pinned: pinned.map(str::to_owned),
             on_selected: Some(Box::new(move |c| seen.lock().unwrap().push(c.id.clone()))),

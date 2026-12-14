@@ -15,6 +15,7 @@
 //! the custom tool.
 
 use crate::text::GoStr;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use crate::execution::{ExecError, ExecRequest, ExecResponse, ExecStream, Failure
 use crate::format::Format;
 use crate::protocol::json::{self as gj, Kind};
 use crate::protocol::thinking::{ModelCaps, RequestThinking, apply_request_thinking, parse_suffix};
+use crate::translation::stream::ResponsesFramer;
 use crate::translation::{Pair, RequestCtx, ResponseCtx, StreamTranslator, apply_patch_responses};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -716,7 +718,100 @@ fn collect_completed(
     if apply_patch.finish().is_err() {
         return Err(bridge_error());
     }
-    Err(ExecError::local(408, FailureScope::Credential, DISCONNECTED))
+    Err(disconnected())
+}
+
+/// An upstream that ended before a terminal event.
+fn disconnected() -> ExecError {
+    ExecError::local(408, FailureScope::Credential, DISCONNECTED)
+}
+
+/// Which `message` items of a Muse stream arrived as their own `output_item.done`, so
+/// the terminal event's other messages can be sent to a translator first. The keys are
+/// the Responses streaming events' `item.id` and `output_index`; an ID decides when both
+/// sides have one, as `crate::translation::message_items` attributes text.
+#[derive(Default)]
+struct StreamedMessages {
+    ids: std::collections::HashSet<Vec<u8>>,
+    /// Output indexes of done messages without an ID.
+    bare_indexes: std::collections::HashSet<i64>,
+    /// Output indexes of done messages with an ID, for terminal items without one.
+    keyed_indexes: std::collections::HashSet<i64>,
+    /// A done message or a text delta named no item, so which terminal message it was
+    /// cannot be told: nothing is sent again.
+    unkeyed: bool,
+}
+
+impl StreamedMessages {
+    fn keys(event: &[u8], id_path: &str) -> (Vec<u8>, Option<i64>) {
+        let index = gj::get(event, "output_index");
+        (
+            gj::get(event, id_path).str().into_owned().into_bytes(),
+            (index.kind == Kind::Number).then(|| index.int()),
+        )
+    }
+
+    fn item_done(&mut self, event: &[u8]) {
+        if &*gj::get(event, "item.type").bytes() != b"message" {
+            return;
+        }
+        match Self::keys(event, "item.id") {
+            (id, index) if !id.is_empty() => {
+                self.keyed_indexes.extend(index);
+                self.ids.insert(id);
+            }
+            (_, Some(index)) => {
+                self.bare_indexes.insert(index);
+            }
+            (_, None) => self.unkeyed = true,
+        }
+    }
+
+    /// A text or refusal delta: one that names no item leaves the stream's messages
+    /// unattributable. A named one is the translator's to attribute.
+    fn delta(&mut self, event: &[u8]) {
+        if gj::get(event, "delta").str().is_empty() {
+            return;
+        }
+        if let (id, None) = Self::keys(event, "item_id")
+            && id.is_empty()
+        {
+            self.unkeyed = true;
+        }
+    }
+
+    /// `response.output_item.done` events for the terminal event's messages that did not
+    /// stream one, in output order.
+    fn missing(&self, terminal: &[u8]) -> Vec<Vec<u8>> {
+        if self.unkeyed {
+            return vec![];
+        }
+        let output = gj::get(terminal, "response.output");
+        if !output.is_array() {
+            return vec![];
+        }
+        let mut events = vec![];
+        for (index, item) in output.array().iter().enumerate() {
+            if &*item.get("type").bytes() != b"message" {
+                continue;
+            }
+            let index = index as i64;
+            let id = item.get("id").str().into_owned().into_bytes();
+            let streamed = if id.is_empty() {
+                self.bare_indexes.contains(&index) || self.keyed_indexes.contains(&index)
+            } else {
+                self.ids.contains(&id) || self.bare_indexes.contains(&index)
+            };
+            if streamed {
+                continue;
+            }
+            let mut event = br#"{"type":"response.output_item.done","output_index":0,"item":{}}"#.to_vec();
+            gj::set_int(&mut event, "output_index", index);
+            gj::set_raw(&mut event, "item", item.raw());
+            events.push(event);
+        }
+        events
+    }
 }
 
 /// The ExecuteStream loop: every scanned line goes through the apply_patch bridge and then
@@ -744,9 +839,18 @@ fn stream_events(
         /// `TranslateStreamWithClaudeInputTokens`' estimate for a Claude client.
         claude: crate::providers::claude_input_tokens::ClaudeInputTokens,
         bridge: apply_patch_responses::State,
+        /// A split JSON event being assembled for the tool bridge.
+        bridge_input: Option<ResponsesFramer>,
         usage: DeferredUsage,
+        /// The attempt's record if the consumer drops the stream before it ends.
+        outcome: crate::providers::cancel::StreamOutcome,
         capture: crate::execution::CaptureSink,
         items: OutputItems,
+        /// The message items whose own `output_item.done` streamed; `None` for a
+        /// Responses client, which reads the terminal event as sent.
+        messages: Option<StreamedMessages>,
+        /// A `response.completed` or `response.incomplete` was translated.
+        terminal: bool,
         ready: VecDeque<Result<Bytes, ExecError>>,
         done: bool,
         responses_client: bool,
@@ -759,6 +863,42 @@ fn stream_events(
         )
     }
     impl State {
+        fn queue_frames(&mut self, frames: Vec<Bytes>) -> bool {
+            for frame in frames.into_iter().filter(|frame| !frame.is_empty()) {
+                let mut failure = None;
+                // The per-line usage tap cannot see a terminal payload split across
+                // data lines. Settle it when the Responses framer delivers it whole.
+                if self.responses_client
+                    && !self.terminal
+                    && let Some(Cow::Owned(payload)) = crate::translation::sse::frame_data(&frame)
+                    && gj::valid(&payload)
+                {
+                    self.terminal = matches!(
+                        &*gj::get(&payload, "type").bytes(),
+                        b"response.completed" | b"response.incomplete"
+                    );
+                    failure = stream_event_error(&payload);
+                    if self.terminal || failure.is_some() {
+                        self.usage.sink().response_usage_line(Format::Codex, &payload);
+                    }
+                }
+                self.ready.push_back(Ok(frame));
+                if let Some(error) = failure {
+                    self.fail_upstream(error);
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn flush_responses(&mut self) -> bool {
+            if self.responses_client {
+                let frames = self.translator.flush_frames();
+                return self.queue_frames(frames);
+            }
+            true
+        }
+
         /// Translates bridge output lines; false when a translator error ended the stream.
         fn translate_all(&mut self, lines: Vec<Vec<u8>>) -> bool {
             for line in lines {
@@ -780,12 +920,15 @@ fn stream_events(
                         if complete && self.responses_client {
                             frames.extend(self.translator.flush_frames());
                         }
-                        self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok));
+                        if !self.queue_frames(frames) {
+                            return false;
+                        }
                     }
                     Err(error) => {
                         self.done = true;
-                        self.ready
-                            .push_back(Err(ExecError::local(502, FailureScope::Request, error.0)));
+                        let error = ExecError::local(502, FailureScope::Request, error.0);
+                        self.outcome.failed(&error);
+                        self.ready.push_back(Err(error));
                         return false;
                     }
                 }
@@ -795,8 +938,16 @@ fn stream_events(
 
         /// emitTranslatedLine: the bridge, the translator, StopApplyPatchStream, then the
         /// bridge's own failure.
-        fn emit(&mut self, line: Vec<u8>) {
-            let (lines, bridge_failed) = self.bridge.stream(&line);
+        fn emit(&mut self, line: Vec<u8>, original_frame: Option<Bytes>) {
+            let (mut lines, bridge_failed) = self.bridge.stream(&line);
+            if bridge_failed.is_none()
+                && let Some(original) = original_frame
+                && let Some(data_line) = lines.last_mut()
+                && *data_line == line
+            {
+                // The bridge left the payload unchanged. Use its original SSE lines.
+                *data_line = original.to_vec();
+            }
             if !self.translate_all(lines) {
                 return;
             }
@@ -813,37 +964,119 @@ fn stream_events(
             self.done = true;
             let flushed = self.translator.flush_frames();
             self.ready.extend(flushed.into_iter().filter(|f| !f.is_empty()).map(Ok));
+            self.outcome.failed(&error);
             self.ready.push_back(Err(error));
         }
 
-        fn line(&mut self, line: &[u8]) {
-            let Some(event) = data_payload(line) else {
-                return self.emit(line.to_vec());
+        fn fail_upstream(&mut self, error: ExecError) {
+            crate::providers::helpers::capture_error(&self.capture, &error);
+            // Keep any usage reported before the upstream failure (#178).
+            self.usage.commit();
+            self.fail(error);
+        }
+
+        /// The bridge reads a JSON value per call. Hold fragments until the Responses
+        /// framer has a complete value, then change the inserted separators to spaces
+        /// so the assembled JSON occupies a single data line.
+        fn bridge_line<'a>(&mut self, line: &'a [u8]) -> Option<(Cow<'a, [u8]>, Option<Bytes>)> {
+            if self.bridge_input.is_none() {
+                if !self.bridge.active()
+                    || !data_payload(line).is_some_and(|data| data.starts_with(b"{") && !gj::valid(data))
+                {
+                    return Some((Cow::Borrowed(line), None));
+                }
+                let mut framer = ResponsesFramer::default();
+                // Let the framer emit as soon as the joined JSON is complete. The
+                // actual event name, if any, has already reached the bridge.
+                framer.write(b"event:");
+                self.bridge_input = Some(framer);
+            }
+            let framer = self.bridge_input.as_mut()?;
+            let frames = if line.is_empty() {
+                framer.flush()
+            } else {
+                framer.write(line)
             };
-            if let Some(error) = stream_event_error(event) {
-                crate::providers::helpers::capture_error(&self.capture, &error);
-                // The usage reported before the failure, a `response.failed`'s own
-                // included, stays in the failure record (#178).
-                self.usage.commit();
-                return self.fail(error);
+            if frames.is_empty() && !line.is_empty() {
+                return None;
+            }
+            self.bridge_input = None;
+            let frame = frames.into_iter().next()?;
+            let original = frame.slice_ref(frame.strip_prefix(b"event:\n")?);
+            let payload = crate::translation::sse::frame_data(&original)?;
+            let mut data = b"data: ".to_vec();
+            data.extend(payload.iter().map(|&byte| if byte == b'\n' { b' ' } else { byte }));
+            Some((Cow::Owned(data), Some(original)))
+        }
+
+        fn line(&mut self, line: &[u8]) {
+            let Some((line, original_frame)) = self.bridge_line(line) else {
+                return;
+            };
+            let Some(event) = data_payload(&line) else {
+                let boundary = line.is_empty();
+                self.emit(line.into_owned(), None);
+                if boundary && !self.done {
+                    self.flush_responses();
+                }
+                return;
+            };
+            if let Some(error) = stream_event_error(event).filter(|_| gj::valid(event)) {
+                self.usage.sink().response_usage_line(Format::Codex, event);
+                return self.fail_upstream(error);
             }
             let kind = gj::get(event, "type").bytes().into_owned();
             let event = match kind.as_slice() {
                 b"response.output_item.done" => {
                     self.items.collect(&lossy(event));
+                    if let Some(messages) = &mut self.messages {
+                        messages.item_done(event);
+                    }
                     event.to_vec()
                 }
-                b"response.completed" | b"response.incomplete" => self.items.patch(lossy(event)).into_bytes(),
+                b"response.output_text.delta" | b"response.refusal.delta" => {
+                    if let Some(messages) = &mut self.messages {
+                        messages.delta(event);
+                    }
+                    event.to_vec()
+                }
+                b"response.completed" | b"response.incomplete" if gj::valid(event) => {
+                    // An empty output is rebuilt from the done items, which all streamed.
+                    let carries_output = !gj::get(event, "response.output").array().is_empty();
+                    let terminal = self.items.patch(lossy(event)).into_bytes();
+                    // A message only the terminal event carries reaches a Chat or Claude
+                    // client as its done item first, as a buffered answer shows it (#248).
+                    let missing = match &self.messages {
+                        Some(messages) if carries_output => messages.missing(&terminal),
+                        _ => vec![],
+                    };
+                    for item in missing {
+                        self.emit([&b"data: "[..], &item].concat(), None);
+                        if self.done {
+                            return;
+                        }
+                    }
+                    self.terminal = true;
+                    if original_frame.is_some() {
+                        // The usage tap saw the fragments, before the bridge joined them.
+                        self.usage.sink().response_usage_line(Format::Codex, event);
+                    }
+                    terminal
+                }
                 _ => event.to_vec(),
             };
             let mut out = b"data: ".to_vec();
             out.extend_from_slice(&event);
-            self.emit(out);
+            let original_frame = original_frame.filter(|_| self.responses_client && out == line.as_ref());
+            self.emit(out, original_frame);
         }
 
         /// The end of the upstream lines: `FinishStream`, then the scan error or a clean end.
         fn end(&mut self, scan_error: Option<ExecError>) {
             self.done = true;
+            if scan_error.is_none() && !self.flush_responses() {
+                return;
+            }
             let (events, bridge_failed) = self.bridge.finish_stream();
             if !self.translate_all(events) {
                 return;
@@ -854,15 +1087,26 @@ fn stream_events(
             if let Some(error) = scan_error {
                 return self.fail(error);
             }
+            // Meta documents `response.completed`, `response.incomplete` or
+            // `response.failed` as the end of every stream; a clean end before one is a
+            // disconnect, as in a buffered answer (#248). Usage reported so far stays in
+            // the failure record.
+            if !self.terminal {
+                crate::providers::helpers::capture_error(&self.capture, &disconnected());
+                self.usage.commit();
+                return self.fail(disconnected());
+            }
             match self.translator.finish() {
                 Ok(frames) => self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok)),
                 Err(error) => {
-                    self.ready
-                        .push_back(Err(ExecError::local(502, FailureScope::Request, error.0)));
+                    let error = ExecError::local(502, FailureScope::Request, error.0);
+                    self.outcome.failed(&error);
+                    self.ready.push_back(Err(error));
                     return;
                 }
             }
             self.usage.commit();
+            self.outcome.settled();
         }
     }
     futures_util::stream::unfold(
@@ -871,9 +1115,13 @@ fn stream_events(
             translator,
             claude,
             bridge,
+            bridge_input: None,
+            outcome: crate::providers::cancel::StreamOutcome::new(usage.sink().clone()),
             usage,
             capture,
             items: OutputItems::default(),
+            messages: (!responses_client).then(StreamedMessages::default),
+            terminal: false,
             ready: VecDeque::new(),
             done: false,
             responses_client,
@@ -881,13 +1129,24 @@ fn stream_events(
         |mut st| async move {
             loop {
                 if let Some(item) = st.ready.pop_front() {
+                    if item.is_err() {
+                        // The consumer settles the failure it takes (always the last item).
+                        st.outcome.settled();
+                    }
                     return Some((item, st));
                 }
                 if st.done {
                     return None;
                 }
                 match st.upstream.next().await {
-                    Some(Ok(line)) => st.line(&line),
+                    Some(Ok(line)) => {
+                        st.line(&line);
+                        // Settle before delivering the terminal frame so a client
+                        // closing on it still records the completed attempt (#262).
+                        if st.terminal && !st.done {
+                            st.end(None);
+                        }
+                    }
                     Some(Err(error)) => st.end(Some(error)),
                     None => st.end(None),
                 }

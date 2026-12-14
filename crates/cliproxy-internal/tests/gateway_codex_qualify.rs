@@ -551,10 +551,19 @@ async fn proxy_with_runtime(
     script: Script,
     credentials: impl FnOnce(&str) -> Vec<Credential>,
 ) -> (Proxy, Arc<cliproxy_internal::runtime::Runtime>) {
+    proxy_with_config(script, "", credentials).await
+}
+
+/// [`proxy_with_runtime`] with the configuration fragment `extra`.
+async fn proxy_with_config(
+    script: Script,
+    extra: &str,
+    credentials: impl FnOnce(&str) -> Vec<Credential>,
+) -> (Proxy, Arc<cliproxy_internal::runtime::Runtime>) {
     let upstream = CaptureUpstream::start(script).await;
     let auth_dir = AuthDir::new();
     let cfg = Config::parse(&format!(
-        "auth-dir: {}\naccess:\n  api-keys: [{CLIENT_KEY}]\n",
+        "auth-dir: {}\naccess:\n  api-keys: [{CLIENT_KEY}]\n{extra}",
         auth_dir.0.display()
     ))
     .unwrap();
@@ -693,6 +702,24 @@ async fn siwc_structured_errors_reach_the_client_unchanged() {
                 "{name}: the native partition"
             );
         }
+        // #245: the usage limit pauses the user's plan, so each account that answered
+        // cools for every model, with no reset the upstream did not send.
+        if status == 429 {
+            let cooling: Vec<_> = ["siwc-a", "siwc-b"]
+                .into_iter()
+                .flat_map(|id| rt.store().cooldowns(id))
+                .collect();
+            assert!(
+                cooling
+                    .iter()
+                    .any(|state| state.model.is_empty() && state.status == 429),
+                "{name}: a credential-wide cooldown: {cooling:?}"
+            );
+            assert!(
+                cooling.iter().all(|state| state.recover_in.is_none()),
+                "{name}: {cooling:?}"
+            );
+        }
     }
 }
 
@@ -768,5 +795,153 @@ async fn a_siwc_failure_leaves_the_outer_partition_usable() {
         let sent = proxy.upstream.http();
         assert_eq!(sent.len(), 2, "{name}");
         assert_eq!(sent[1].headers["authorization"], "Bearer at-FAKE", "{name}");
+    }
+}
+
+/// A `chatgpt` credential with its own ID, on `base_url`.
+fn pooled(id: &str, base_url: &str, websockets: bool) -> Credential {
+    let mut credential = credential(Profile::Chatgpt, base_url, websockets);
+    credential.id = id.into();
+    credential
+}
+
+const OVERLOADED: &str = r#"{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}"#;
+
+/// #245: the retry advice an upstream gives with an overload or a limit sets how long the
+/// account that answered stays out, on every transport, read where first-party Codex reads
+/// it (`codex_http_client::RetryAfter` at 44ccf394573c): an HTTP `Retry-After`, a
+/// `response.failed`'s `response.error.headers` (`sse/responses_error.rs:26-31`) and a
+/// wrapped WebSocket frame's `error.headers` before its `headers`
+/// (`endpoint/responses_websocket.rs:712-731`). An account's usage-limit reset outranks
+/// the advice; without advice the ordinary cooldown applies. The request fails over before
+/// anything was delivered, and the client gets the other account's answer unchanged: the
+/// advice is never written to the client.
+#[tokio::test]
+async fn upstream_retry_advice_sets_the_cooldown_on_every_transport() {
+    let completed = fixture("sse-completed");
+    let created = text(&completed.frames()[0]);
+    let with_retry_after = |mut reply: Reply, seconds: &str| {
+        reply.headers.push(("retry-after".into(), seconds.into()));
+        reply
+    };
+    let failed_overload = format!(
+        "event: response.created\ndata: {created}\n\nevent: response.failed\ndata: {}\n\n",
+        r#"{"type":"response.failed","response":{"id":"resp_fixture_1","status":"failed","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy","headers":{"retry-after":"90"}}}}"#
+    );
+    let wrapped_overload = r#"{"type":"error","status":503,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy","headers":{"retry-after":"45"}},"headers":{"retry-after":"12"}}"#;
+    let usage_limit = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":1800}}"#;
+    // (case, script, configuration, websockets, the cooling account's status, the wait)
+    let cases: Vec<(&str, Script, &str, bool, u16, u64)> = vec![
+        (
+            "HTTP 503 with Retry-After",
+            Script {
+                http: vec![
+                    with_retry_after(Reply::json(503, OVERLOADED), "120"),
+                    Reply::sse(completed.bytes()),
+                ],
+                ..Script::default()
+            },
+            "",
+            false,
+            503,
+            120,
+        ),
+        (
+            "HTTP 503 without advice",
+            Script {
+                http: vec![Reply::json(503, OVERLOADED), Reply::sse(completed.bytes())],
+                ..Script::default()
+            },
+            "",
+            false,
+            503,
+            60,
+        ),
+        (
+            "HTTP 429 usage limit with Retry-After",
+            Script {
+                http: vec![
+                    with_retry_after(Reply::json(429, usage_limit), "5"),
+                    Reply::sse(completed.bytes()),
+                ],
+                ..Script::default()
+            },
+            "",
+            false,
+            429,
+            1800,
+        ),
+        (
+            "in-stream overload held for bootstrap",
+            Script {
+                http: vec![Reply::sse(Bytes::from(failed_overload)), Reply::sse(completed.bytes())],
+                ..Script::default()
+            },
+            "codex:\n  stream-bootstrap-buffering: true\n",
+            false,
+            // The in-stream failure's own status: no outer status names it.
+            502,
+            90,
+        ),
+        (
+            "wrapped WebSocket overload",
+            Script {
+                ws: vec![
+                    vec![Bytes::from_static(wrapped_overload.as_bytes())],
+                    completed.frames(),
+                ],
+                ..Script::default()
+            },
+            "",
+            true,
+            503,
+            45,
+        ),
+    ];
+    let events: Vec<String> = completed.frames().iter().map(|f| text(f)).collect();
+    for (case, script, extra, websockets, status, wait) in cases {
+        let (proxy, rt) = proxy_with_config(script, extra, |url| {
+            vec![pooled("codex-a", url, websockets), pooled("codex-b", url, websockets)]
+        })
+        .await;
+        let body = client_body("http-request-full");
+        if websockets {
+            let frame = with(&without(&body, "stream"), "type", r#""response.create""#);
+            let mut socket = websocket(&proxy).await;
+            socket.send(Message::text(frame)).await.unwrap();
+            let (frames, closed) = turn(&mut socket).await;
+            assert_eq!(closed, None, "{case}: {frames:?}");
+            assert_eq!(frames, events, "{case}: the other account's events, unchanged");
+        } else {
+            let (got, headers, answer) = post_with_headers(&proxy, &body).await;
+            assert_eq!(
+                (got, answer.as_str()),
+                (200, text(&completed.bytes()).as_str()),
+                "{case}: the other account's stream, unchanged"
+            );
+            assert!(
+                headers.get("retry-after").is_none(),
+                "{case}: no advice reaches the client"
+            );
+        }
+        // A credential-wide cooldown also holds each model the account served.
+        let cooled: Vec<_> = ["codex-a", "codex-b"]
+            .into_iter()
+            .map(|id| rt.store().cooldowns(id))
+            .filter(|states| !states.is_empty())
+            .collect();
+        assert_eq!(
+            cooled.len(),
+            1,
+            "{case}: only the account that answered cools: {cooled:?}"
+        );
+        let wait = Duration::from_secs(wait);
+        for state in &cooled[0] {
+            assert_eq!(state.status, status, "{case}: {state:?}");
+            assert!(
+                state.remaining <= wait && state.remaining + Duration::from_secs(10) > wait,
+                "{case}: {state:?} for a wait of {wait:?}"
+            );
+        }
     }
 }

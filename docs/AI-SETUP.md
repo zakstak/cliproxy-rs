@@ -88,7 +88,7 @@ If no browser can open here (a server over SSH, a container, a remote sandbox), 
 - an SSH tunnel, run on their computer: `ssh -L 8317:127.0.0.1:8317 user@host` (use the port from `keys.env` on both sides), then open `http://127.0.0.1:8317/management.html` there;
 - or [Tailscale](MULTI-ACCOUNT.md#reach-the-proxy-from-other-machines) on both machines.
 
-Keep `server.host` on `127.0.0.1` for the tunnel. Never set it to `0.0.0.0` or `""` while `access.api-keys` is empty.
+Keep `server.host` on `127.0.0.1` for the tunnel. Never set it to `0.0.0.0` or `""` while `access.api-keys` is empty, and never set `access.allow-open-access: true`.
 
 Tell the user: the management key to sign in with is the `CLIPROXY_MANAGEMENT_KEY` line in `~/.cliproxy-rs/keys.env`, which they can show with `cat ~/.cliproxy-rs/keys.env` in their own terminal.
 

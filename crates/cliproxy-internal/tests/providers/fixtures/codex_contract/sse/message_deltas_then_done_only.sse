@@ -1,0 +1,18 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_fixture_244b"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"msg_partial","type":"message","role":"assistant","content":[],"phase":"partial_answer"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"First result."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"msg_partial","type":"message","role":"assistant","content":[{"type":"output_text","text":"First result."}],"phase":"partial_answer"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"World"}]}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_fixture_244b","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}}
+

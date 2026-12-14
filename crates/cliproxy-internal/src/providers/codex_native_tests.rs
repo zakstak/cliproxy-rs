@@ -920,6 +920,7 @@ async fn a_disabled_image_tool_is_refused_not_stripped() {
         id: "conn-image".into(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let error = executor()
         .execute_in_session(&credential(Kind::Key, &mock.url), req, &cfg, &session)
@@ -954,6 +955,7 @@ async fn a_home_is_compat_model_is_refused_for_the_credential() {
             id: format!("conn-compat-{compat}"),
             continuation: false,
             lease: None,
+            activity: None,
         };
         let frame = r#"{"type":"response.create","model":"gpt-test","input":[]}"#;
         let ws = executor()

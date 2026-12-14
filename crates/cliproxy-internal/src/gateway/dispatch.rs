@@ -297,9 +297,13 @@ pub enum Failure {
         cause: Option<String>,
         retry_after: Option<Duration>,
     },
-    /// Under `session-affinity-rebind-on: never`, the session's account cannot serve it
+    /// Under `session-affinity-rebind-on: never` or a model listed in
+    /// `session-affinity-rebind-on-models`, the session's account cannot serve it
     /// ([`AcquireError::Bound`]). Names no account.
-    Bound { retry_after: Option<Duration> },
+    Bound {
+        retry_after: Option<Duration>,
+        rule: crate::runtime::scheduler::NeverRule,
+    },
     /// Every candidate is cooling down for this model.
     Cooldown {
         model: String,
@@ -352,8 +356,8 @@ impl Failure {
             } => unavailable_text(code, "no auth available", providers, model, cause.as_deref()),
             // JSON, like `Cooldown`: OpenAI-shaped routes pass the code through, Claude
             // routes keep the message (which starts with the code).
-            Failure::Bound { .. } => gojson::sorted(&serde_json::json!({
-                "error": { "code": "session_auth_unavailable", "message": BOUND_TEXT }
+            Failure::Bound { rule, .. } => gojson::sorted(&serde_json::json!({
+                "error": { "code": "session_auth_unavailable", "message": bound_text(*rule) }
             })),
             Failure::Cooldown {
                 model,
@@ -401,6 +405,7 @@ impl Failure {
             }
             | Failure::Bound {
                 retry_after: Some(wait),
+                ..
             } if !wait.is_zero() => Some(ceil_seconds(*wait).max(1)),
             _ => None,
         }
@@ -418,9 +423,20 @@ impl Failure {
 
 /// [`Failure::Bound`]'s message: why the request failed and what the client can do, without
 /// naming the account.
-const BOUND_TEXT: &str = "session_auth_unavailable: the account this session is bound to is unavailable, and \
-     routing.session-affinity-rebind-on is never, so the session is not moved to another account; \
-     retry later or start a new session";
+fn bound_text(rule: crate::runtime::scheduler::NeverRule) -> &'static str {
+    match rule {
+        crate::runtime::scheduler::NeverRule::Global => {
+            "session_auth_unavailable: the account this session is bound to is unavailable, and \
+             routing.session-affinity-rebind-on is never, so the session is not moved to another account; \
+             retry later or start a new session"
+        }
+        crate::runtime::scheduler::NeverRule::Model => {
+            "session_auth_unavailable: the account this session is bound to is unavailable, and \
+             routing.session-affinity-rebind-on-models lists this model, so the session is not moved to \
+             another account; retry later or start a new session"
+        }
+    }
+}
 
 /// Go `enrichAuthSelectionError`: a selection error's `code: message` text with the
 /// providers, the model and the last upstream error.
@@ -769,7 +785,54 @@ fn bootstrap_retries(cfg: &Config) -> usize {
 
 /// Go handlers_stream.go: a stream that failed before its first payload is retried as a
 /// whole request when the status is statusless, auth, quota, timeout or 5xx.
+///
+/// The request counts as in flight (Go b285660f `beginInFlight`) from here, before
+/// credential selection, through every retry, until the response stream is dropped.
 pub async fn run_with_bootstrap_retries(rt: &Arc<Runtime>, call: Call, trace: &Trace) -> Result<Done, Failure> {
+    let in_flight = rt.begin_request();
+    if let Some(scope) = &in_flight {
+        let _ = trace.5.set(scope.handle());
+    }
+    let result = bootstrap_retries_counted(rt, call, trace).await;
+    match (result, in_flight) {
+        (Ok(Done::Stream { headers, first, rest }), Some(in_flight)) => Ok(Done::Stream {
+            headers,
+            first,
+            rest: InFlightStream {
+                inner: rest,
+                _in_flight: in_flight,
+            }
+            .boxed(),
+        }),
+        (result, _) => result,
+    }
+}
+
+/// A response stream that keeps its request in flight until the stream is dropped:
+/// after the rendered response handed what follows the stream's end (a `[DONE]`, say)
+/// to the connection, or when the client left.
+// ponytail: an HTTP count ends once hyper took the whole body, which may still sit in
+// the connection's write buffer. The shutdown drain does not use these counts: it waits
+// for the listener's connections (`crate::gateway::listener::Drain`). Counting to
+// transport completion here needs a per-connection flush signal from the listener.
+struct InFlightStream {
+    inner: ExecStream,
+    _in_flight: crate::runtime::in_flight::Scope,
+}
+
+impl futures_util::Stream for InFlightStream {
+    type Item = Result<Bytes, ExecError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.poll_next_unpin(cx)
+    }
+}
+
+/// [`run_with_bootstrap_retries`] inside its in-flight scope.
+async fn bootstrap_retries_counted(rt: &Arc<Runtime>, call: Call, trace: &Trace) -> Result<Done, Failure> {
     // Go resolves providers before the request runs: an unknown model never starts one.
     let resolved = route(rt, &rt.registry(), &call).map_err(|e| e.failure)?;
     // The usage record's prompt prefix is the client's.
@@ -876,6 +939,9 @@ pub struct Trace(
     Arc<crate::gateway::observability::Clock>,
     /// The client's prompt prefix (`crate::gateway::usage_record::prompt_prefix`).
     std::sync::OnceLock<String>,
+    /// The request's place in the standalone in-flight counts
+    /// ([`run_with_bootstrap_retries`]).
+    std::sync::OnceLock<crate::runtime::in_flight::Handle>,
 );
 
 impl Trace {
@@ -889,6 +955,7 @@ impl Trace {
                 .map(|log| log.capture_sink())
                 .unwrap_or_default(),
             crate::gateway::observability::current_clock(),
+            Default::default(),
             Default::default(),
         );
         if let Some(id) = id.filter(|id| !id.is_empty()) {
@@ -920,6 +987,9 @@ impl Trace {
     }
 
     pub(crate) fn selected(&self, credential: &crate::credential::Credential) {
+        if let Some(in_flight) = self.5.get() {
+            in_flight.selected(&registry::provider_key(credential));
+        }
         let index = crate::config::credentials::auth_index(credential);
         if index.is_empty() {
             return;
@@ -927,6 +997,18 @@ impl Trace {
         let request = self.1.get_or_init(request_id);
         let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{stamp}-{index}-{request}"));
+    }
+
+    /// The request's place in the standalone in-flight counts, when it is counted.
+    pub(crate) fn in_flight(&self) -> Option<crate::runtime::in_flight::Handle> {
+        self.5.get().cloned()
+    }
+
+    /// What a session turn's executor reports the activity of its response stream to
+    /// ([`crate::execution::ExecSession::activity`]): the request's in-flight count.
+    fn activity(&self) -> Option<crate::execution::TurnActivity> {
+        let handle = self.5.get()?.clone();
+        Some(crate::execution::TurnActivity(Arc::new(handle)))
     }
 
     /// The trace ID once a credential was selected.
@@ -1028,6 +1110,7 @@ async fn run_routed(
     let (cfg, policy) = rt.request_snapshot();
     let registry = rt.registry();
     let aliases = registry::global_aliases(&cfg);
+    let activity = trace.activity();
     let (selection_headers, selection_body) = call.selection_inputs();
     let session = crate::gateway::session::resolve(
         call.entry,
@@ -1171,9 +1254,9 @@ async fn run_routed(
                         signals: Box::new(signals),
                     });
                 }
-                Err(AcquireError::Bound { id, retry_after }) => {
+                Err(AcquireError::Bound { id, retry_after, rule }) => {
                     bound = Some(id);
-                    break Some(Failure::Bound { retry_after });
+                    break Some(Failure::Bound { retry_after, rule });
                 }
                 Err(AcquireError::Unavailable { retry_after, cause }) => {
                     break Some(Failure::Unavailable {
@@ -1189,7 +1272,9 @@ async fn run_routed(
                     });
                 }
             };
-            if policy.session_affinity_never_rebind && (selection.session.is_some() || selection.lcp.is_some()) {
+            if policy.session_affinity_rebind.never(&selection.model)
+                && (selection.session.is_some() || selection.lcp.is_some())
+            {
                 bound = Some(lease.credential.id.clone());
             }
             selection.exclude.push(lease.credential.id.clone());
@@ -1227,6 +1312,7 @@ async fn run_routed(
                 compact,
                 keep_model: call.selection_model.is_some(),
                 unauthorized: None,
+                activity: activity.as_ref(),
             };
             match attempt(rt, &cfg, &policy, &call, &request, usage.as_ref(), lease, target).await {
                 Attempt::Done(done) => return Ok(done),
@@ -1843,6 +1929,8 @@ async fn remote_round(
                 compact: cx.compact,
                 keep_model: cx.call.selection_model.is_some(),
                 unauthorized,
+                // Home mode counts no in-flight requests here (`Runtime::begin_request`).
+                activity: None,
             };
             let cancelled = lease
                 .remote_cancelled()
@@ -2022,6 +2110,8 @@ struct Target<'a> {
     /// Record an upstream 401 as a Home result (Go `reportHomeUnauthorized` for Home
     /// count-tokens attempts, which no executor reporter records).
     unauthorized: Option<&'a Arc<crate::gateway::usage_record::Facts>>,
+    /// A session turn's [`crate::execution::ExecSession::activity`].
+    activity: Option<&'a crate::execution::TurnActivity>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2125,6 +2215,7 @@ async fn attempt(
         };
         let mut tracker = start(&lease.credential, &mut req);
         let pick = pick.as_ref();
+        let activity = target.activity;
         let execute = |credential: Arc<crate::credential::Credential>, req: ExecRequest| async move {
             let credential = rt.for_executor(&credential);
             match &call.mode {
@@ -2132,6 +2223,7 @@ async fn attempt(
                 CallMode::SessionTurn(turn) => {
                     let session = crate::execution::ExecSession {
                         lease: pick.map(crate::gateway::home_session::Pick::lease),
+                        activity: activity.cloned(),
                         ..turn.session.clone()
                     };
                     rt.executors.execute_in_session(&credential, req, cfg, &session).await
@@ -2194,15 +2286,37 @@ async fn attempt(
                         return Attempt::Done(done);
                     };
                     return Attempt::Done(match done {
-                        Done::Stream { headers, first, rest } => {
+                        Done::Stream {
+                            headers,
+                            first,
+                            mut rest,
+                        } => {
                             // A good first chunk answers a bounded window's probe now,
                             // not when the stream ends.
                             lease.accepted();
-                            Done::Stream {
-                                headers,
-                                first,
-                                rest: Completing::new(rest, lease).boxed(),
-                            }
+                            // #262: a stream that already ended with its first payload
+                            // settles before the client has that payload.
+                            let ended = (!lease.is_remote())
+                                .then(|| futures_util::FutureExt::now_or_never(rest.next()))
+                                .flatten();
+                            let rest = match ended {
+                                Some(None) => {
+                                    lease.complete(Outcome::Success);
+                                    futures_util::stream::empty().boxed()
+                                }
+                                // A failure already queued is the outcome now, as a later
+                                // one is ([`Completing`]); the client still gets it.
+                                Some(Some(Err(error))) => {
+                                    lease.complete(Outcome::Failure(error.clone()));
+                                    futures_util::stream::iter([Err(error)]).boxed()
+                                }
+                                Some(Some(item)) => {
+                                    let rest = futures_util::stream::iter([item]).chain(rest).boxed();
+                                    Completing::new(rest, lease).boxed()
+                                }
+                                None => Completing::new(rest, lease).boxed(),
+                            };
+                            Done::Stream { headers, first, rest }
                         }
                         buffered => {
                             lease.complete(Outcome::Success);

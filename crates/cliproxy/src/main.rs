@@ -484,6 +484,28 @@ async fn shutdown_signal() {
     }
 }
 
+/// Every SIGINT and SIGTERM from now on, one message each: the first stops the server,
+/// a second one during a shutdown drain closes what still runs. One set of handlers,
+/// registered here, serves both, so no signal falls between them.
+fn shutdown_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler installs");
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler installs");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = term.recv() => {}
+            }
+            if tx.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
 /// Go `LoadConfigOptional`: in cloud deploy mode a missing, empty or undecodable file
 /// is an empty config (the server then stands by).
 fn load_config(path: &Path, optional: bool) -> anyhow::Result<Config> {
@@ -792,7 +814,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         args.password,
         args.local_model,
         home_config,
-        shutdown_signal(),
+        shutdown_signals(),
         None,
     )
     .await
@@ -903,10 +925,7 @@ async fn standalone_tui(
     } else {
         password
     };
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let shutdown = async {
-        let _ = stopped.await;
-    };
+    let (stop, stopped) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (listening, listener) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(serve(
         config,
@@ -914,7 +933,7 @@ async fn standalone_tui(
         password.clone(),
         local_model,
         home_config,
-        shutdown,
+        stopped,
         Some(listening),
     ));
     // No listener means serve failed; its error is logged below.
@@ -1106,13 +1125,18 @@ fn app(
         cliproxy_internal::gateway::safe_mode::router(rt, app)
     };
     // Go applies its CORS middleware to every route, not only management.
-    let app = app.layer(axum::middleware::from_fn(cliproxy_internal::gateway::management::cors));
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        rt.clone(),
+        cliproxy_internal::gateway::management::cors,
+    ));
     let app = cliproxy_internal::gateway::request_logging::router(management, app);
     let app = cliproxy_internal::gateway::body_limit::layer(rt, app);
     cliproxy_internal::gateway::observability::router(rt, app)
 }
 
-/// `listening` (standalone TUI only) receives the bound address and whether TLS is on.
+/// `stop`'s first message, or its senders all dropping, stops the server; a second message
+/// during a shutdown drain closes what still runs. `listening` (standalone TUI only)
+/// receives the bound address and whether TLS is on.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     config: Config,
@@ -1120,11 +1144,19 @@ async fn serve(
     password: String,
     local_model: bool,
     home_config: Option<cliproxy_internal::home::HomeConfig>,
-    shutdown: impl std::future::Future<Output = ()>,
+    mut stop: tokio::sync::mpsc::UnboundedReceiver<()>,
     listening: Option<tokio::sync::oneshot::Sender<(SocketAddr, bool)>>,
 ) -> anyhow::Result<()> {
     if config.api_keys.is_empty() && home_config.is_none() {
-        tracing::warn!("access.api-keys is empty: the proxy API is open to anyone who can reach it");
+        if config.allow_open_access() {
+            tracing::warn!(
+                "access.api-keys is empty and access.allow-open-access is on: the proxy API is open to anyone who can reach it"
+            );
+        } else {
+            tracing::warn!(
+                "access.api-keys is empty: the proxy API accepts requests from this machine only, and none from websites"
+            );
+        }
     }
     // Go `ensureAuthDir`: outside Home mode a missing auth-dir is created, so the
     // watcher has a folder to watch for the first login.
@@ -1221,11 +1253,13 @@ async fn serve(
     let app = heap_trim::layer(app);
     // Go's listener also serves the Redis protocol (usage queue) to management clients;
     // in Home mode it answers "ERR redis usage output disabled in home mode".
+    let drain = cliproxy_internal::gateway::listener::Drain::default();
     let mut server = Box::pin(cliproxy_internal::gateway::listener::serve_with_resp(
         listener,
         app,
         tls,
         Some(management),
+        drain.clone(),
     ));
     let mut home = home;
     // Go `cancelServiceRun`: a Home subscriber that stops on its own (an unsafe drain or
@@ -1246,37 +1280,93 @@ async fn serve(
             server_done = true;
             r.map_err(anyhow::Error::from)
         },
-        _ = shutdown => Ok(()),
+        _ = stop.recv() => Ok(()),
         _ = home_stopped => {
             home_failed = true;
             Err(anyhow::anyhow!("home subscriber stopped; shutting down"))
         }
     };
-    // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
-    // API requests while Home drains and flushes releases and pprof drains.
-    let cleanup = async {
-        if let Some((shutdown, task)) = home
-            && !home_failed
-        {
-            shutdown.cancel();
-            let _ = task.await;
-        }
-        pprof.shutdown().await;
-        advertiser.shutdown().await;
-        // A Codex refresh holding a credential file's lock writes its tokens first.
-        rt.shutdown_codex_refreshes().await;
-    };
-    tokio::pin!(cleanup);
-    if server_done {
-        cleanup.await;
-    } else {
-        tokio::select! {
-            _ = &mut cleanup => {},
-            _ = &mut server => cleanup.await,
-        }
+    // Go 73b86c7f `server.shutdown-timeout`, read now as Go reads its live config at
+    // Stop: running work may finish within this budget once the listener closes.
+    // Standalone only. In Home mode, Home's own drain settles its executions while the
+    // server still serves, and the server then closes at once as before, so nothing
+    // runs on that Home could no longer account for.
+    let budget = cliproxy_internal::gateway::listener::shutdown_timeout(&rt.config());
+    if budget.is_some() && home.is_some() {
+        tracing::info!("server.shutdown-timeout does not apply in Home mode; closing at once after Home settles");
     }
-    // Server.Stop closes the HTTP server without draining (http.Server.Close).
-    drop(server);
+    let budget = budget.filter(|_| home.is_none());
+    if let Some(budget) = budget {
+        // A second stop message, during the cleanup below too.
+        let interrupted = async {
+            if stop.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        };
+        // Server.Stop with a budget (http.Server.Shutdown): the listener stops accepting
+        // at once, and running work drains while pprof and discovery stop.
+        drop(server);
+        tracing::info!(
+            "shutdown: letting running requests finish for up to {}s",
+            budget.as_secs()
+        );
+        let draining = async {
+            tokio::select! {
+                drained = drain.drain(budget) => Some(drained),
+                // A second signal closes everything now, without waiting for the cleanup.
+                () = interrupted => {
+                    drain.close().await;
+                    None
+                }
+            }
+        };
+        let cleanup = async {
+            pprof.shutdown().await;
+            advertiser.shutdown().await;
+        };
+        let (drained, ()) = tokio::join!(draining, cleanup);
+        match drained {
+            Some(cliproxy_internal::gateway::listener::Drained::Finished) => {
+                tracing::info!("shutdown: running requests finished");
+            }
+            Some(cliproxy_internal::gateway::listener::Drained::Closed { open }) => {
+                tracing::warn!(
+                    "shutdown: {}s passed; closing {open} connections still running",
+                    budget.as_secs()
+                );
+            }
+            None => tracing::warn!("shutdown: second signal; closed running requests"),
+        }
+        // A Codex refresh holding a credential file's lock writes its tokens first; after
+        // the drain, since a request it let finish may still have needed a refresh.
+        rt.shutdown_codex_refreshes().await;
+    } else {
+        // Go v8.0.35 stops Home, pprof, discovery, then the API server. Keep serving
+        // API requests while Home drains and flushes releases and pprof drains.
+        let cleanup = async {
+            if let Some((shutdown, task)) = home
+                && !home_failed
+            {
+                shutdown.cancel();
+                let _ = task.await;
+            }
+            pprof.shutdown().await;
+            advertiser.shutdown().await;
+            // A Codex refresh holding a credential file's lock writes its tokens first.
+            rt.shutdown_codex_refreshes().await;
+        };
+        tokio::pin!(cleanup);
+        if server_done {
+            cleanup.await;
+        } else {
+            tokio::select! {
+                _ = &mut cleanup => {},
+                _ = &mut server => cleanup.await,
+            }
+        }
+        // Server.Stop closes the HTTP server without draining (http.Server.Close).
+        drop(server);
+    }
     // What the history recorder accepted is written before the process exits.
     if let Some(history) = rt.usage_queue().history()
         && !history.flush(std::time::Duration::from_secs(5)).await
@@ -1614,7 +1704,7 @@ mod tests {
         .unwrap();
         let config = Config::load(&path).unwrap();
         assert!(config.management.secret_key.is_empty());
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (listening, listener) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve(
             config,
@@ -1622,9 +1712,7 @@ mod tests {
             "fake-tui-password".into(),
             true,
             None,
-            async {
-                let _ = stopped.await;
-            },
+            stopped,
             Some(listening),
         ));
         let base = standalone_base_url(listener.await.unwrap()).unwrap();
@@ -1635,9 +1723,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The shutdown sequence with and without `server.shutdown-timeout`. With it, the
+    /// drain closes an idle Responses WebSocket with 1012 (service restart) before
+    /// `serve` returns. Without it (the default), `serve` returns without touching the
+    /// socket, as before.
+    #[tokio::test]
+    async fn shutdown_drains_only_with_a_timeout() {
+        use futures_util::StreamExt;
+        for (timeout, drained) in [(5, true), (0, false)] {
+            let dir = std::env::temp_dir().join(format!("cpa-drain-{timeout}-{}", std::process::id()));
+            let auth = dir.join("auth");
+            std::fs::create_dir_all(&auth).unwrap();
+            let path = dir.join("config.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "host: 127.0.0.1\nport: 0\nauth-dir: '{}'\nserver:\n  shutdown-timeout: {timeout}\n",
+                    auth.display()
+                ),
+            )
+            .unwrap();
+            let config = Config::load(&path).unwrap();
+            let (stop, stopped) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (listening, listener) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve(
+                config,
+                path,
+                "fake-tui-password".into(),
+                true,
+                None,
+                stopped,
+                Some(listening),
+            ));
+            let (addr, _) = listener.await.unwrap();
+            // No client key: loopback clients are admitted.
+            let mut socket = wreq::Client::new()
+                .websocket(format!("ws://{addr}/v1/responses"))
+                .send()
+                .await
+                .unwrap()
+                .into_websocket()
+                .await
+                .unwrap();
+            let _ = stop.send(());
+            tokio::time::timeout(std::time::Duration::from_secs(20), server)
+                .await
+                .expect("serve returns")
+                .unwrap()
+                .unwrap();
+            let next = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next()).await;
+            match next {
+                Ok(Some(Ok(wreq::ws::message::Message::Close(Some(frame))))) => {
+                    assert!(drained, "closed without a drain");
+                    assert_eq!(u16::from(frame.code), 1012);
+                }
+                Err(_) => assert!(!drained, "the drain left the socket open"),
+                other => panic!("{timeout}: {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Go `TestSIWCManagementRouteAccessControl`: the v8 SIWC bind route answers its
     /// own validation once authorized, 401 without the key, and 404 when management is
-    /// disabled or the node runs in Home mode.
+    /// disabled or the node runs in Home mode. The session-affinity release route (#254)
+    /// follows the same rules.
     #[tokio::test]
     async fn siwc_bind_route_follows_management_availability() {
         use tower::ServiceExt as _;
@@ -1646,12 +1796,27 @@ mod tests {
         let path = dir.join("config.yaml");
         std::fs::write(&path, format!("auth-dir: '{}'\n", dir.join("auth").display())).unwrap();
         let config = Config::load(&path).unwrap();
-        for (name, enabled, home, authorized, want) in [
+        let routes = [
+            (
+                "POST",
+                "/v8/management/oauth/siwc/bind",
+                &br#"{"error":"name is required"}"#[..],
+            ),
+            (
+                "DELETE",
+                "/v8/management/routing/session-affinity",
+                &br#"{"error":"session_id, auth_index, or name is required"}"#[..],
+            ),
+        ];
+        for ((name, enabled, home, authorized, want), (method, route, invalid)) in [
             ("authorized invalid target", true, false, true, 400),
             ("missing management key", true, false, false, 401),
             ("management disabled", false, false, true, 404),
             ("home disabled local API", true, true, true, 404),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| routes.map(|route| (case, route)))
+        {
             let executors = Executors {
                 claude: ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
                 codex: Default::default(),
@@ -1676,7 +1841,9 @@ mod tests {
             };
             let management =
                 cliproxy_internal::gateway::management::Management::with_options(rt.clone(), path.clone(), options);
-            let mut request = axum::http::Request::post("/v8/management/oauth/siwc/bind")
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(route)
                 .header("content-type", "application/json")
                 .extension(axum::extract::ConnectInfo(SocketAddr::from((
                     Ipv4Addr::LOCALHOST,
@@ -1691,11 +1858,11 @@ mod tests {
                 .unwrap();
             let status = response.status().as_u16();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(status, want, "{name}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(status, want, "{name} {route}: {}", String::from_utf8_lossy(&body));
             match want {
-                400 => assert_eq!(&body[..], br#"{"error":"name is required"}"#, "{name}"),
+                400 => assert_eq!(&body[..], invalid, "{name} {route}"),
                 // gin `AbortWithStatus`: no body.
-                404 => assert!(body.is_empty(), "{name}: {}", String::from_utf8_lossy(&body)),
+                404 => assert!(body.is_empty(), "{name} {route}: {}", String::from_utf8_lossy(&body)),
                 _ => {}
             }
         }

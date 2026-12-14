@@ -33,6 +33,11 @@ impl Group {
     fn sessions(&self) -> impl Iterator<Item = &String> {
         self.aliases.iter().map(|a| &a.2).chain(self.owner.thread.iter())
     }
+
+    /// The canonical model of the group's keys: a group binds keys of one model.
+    fn model(&self) -> &str {
+        &self.aliases[0].1
+    }
 }
 
 #[derive(Default)]
@@ -158,15 +163,42 @@ impl Cache {
         }
     }
 
-    /// Go `InvalidateAuth`: removes every group bound to `auth`.
-    pub fn invalidate(&mut self, auth: &str) {
+    /// Go `InvalidateAuth`: removes every group bound to `auth`; returns how many were
+    /// live at `now`.
+    pub fn invalidate(&mut self, auth: &str, now: Instant) -> usize {
         let ids: Vec<u64> = self
             .groups
             .iter()
             .filter(|(_, g)| g.auth == auth)
             .map(|(id, _)| *id)
             .collect();
+        self.remove_counting(ids, now)
+    }
+
+    /// Operator release (#254): removes every group that has one of `sessions` as an
+    /// alias, on any scope, model or caller, with the group's other aliases. A group
+    /// found only by its owner's thread, or a subagent's or fork's own group (which names
+    /// only its own session), stays. Returns how many were live at `now`. Cost: the
+    /// sessions' own groups.
+    pub fn release(&mut self, sessions: &[String], now: Instant) -> usize {
+        let mut ids: Vec<u64> = sessions
+            .iter()
+            .filter_map(|session| Some((session, self.sessions.get(session)?)))
+            .flat_map(|(session, ids)| {
+                ids.iter()
+                    .copied()
+                    .filter(|id| self.groups[id].aliases.iter().any(|a| a.2 == *session))
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.remove_counting(ids, now)
+    }
+
+    fn remove_counting(&mut self, ids: Vec<u64>, now: Instant) -> usize {
+        let live = ids.iter().filter(|id| now < self.groups[*id].deadline).count();
         ids.into_iter().for_each(|id| self.remove(id));
+        live
     }
 
     /// Drops expired groups at most every `ttl / 2`.
@@ -184,12 +216,12 @@ impl Cache {
         expired.into_iter().for_each(|id| self.remove(id));
     }
 
-    /// Removes groups bound to credentials `keep` rejects.
-    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+    /// Removes the groups `keep` rejects, by credential and canonical model.
+    pub fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
         let ids: Vec<u64> = self
             .groups
             .iter()
-            .filter(|(_, g)| !keep(&g.auth))
+            .filter(|(_, g)| !keep(&g.auth, g.model()))
             .map(|(id, _)| *id)
             .collect();
         ids.into_iter().for_each(|id| self.remove(id));
@@ -323,7 +355,7 @@ mod tests {
         );
         assert_eq!(cache.latest("worker-thread", "me", t0, |_| true).as_deref(), Some("d"));
         assert_eq!(cache.latest("worker-thread", "other", t0, |_| true), None);
-        cache.invalidate("d");
+        cache.invalidate("d", t0);
         let any = |_: &str| true;
         assert_eq!(cache.latest("parent", "me", t0, any).as_deref(), Some("b"));
         assert_eq!(cache.latest("parent", "me", t0, |id| id != "b").as_deref(), Some("a"));
@@ -335,8 +367,8 @@ mod tests {
         // A touch keeps the caller.
         cache.touch(&on("m1"), "a", t0, ttl);
         assert_eq!(cache.get_for(&on("m1"), "me", t0).as_deref(), Some("a"));
-        cache.invalidate("a");
-        cache.invalidate("b");
+        cache.invalidate("a", t0);
+        cache.invalidate("b", t0);
         cache.sweep(t0 + ttl, ttl);
         assert!(cache.is_empty(), "no session index left behind");
     }
@@ -378,7 +410,37 @@ mod tests {
         assert_eq!(cache.get(&key("pck:2"), t0).as_deref(), Some("b"));
         assert_eq!(cache.get(&key("conv:1"), t0).as_deref(), Some("b"));
         assert_eq!(cache.get(&key("pck:1"), t0), None);
-        cache.invalidate("b");
+        cache.invalidate("b", t0);
+        assert!(cache.is_empty());
+    }
+
+    /// #254: a release finds groups by alias on any scope, model or caller, removes their
+    /// other aliases, and leaves groups that name the session only as their thread or as
+    /// a subagent's parent. Only live groups count.
+    #[test]
+    fn release_removes_groups_by_alias_only() {
+        let ttl = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let mut cache = Cache::default();
+        let on = |model: &str, session: &str| ("codex".to_owned(), model.to_owned(), session.to_owned());
+        let owner = |caller: &str, thread: Option<&str>| Owner {
+            caller: caller.into(),
+            thread: thread.map(Into::into),
+        };
+        cache.bind("a", &owner("me", None), &[key("pck:1"), key("conv:1")], t0, ttl);
+        cache.bind("b", &owner("other", None), &[on("m2", "conv:1")], t0, ttl);
+        cache.bind("c", &owner("me", Some("conv:1")), &[on("m3", "codex:t")], t0, ttl);
+        cache.bind("d", &owner("me", None), &[key("conv:1:agent:x")], t0, ttl);
+        cache.bind("e", &owner("me", None), &[key("old")], t0 - ttl, ttl);
+        assert_eq!(cache.release(&["conv:1".into(), "missing".into()], t0), 2);
+        assert_eq!(cache.get(&key("pck:1"), t0), None, "its alias went with it");
+        assert_eq!(cache.get(&on("m2", "conv:1"), t0), None);
+        assert_eq!(cache.get(&on("m3", "codex:t"), t0).as_deref(), Some("c"), "thread only");
+        assert_eq!(cache.get(&key("conv:1:agent:x"), t0).as_deref(), Some("d"));
+        assert_eq!(cache.release(&["conv:1".into()], t0), 0, "idempotent");
+        assert_eq!(cache.release(&["old".into()], t0), 0, "expired, not counted");
+        assert_eq!(cache.invalidate("c", t0), 1);
+        assert_eq!(cache.release(&["conv:1:agent:x".into()], t0), 1);
         assert!(cache.is_empty());
     }
 

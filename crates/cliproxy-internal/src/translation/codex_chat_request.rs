@@ -142,11 +142,149 @@ pub(crate) fn service_tier(r: &Res<'_>) -> &'static str {
     }
 }
 
+/// A converted history call: the ID it is sent with, the ID the client gave it (empty
+/// when the client gave none) and whether a tool message has answered it.
 struct PendingCall {
     call_id: Vec<u8>,
     source_id: Vec<u8>,
     custom: bool,
     consumed: bool,
+}
+
+/// Why a Chat tool message has no call to answer.
+enum Unanswerable {
+    /// The ID names more than one call that could be meant.
+    Ambiguous,
+    /// No unanswered call has the ID, or the message has no ID and no call of the
+    /// latest assistant message is unanswered.
+    Missing,
+}
+
+/// The calls of a Chat history and which one each tool message answers.
+///
+/// Responses pairs a call and its output by `call_id` anywhere after the call: first-party
+/// Codex collects every output's `call_id` across the whole history and only adds an
+/// output for a call that has none (`core/src/context_manager/normalize.rs:21-60`
+/// `ensure_call_outputs_present`, `:171-230` `remove_orphan_outputs`). So a call the
+/// client gave an ID stays answerable across later user, system and assistant messages
+/// until a tool message names it, and the output stays where the client put it. A tool
+/// message without an ID, and an ID that one assistant message gives two calls, can only
+/// be resolved among the calls of the latest assistant message (its batch). Outside its
+/// batch, an ID answers a call only while exactly one unanswered call has it.
+#[derive(Default)]
+struct HistoryCalls {
+    calls: Vec<PendingCall>,
+    /// The latest assistant message's calls, until the next message that is not a tool
+    /// message, by the client's ID and by the sent ID.
+    batch: Vec<usize>,
+    batch_ids: HashMap<Vec<u8>, usize>,
+    /// The first entry of `batch` that may still be unanswered.
+    batch_next: usize,
+    batch_ambiguous: HashSet<Vec<u8>>,
+    /// Unanswered calls with a client ID, by that ID and by the sent ID.
+    unanswered: HashMap<Vec<u8>, Unanswered>,
+}
+
+/// The unanswered calls that one ID names: how many, and the XOR of their indexes, which
+/// is the call itself when only one is left.
+#[derive(Default)]
+struct Unanswered {
+    count: usize,
+    xor: usize,
+    /// One assistant message gave the ID to several calls, which were not sent and are
+    /// never answered, so the ID stays ambiguous.
+    duplicated: bool,
+}
+
+impl Unanswered {
+    fn toggle(&mut self, index: usize, add: bool) {
+        if add {
+            self.count += 1;
+        } else {
+            self.count -= 1;
+        }
+        self.xor ^= index;
+    }
+}
+
+impl HistoryCalls {
+    /// A message that is not a tool message ends the batch. The maps are replaced, not
+    /// cleared: clearing costs their peak capacity, so one large batch followed by many
+    /// small ones would cost more than the request's size.
+    fn end_batch(&mut self) {
+        self.batch.clear();
+        self.batch_ids = HashMap::new();
+        self.batch_next = 0;
+        self.batch_ambiguous = HashSet::new();
+    }
+
+    /// An ID that more than one call of the assistant message shares. Those calls are not
+    /// sent, and the ID no longer tells an earlier unanswered call apart from them.
+    fn duplicated_in_batch(&mut self, id: Vec<u8>) {
+        self.unanswered.entry(id.clone()).or_default().duplicated = true;
+        self.batch_ambiguous.insert(id);
+    }
+
+    fn is_duplicated_in_batch(&self, id: &[u8]) -> bool {
+        self.batch_ambiguous.contains(id)
+    }
+
+    /// Adds a call of the current batch.
+    fn declare(&mut self, call: PendingCall) {
+        let index = self.calls.len();
+        let (source, sent) = (call.source_id.clone(), call.call_id.clone());
+        self.calls.push(call);
+        self.batch.push(index);
+        self.batch_ids.entry(sent).or_insert(index);
+        if !source.is_empty() {
+            self.batch_ids.entry(source).or_insert(index);
+            self.track(index, true);
+        }
+    }
+
+    /// Adds `index` to, or removes it from, the unanswered calls of its client ID and of
+    /// its sent ID.
+    fn track(&mut self, index: usize, add: bool) {
+        let call = &self.calls[index];
+        self.unanswered
+            .entry(call.source_id.clone())
+            .or_default()
+            .toggle(index, add);
+        if call.call_id != call.source_id {
+            self.unanswered
+                .entry(call.call_id.clone())
+                .or_default()
+                .toggle(index, add);
+        }
+    }
+
+    /// The call a tool message with `tool_call_id` answers, now marked answered. A message
+    /// without an ID answers the batch's first unanswered call; one with an ID answers
+    /// the batch's call of that ID, else the one unanswered call of an earlier batch that
+    /// has it.
+    fn answer(&mut self, id: &[u8]) -> Result<&PendingCall, Unanswerable> {
+        let index = if id.is_empty() {
+            while self.batch_next < self.batch.len() && self.calls[self.batch[self.batch_next]].consumed {
+                self.batch_next += 1;
+            }
+            *self.batch.get(self.batch_next).ok_or(Unanswerable::Missing)?
+        } else if self.batch_ambiguous.contains(id) {
+            return Err(Unanswerable::Ambiguous);
+        } else if let Some(&index) = self.batch_ids.get(id).filter(|&&c| !self.calls[c].consumed) {
+            index
+        } else {
+            match self.unanswered.get(id) {
+                Some(calls) if calls.count == 1 && !calls.duplicated => calls.xor,
+                Some(calls) if calls.count > 1 || calls.duplicated => return Err(Unanswerable::Ambiguous),
+                _ => return Err(Unanswerable::Missing),
+            }
+        };
+        self.calls[index].consumed = true;
+        if !self.calls[index].source_id.is_empty() {
+            self.track(index, false);
+        }
+        Ok(&self.calls[index])
+    }
 }
 
 /// The Codex translated route's conversion (`docs/codex/CONTRACT.md` "Translated
@@ -251,31 +389,48 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
 
     gj::set_raw(&mut out, "input", b"[]");
     let mut items: Vec<Vec<u8>> = vec![];
-    let mut pending: Vec<PendingCall> = vec![];
-    let mut ambiguous: HashSet<Vec<u8>> = HashSet::new();
+    let mut history = HistoryCalls::default();
     let messages = gj::get(raw, "messages");
     if messages.is_array() {
-        for (i, m) in messages.array().iter().enumerate() {
+        let messages = messages.array();
+        // Every client call ID in the request is taken before any ID is synthesized or
+        // shortened, so a made-up ID never matches a call a later message declares.
+        let mut used: HashSet<Vec<u8>> = HashSet::new();
+        // The next `_N` to try when shortening each long client ID.
+        let mut next_attempt: HashMap<Vec<u8>, usize> = HashMap::new();
+        for m in &messages {
+            let calls = m.get("tool_calls");
+            if m.get("role").bytes().as_ref() != b"assistant" || !calls.is_array() {
+                continue;
+            }
+            for call in calls.array() {
+                let id = call.get("id").bytes();
+                if !id.is_empty() && matches!(call.get("type").bytes().as_ref(), b"function" | b"custom") {
+                    used.insert(id.into_owned());
+                }
+            }
+        }
+        for (i, m) in messages.iter().enumerate() {
             let role = m.get("role").bytes().into_owned();
             if role == b"tool" {
                 let tool_call_id = m.get("tool_call_id").bytes().into_owned();
-                if !tool_call_id.is_empty() && ambiguous.contains(&tool_call_id) {
+                let call = match history.answer(&tool_call_id) {
+                    Ok(call) => call,
                     // Strict: a result whose call cannot be told apart is refused.
-                    if strict {
-                        drops.drop_part("tool message for a duplicated tool call id");
+                    Err(Unanswerable::Ambiguous) => {
+                        if strict {
+                            drops.drop_part("tool message for a duplicated tool call id");
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let Some(call) = pending.iter_mut().find(|c| {
-                    !c.consumed && (tool_call_id.is_empty() || c.source_id == tool_call_id || c.call_id == tool_call_id)
-                }) else {
                     // Strict: a result without its call is refused, not dropped.
-                    if strict {
-                        drops.drop_part("tool message without a matching tool call");
+                    Err(Unanswerable::Missing) => {
+                        if strict {
+                            drops.drop_part("tool message without a matching tool call");
+                        }
+                        continue;
                     }
-                    continue;
                 };
-                call.consumed = true;
                 let mut output = b"{}".to_vec();
                 let kind = if call.custom {
                     "custom_tool_call_output"
@@ -293,8 +448,7 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
                 items.push(output);
                 continue;
             }
-            pending.clear();
-            ambiguous.clear();
+            history.end_batch();
             let mut msg = b"{}".to_vec();
             gj::set_str(&mut msg, "type", "message");
             gj::set_str(
@@ -388,15 +542,15 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
             }
             let calls = calls.array();
             let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
-            let mut used: HashSet<Vec<u8>> = HashSet::new();
             for call in &calls {
                 let id = call.get("id").bytes().into_owned();
                 if resolve(call).is_some() && !id.is_empty() {
-                    *counts.entry(id.clone()).or_default() += 1;
-                    used.insert(id);
+                    *counts.entry(id).or_default() += 1;
                 }
             }
-            ambiguous.extend(counts.into_iter().filter(|(_, n)| *n > 1).map(|(id, _)| id));
+            for (id, _) in counts.into_iter().filter(|(_, n)| *n > 1) {
+                history.duplicated_in_batch(id);
+            }
             for (j, call) in calls.iter().enumerate() {
                 let Some((custom, name, input)) = resolve(call) else {
                     if strict {
@@ -406,7 +560,7 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
                     continue;
                 };
                 let source_id = call.get("id").bytes().into_owned();
-                if !source_id.is_empty() && ambiguous.contains(&source_id) {
+                if !source_id.is_empty() && history.is_duplicated_in_batch(&source_id) {
                     if strict {
                         drops.drop_part("duplicated tool call id");
                     }
@@ -434,19 +588,27 @@ fn convert(model: &str, raw: &[u8], stream: bool, strict: bool) -> Result<Vec<u8
                 if shortened != call_id {
                     // Go shortens `call_id + "_N"` until the result is unused. Every candidate
                     // keeps the same first bytes, so `call_id` is hashed once and each attempt
-                    // only feeds its `_N`: linear however many candidates a client occupies.
+                    // only feeds its `_N`. A long ID that several messages repeat resumes at
+                    // its next untried `_N`, so the search stays linear in the request.
                     use sha2::Digest;
                     let prefix = sha2::Sha256::new_with_prefix(&call_id);
-                    let mut attempt = 1;
-                    while used.contains(&shortened) {
-                        let sum = prefix.clone().chain_update(format!("_{attempt}")).finalize();
-                        shortened = with_hash_suffix(&call_id, &sum);
+                    let next = next_attempt.entry(call_id.clone()).or_insert(0);
+                    let mut attempt = *next;
+                    loop {
+                        if attempt > 0 {
+                            let sum = prefix.clone().chain_update(format!("_{attempt}")).finalize();
+                            shortened = with_hash_suffix(&call_id, &sum);
+                        }
+                        if !used.contains(&shortened) {
+                            break;
+                        }
                         attempt += 1;
                     }
+                    *next = attempt + 1;
                     used.insert(shortened.clone());
                     call_id = shortened;
                 }
-                pending.push(PendingCall {
+                history.declare(PendingCall {
                     call_id: call_id.clone(),
                     source_id,
                     custom,
@@ -919,5 +1081,264 @@ mod tests {
                 .iter()
                 .any(|v| v["type"] == "function_call")
         );
+    }
+}
+
+/// #244: which call a Chat tool message answers, across the messages between them.
+/// Responses pairs an output with its call by `call_id` anywhere after the call
+/// (first-party `core/src/context_manager/normalize.rs:21-60`), so each output keeps its
+/// place and the call ID it names.
+#[cfg(test)]
+mod call_pairing_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn call(id: Option<&str>, name: &str) -> Value {
+        let mut call = json!({"type":"function","function":{"name":name,"arguments":"{}"}});
+        if let Some(id) = id {
+            call["id"] = json!(id);
+        }
+        call
+    }
+
+    fn assistant(calls: Vec<Value>) -> Value {
+        json!({"role":"assistant","content":null,"tool_calls":calls})
+    }
+
+    fn tool(id: &str, content: &str) -> Value {
+        json!({"role":"tool","tool_call_id":id,"content":content})
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"role":"user","content":text})
+    }
+
+    fn run(messages: Vec<Value>, strict: bool) -> Result<Vec<Value>, String> {
+        let body = serde_json::to_vec(&json!({"model":"gpt-test","messages":messages})).unwrap();
+        let out = convert("gpt-test", &body, false, strict).map_err(|e| e.0)?;
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        Ok(out["input"].as_array().unwrap().clone())
+    }
+
+    /// Each input item as `kind:call_id` for calls and outputs, `role:text` for messages,
+    /// and `output=...` beside an output.
+    fn shape(items: &[Value]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item["type"].as_str().unwrap() {
+                "message" => format!(
+                    "{}:{}",
+                    item["role"].as_str().unwrap(),
+                    item["content"][0]["text"].as_str().unwrap_or_default()
+                ),
+                kind if kind.ends_with("_output") => {
+                    format!("{kind}:{} output={}", item["call_id"].as_str().unwrap(), item["output"])
+                }
+                kind => format!("{kind}:{}", item["call_id"].as_str().unwrap()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_result_after_intervening_messages_answers_its_call_in_place() {
+        let messages = vec![
+            user("weather?"),
+            assistant(vec![call(Some("call_a"), "weather"), call(Some("call_b"), "time")]),
+            tool("call_b", "noon"),
+            json!({"role":"system","content":"A reminder."}),
+            user("still there?"),
+            json!({"role":"assistant","content":"Waiting for the weather tool."}),
+            tool("call_a", "18C"),
+        ];
+        let want = [
+            "user:weather?",
+            "function_call:call_a",
+            "function_call:call_b",
+            "function_call_output:call_b output=\"noon\"",
+            "developer:A reminder.",
+            "user:still there?",
+            "assistant:Waiting for the weather tool.",
+            "function_call_output:call_a output=\"18C\"",
+        ];
+        for strict in [false, true] {
+            assert_eq!(shape(&run(messages.clone(), strict).unwrap()), want, "strict={strict}");
+        }
+    }
+
+    #[test]
+    fn calls_of_several_batches_keep_their_own_results_and_kinds() {
+        let messages = vec![
+            user("go"),
+            assistant(vec![call(Some("call_a"), "first")]),
+            user("and also"),
+            json!({"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_b","type":"custom","custom":{"name":"patch","input":"*** Begin"}}
+            ]}),
+            tool("call_b", "patched"),
+            user("now the first"),
+            tool("call_a", "first done"),
+        ];
+        let want = [
+            "user:go",
+            "function_call:call_a",
+            "user:and also",
+            "custom_tool_call:call_b",
+            "custom_tool_call_output:call_b output=\"patched\"",
+            "user:now the first",
+            "function_call_output:call_a output=\"first done\"",
+        ];
+        for strict in [false, true] {
+            assert_eq!(shape(&run(messages.clone(), strict).unwrap()), want, "strict={strict}");
+        }
+    }
+
+    #[test]
+    fn results_that_name_no_call_or_an_ambiguous_one_are_not_paired() {
+        // A tool message without an ID answers only the latest assistant message's calls.
+        let unnamed = vec![
+            user("go"),
+            assistant(vec![call(Some("call_a"), "first")]),
+            user("later"),
+            json!({"role":"tool","content":"which?"}),
+        ];
+        // Two unanswered calls share `call_x`; after the batch that declared the second,
+        // the ID could mean either.
+        let reused = vec![
+            user("go"),
+            assistant(vec![call(Some("call_x"), "first")]),
+            user("again"),
+            assistant(vec![call(Some("call_x"), "second")]),
+            user("later"),
+            tool("call_x", "which?"),
+        ];
+        // An ID one assistant message gives two calls stays ambiguous after its batch.
+        let duplicated = vec![
+            user("go"),
+            assistant(vec![call(Some("call_y"), "first")]),
+            user("again"),
+            assistant(vec![call(Some("call_y"), "second"), call(Some("call_y"), "third")]),
+            user("later"),
+            tool("call_y", "which?"),
+        ];
+        let cases = [
+            (unnamed, "tool message without a matching tool call"),
+            (reused.clone(), "tool message for a duplicated tool call id"),
+            // Strict refuses the duplicated calls themselves first.
+            (duplicated, "duplicated tool call id"),
+        ];
+        for (messages, refusal) in cases {
+            let err = run(messages.clone(), true).unwrap_err();
+            assert!(err.contains(refusal), "{err}");
+            let items = run(messages, false).unwrap();
+            assert!(
+                !shape(&items).iter().any(|s| s.contains("output=")),
+                "the registered pair drops it: {:?}",
+                shape(&items)
+            );
+        }
+
+        // Inside the batch that reused it, the ID names that batch's call. Once that one
+        // is answered, the ID names the one call left without a result.
+        let mut answered_in_batch = reused[..4].to_vec();
+        answered_in_batch.push(tool("call_x", "second done"));
+        answered_in_batch.push(user("and the first?"));
+        answered_in_batch.push(tool("call_x", "first done"));
+        for strict in [false, true] {
+            let items = run(answered_in_batch.clone(), strict).unwrap();
+            assert_eq!(
+                shape(&items)[1..],
+                [
+                    "function_call:call_x",
+                    "user:again",
+                    "function_call:call_x",
+                    "function_call_output:call_x output=\"second done\"",
+                    "user:and the first?",
+                    "function_call_output:call_x output=\"first done\"",
+                ],
+                "strict={strict}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answered_id_may_be_reused_and_answered_later() {
+        let messages = vec![
+            user("go"),
+            assistant(vec![call(Some("call_1"), "first")]),
+            tool("call_1", "one"),
+            user("again"),
+            assistant(vec![call(Some("call_1"), "second")]),
+            user("later"),
+            tool("call_1", "two"),
+        ];
+        let want = [
+            "user:go",
+            "function_call:call_1",
+            "function_call_output:call_1 output=\"one\"",
+            "user:again",
+            "function_call:call_1",
+            "user:later",
+            "function_call_output:call_1 output=\"two\"",
+        ];
+        for strict in [false, true] {
+            assert_eq!(shape(&run(messages.clone(), strict).unwrap()), want, "strict={strict}");
+        }
+    }
+
+    #[test]
+    fn a_synthesized_id_never_takes_a_later_client_id() {
+        // The first assistant message is `messages[1]`, so its ID-less call would be
+        // `call_missing_1_0`, which a later call already uses.
+        let messages = vec![
+            user("go"),
+            assistant(vec![call(None, "first")]),
+            json!({"role":"tool","content":"one"}),
+            user("again"),
+            assistant(vec![call(Some("call_missing_1_0"), "second")]),
+            user("later"),
+            tool("call_missing_1_0", "two"),
+        ];
+        let items = run(messages, false).unwrap();
+        let shapes = shape(&items);
+        let first = items[1]["call_id"].as_str().unwrap();
+        assert_ne!(first, "call_missing_1_0", "{shapes:?}");
+        assert_eq!(shapes[2], format!("function_call_output:{first} output=\"one\""));
+        assert_eq!(
+            shapes[4..],
+            [
+                "function_call:call_missing_1_0",
+                "user:later",
+                "function_call_output:call_missing_1_0 output=\"two\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_id_repeated_across_messages_gets_a_distinct_short_id_each_time() {
+        let long = "x".repeat(80);
+        let mut messages = vec![];
+        for n in 0..4 {
+            messages.push(user(&format!("turn {n}")));
+            messages.push(assistant(vec![call(Some(&long), "first")]));
+            messages.push(tool(&long, &format!("result {n}")));
+        }
+        let items = run(messages, false).unwrap();
+        let calls: Vec<&str> = items
+            .iter()
+            .filter(|v| v["type"] == "function_call")
+            .map(|v| v["call_id"].as_str().unwrap())
+            .collect();
+        let outputs: Vec<(&str, &str)> = items
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .map(|v| (v["call_id"].as_str().unwrap(), v["output"].as_str().unwrap()))
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.iter().collect::<HashSet<_>>().len(), 4, "{calls:?}");
+        assert!(calls.iter().all(|id| id.len() <= 64), "{calls:?}");
+        for (n, (call, (output_id, output))) in calls.iter().zip(&outputs).enumerate() {
+            assert_eq!(call, output_id);
+            assert_eq!(*output, format!("result {n}"));
+        }
     }
 }

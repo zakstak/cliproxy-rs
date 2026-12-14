@@ -36,6 +36,7 @@ observability:
 | `port` | The port, `8317` by default. |
 | `tls.enable`, `tls.cert`, `tls.key` | Serve HTTPS on the same port with this certificate and key file. |
 | `max-request-body-bytes` | The largest request body accepted, in bytes; `0` (the default) or a negative value sets no limit. A larger body gets `413` before it is processed: on the client routes and the Management API. As in Go, a streamed body whose JSON value or multipart form ends before the limit is handled from the bytes before it. Changes apply to the next request. The client routes also stop at 64 MiB whatever this says. The older top-level `max-request-body-bytes` also works; the one under `server` wins. |
+| `shutdown-timeout` | How long a shutdown lets running requests finish, in whole seconds. `0` (the default) or a negative value closes at once, as before. With a positive value the server stops accepting connections on SIGINT or SIGTERM, lets running requests and Responses WebSocket turns finish and reach their clients, and closes whatever still runs when the time is up, within a few more seconds. A second signal closes everything at once. The value is read at shutdown, so a reloaded config applies. Ignored in Home mode. The older top-level `shutdown-timeout` also works; the one under `server` wins. See [Differences from Go](DIFFERENCES-FROM-GO.md#shutdown-drain). |
 | `github-token` | A GitHub token. CLIProxyAPI sends it to the GitHub API ahead of the `GITHUB_TOKEN` environment variable: on its release checks, its panel downloads and plugin store requests that no `plugins.store-auth` rule covers. cliproxy-rs keeps the setting but sends it nowhere: its release check sends no token, its dashboard is built in, and it has no plugin store. Management API config reads show it, as in CLIProxyAPI. The older top-level `github-token` also works; the one under `server` wins. |
 | `trusted-proxies` | Addresses of reverse proxies or tunnels whose `X-Forwarded-For` header is trusted. Set it when a tunnel on the same machine forwards requests, for example `[127.0.0.1, "::1"]`. See [running it safely](INSTALL.md#running-it-safely). |
 
@@ -43,14 +44,15 @@ observability:
 
 | Setting | What it does |
 |---|---|
-| `api-keys` | The client keys your tools send, as `Authorization: Bearer <key>`, `x-api-key`, `x-goog-api-key` or `?key=`. Keep at least one; with an empty list anyone who can reach the server can use it. |
+| `api-keys` | The client keys your tools send, as `Authorization: Bearer <key>`, `x-api-key`, `x-goog-api-key` or `?key=`. Keep at least one. With an empty list, only programs on this computer can use the proxy, and browser requests from websites are refused; see `allow-open-access`. To serve other machines, set a key. |
+| `allow-open-access` | A cliproxy-rs addition, `false` by default. It applies only while `api-keys` is empty. With `false`, a request must come from a loopback address (127.0.0.0/8 or `::1`) and carry none of the headers a tunnel or reverse proxy adds (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`). A relay on this computer that adds none of them, such as an SSH port forward, looks local, so anyone who can use it can use the proxy. It must be addressed to `localhost`, a `.localhost` name or a loopback address (its `Host`), so a web page on a domain that resolves to 127.0.0.1 is refused. A browser request from another website is refused too: one whose `Origin` is not http(s) on `localhost` or a loopback address, or whose `Sec-Fetch-Site` is `cross-site` or `same-site`. A local web app on another port, and a desktop app that sends an `app://` or `null` origin, count as other websites; give them a client key instead. Refused requests get `403`, and only loopback origins get CORS headers. With `true`, anyone who can reach the port can use the proxy and any website can read its answers, as with CLIProxyAPI. Changes apply without a restart. Home mode is always open, since Home checks every request's key. See [Differences from Go](DIFFERENCES-FROM-GO.md#keyless-proxy-and-browser-requests). |
 
 ## management
 
 | Setting | What it does |
 |---|---|
 | `secret-key` | The dashboard and Management API password. A plaintext value is replaced by its bcrypt hash on first start. The `MANAGEMENT_PASSWORD` environment variable works too. When neither is set, the management API is off. |
-| `allow-remote` | `false` (the default) accepts management requests from this computer only. |
+| `allow-remote` | `false` (the default) accepts management requests from this computer only. Whatever its value, a browser request from another website is refused with `403` before the key is checked, and management answers carry no CORS headers. The dashboard served from the proxy's own address, scripts and the TUI keep working. Five wrong keys from one address block it for 30 minutes; a request with no key does not count. |
 | `disable-control-panel` | `true` stops serving the dashboard at `/management.html`; the Management API keeps working. |
 
 ## oauth
@@ -110,6 +112,7 @@ How the server picks an account for each request. [MULTI-ACCOUNT.md](MULTI-ACCOU
 | `session-affinity` | `true` keeps a conversation on the account that served its first request. If omitted, the server default is `false`, as in Go. |
 | `session-affinity-ttl` | How long a conversation stays bound to its account, `"1h"` by default. |
 | `session-affinity-rebind-on` | `any` (default) moves a conversation to another account when its account cools down, fails or is disabled. `never` keeps it on its account and fails its requests while that account is unavailable. Needs `session-affinity: true`. [Never move a conversation](MULTI-ACCOUNT.md#never-move-a-conversation) explains it. |
+| `session-affinity-rebind-on-models` | A list of models whose conversations are never moved, as with `never`, while other models follow `session-affinity-rebind-on`. Name the model as clients request it; letter case and a thinking suffix such as `(high)` are ignored. Empty by default. Needs `session-affinity: true`. |
 | `retry.request-retry` | Extra rounds over the accounts after a failed attempt, `0` by default. |
 | `retry.max-retry-credentials` | At most this many accounts tried per round; `0` means all of them. |
 | `retry.max-retry-interval` | The longest wait, in seconds, for an account to come out of cooldown before retrying; `0` means do not wait. |
@@ -145,10 +148,10 @@ Uncomment the block to use it. `oauth-request-scoped-errors` is the legacy spell
 
 | Setting | What it does |
 |---|---|
-| `proxy-url` | An outbound proxy for every upstream request, such as `socks5://127.0.0.1:1080` or `http://proxy:3128`. A single account can use its own proxy instead; see [per-account proxies](MULTI-ACCOUNT.md#per-account-proxies-and-request-shaping). |
+| `proxy-url` | An outbound proxy for every upstream request and for remote model catalog downloads (`models`), such as `socks5://127.0.0.1:1080` or `http://proxy:3128`. `direct` or `none` bypasses every proxy, including `HTTPS_PROXY` and `HTTP_PROXY`. A single account can use its own proxy instead for its upstream requests; see [per-account proxies](MULTI-ACCOUNT.md#per-account-proxies-and-request-shaping). |
 | `tls-handshake-timeout-seconds` | Seconds a new connection to `api.anthropic.com` (Claude) or `chatgpt.com` (Codex) may take to be ready, so a server that accepts the connection but never answers the TLS handshake fails the attempt and request retry can engage. The default `0` waits indefinitely. It never limits a request once connected. In cliproxy-rs it also covers the DNS lookup, the TCP connect and a proxy's CONNECT, which Go leaves unbounded. |
 
-`payload` rules (`default`, `default-raw`, `override`, `override-raw`, `filter`) change the body sent to every provider except Codex: a request served by a Codex credential reaches it as the client sent it, whatever the rule's model or protocol ([docs/codex/CONTRACT.md](codex/CONTRACT.md#settings)). The `codex` protocol still matches other providers that speak it, such as xAI. With `multimedia.disable-image-generation` on, a Codex request that carries an `image_generation` tool is refused instead of having the tool removed.
+`payload` rules (`default`, `default-raw`, `override`, `override-raw`, `filter`) change the body sent to every provider except Codex: a request served by a Codex credential reaches it as the client sent it, whatever the rule's model or protocol ([docs/codex/CONTRACT.md](codex/CONTRACT.md#settings)). The `codex` protocol still matches other providers that speak it, such as xAI. With `multimedia.disable-image-generation` on, a Codex request that carries an `image_generation` tool is refused instead of having the tool removed. The mode is global: Go v8.1's per-credential `disable-image-generation` on an API key or key group is refused when the config loads ([DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md#per-credential-image-generation-mode)).
 
 Claude accounts ignore `HTTPS_PROXY` and `HTTP_PROXY`. Without an explicit proxy, they connect directly. Set `requests.proxy-url` or the account's `proxy_url` when you need one. Claude API keys pointed at a custom, non-Anthropic base URL use the standard transport, which can inherit environment proxies.
 
@@ -199,7 +202,7 @@ While a history store is open, every upstream attempt is tracked as if `observab
 
 | Setting | What it does |
 |---|---|
-| `catalog`, `codex-catalog` | Where the model catalog (`models.json`) and the Codex client catalog come from: an absolute local path or an `http`/`https` URL. Empty keeps the default. Any other value, such as a relative path, `~/models.json` or a `file://` URL, refuses the config, as in CLIProxyAPI v8.0.35. Each catalog is read at start (the default Codex client catalog when it is first needed) and every three hours; see [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md). |
+| `catalog`, `codex-catalog` | Where the model catalog (`models.json`) and the Codex client catalog come from: an absolute local path or an `http`/`https` URL. Empty keeps the default. Any other value, such as a relative path, `~/models.json` or a `file://` URL, refuses the config, as in CLIProxyAPI v8.0.35. Each catalog is read at start (the default Codex client catalog when it is first needed) and every three hours. A URL, and the default, is downloaded through `proxy-url`; if `proxy-url` is not a usable proxy URL, the download fails and the last valid catalog stays. See [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md). |
 
 To read both catalogs now instead of waiting for the next three-hourly read, send `POST /v8/management/models/refresh` (or `POST /v8/management/routing/model-definitions/refresh`) with the management key:
 

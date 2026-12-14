@@ -3071,3 +3071,87 @@ async fn multiline_and_repeated_terminal_events_are_accounted_once() {
         }
     }
 }
+
+/// #246: research main `bd88bcfa05ee` sends the response exclusions on every Responses
+/// request (`core/src/client.rs:3087-3125`); an empty value opts out of the defaults
+/// (`core/tests/suite/client_websockets.rs:357-384`). A native request carries each line
+/// upstream as the client sent it, on both profiles, with the body unchanged.
+#[tokio::test]
+async fn response_exclusions_reach_the_upstream_as_the_client_sent_them() {
+    for api_key in [false, true] {
+        let proxy = native(
+            api_key,
+            Script {
+                http: vec![Reply::sse(format!("data: {REAL_END}\n\n"))],
+                ..Script::default()
+            },
+            "",
+        )
+        .await;
+        let full = routed("http-request-full");
+        let headers = [
+            ("user-agent", CODEX_UA),
+            ("x-codex-exclude", "tools,usage.attribution"),
+            ("x-codex-exclude-stream-fields", "delta.sequence_number"),
+            ("x-codex-exclude-stream-fields", ""),
+        ];
+        let (status, _, _) = post(&proxy.url, "/v1/responses", &headers, full.clone()).await;
+        assert_eq!(status, 200);
+        let sent = proxy.upstream.http();
+        assert_eq!(sent.len(), 1);
+        let lines = |name: &str| -> Vec<&[u8]> { sent[0].headers.get_all(name).iter().map(|v| v.as_bytes()).collect() };
+        assert_eq!(lines("x-codex-exclude"), vec![&b"tools,usage.attribution"[..]]);
+        assert_eq!(
+            lines("x-codex-exclude-stream-fields"),
+            vec![&b"delta.sequence_number"[..], &b""[..]]
+        );
+        assert_eq!(sent[0].body.as_ref(), full.as_bytes());
+    }
+}
+
+/// #246: a first-party Codex client under its integration's own originator (the
+/// app-server's `clientInfo.name`, pinned `app-server/src/startup_config.rs:94`) still
+/// sends `x-codex-window-id` or `x-codex-turn-metadata` (`core/src/responses_metadata.rs:390-416`),
+/// and it gets the context-window `response.failed` Codex compacts on (#5). The same
+/// originator without that metadata is not taken for a Codex client.
+#[tokio::test]
+async fn codex_clients_with_their_own_originator_get_the_failure_codex_compacts_on() {
+    let context = r#"{"type":"error","error":{"code":"context_length_exceeded","message":"too long"},"response_id":"resp_ctx","sequence_number":2}"#;
+    let failed = r#"data: {"type":"response.failed","sequence_number":2,"response":{"id":"resp_ctx","object":"response","status":"failed","error":{"code":"context_length_exceeded","message":"too long"}}}"#
+        .to_owned()
+        + "\n\n";
+    let integration = [
+        ("user-agent", "acme_ide/1.0.0 (Linux 6.0; x86_64) vscode"),
+        ("originator", "acme_ide"),
+    ];
+    for (metadata, codex) in [
+        (
+            Some(("x-codex-window-id", "019a0000-0000-7000-8000-00000000000b:0")),
+            true,
+        ),
+        (Some(("x-codex-turn-metadata", r#"{"turn_id":"turn-1"}"#)), true),
+        (Some(("x-codex-window-id", " ")), false),
+        (None, false),
+    ] {
+        let proxy = native(
+            false,
+            Script {
+                http: vec![Reply::sse(format!("data: {context}\n\ndata: {REAL_END}\n\n"))],
+                ..Script::default()
+            },
+            "",
+        )
+        .await;
+        let mut headers = integration.to_vec();
+        headers.extend(metadata);
+        let (status, _, answer) = post(&proxy.url, "/v1/responses", &headers, routed("http-request-full")).await;
+        if codex {
+            assert_eq!((status, answer.as_str()), (200, failed.as_str()), "{metadata:?}");
+        } else {
+            assert!(
+                !answer.contains(r#""type":"response.failed""#),
+                "{metadata:?}: {status} {answer}"
+            );
+        }
+    }
+}

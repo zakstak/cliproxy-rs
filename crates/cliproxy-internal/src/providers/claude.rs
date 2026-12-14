@@ -565,7 +565,10 @@ impl ClaudeExecutor {
             return Ok(ExecResponse {
                 status: 200,
                 headers: Default::default(),
-                body: ResponseBody::Buffered(render(&tokens::count(body.as_bytes())?)),
+                body: ResponseBody::Buffered(render(&tokens::count(
+                    body.as_bytes(),
+                    tokens::Origin::of(ctx.first_party),
+                )?)),
                 omitted: Default::default(),
             });
         }

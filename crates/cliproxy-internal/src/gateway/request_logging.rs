@@ -70,10 +70,10 @@ pub(crate) fn unrouted(mut response: Response) -> Response {
 pub(crate) async fn response(request: Request, next: Next) -> Response {
     let sink = request.extensions().get::<RequestLog>().cloned();
     let head = request.method() == "HEAD";
-    let cors = request.extensions().get::<crate::gateway::management::Cors>().is_some();
+    let cors = request.extensions().get::<crate::gateway::management::Cors>().cloned();
     let mut response = next.run(request).await;
-    if cors {
-        crate::gateway::management::cors_headers(&mut response);
+    if let Some(cors) = &cors {
+        crate::gateway::management::cors_headers(&mut response, cors);
     }
     match sink {
         Some(sink) => capture_response(sink, head, response).await,
@@ -185,7 +185,7 @@ async fn capture(State(state): State<CaptureState>, mut request: Request, next: 
             response: Vec::new(),
             response_spool: None,
             streaming: false,
-            streaming_failed: false,
+            stream_capture: StreamCapture::Intact,
             detached: false,
             metadata_ready: false,
             websocket_done: false,
@@ -931,8 +931,8 @@ async fn spool_response(file: File, mut rx: tokio::sync::mpsc::Receiver<Bytes>, 
     }
     failed |= file.flush().await.is_err();
     drop(file);
-    if let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-        record.streaming_failed = failed;
+    if failed && let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        record.stream_capture = StreamCapture::Failed;
     }
     sink.finish(false).await;
 }
@@ -976,9 +976,13 @@ impl HttpBody for ResponseBody {
             && let Some(bytes) = frame.data_ref()
         {
             if let Some(chunks) = &self.chunks {
-                let _ = chunks.try_send(bytes.clone());
                 if let Some(record) = self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
                     record.api_timestamp.get_or_insert_with(Local::now);
+                    // Keep only a contiguous prefix. Hold the sender until the body ends
+                    // so an overflow cannot finalize a still-open request.
+                    if record.stream_capture == StreamCapture::Intact && chunks.try_send(bytes.clone()).is_err() {
+                        record.stream_capture = StreamCapture::Truncated;
+                    }
                 }
             } else if let Some(record) = self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
                 let config = record.state.rt.config();
@@ -1220,6 +1224,13 @@ impl Section {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum StreamCapture {
+    Intact,
+    Truncated,
+    Failed,
+}
+
 struct Record {
     state: CaptureState,
     enabled: bool,
@@ -1244,7 +1255,7 @@ struct Record {
     response: Vec<u8>,
     response_spool: Option<Spool>,
     streaming: bool,
-    streaming_failed: bool,
+    stream_capture: StreamCapture,
     detached: bool,
     metadata_ready: bool,
     websocket_done: bool,
@@ -1263,7 +1274,7 @@ struct Record {
 
 impl Record {
     async fn finish(mut self) {
-        if self.streaming_failed {
+        if self.stream_capture == StreamCapture::Failed {
             return;
         }
         let config = self.state.rt.config();
@@ -1321,11 +1332,11 @@ impl Record {
                 if self.format(&mut content, decompress_error).is_ok() {
                     let mut payload = serde_json::Map::new();
                     let mut headers: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-                    for (name, value) in &self.headers {
+                    for (name, value) in logged_request_headers(&self.headers) {
                         headers
-                            .entry(header_name(name.as_str()))
+                            .entry(name)
                             .or_default()
-                            .push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+                            .push(String::from_utf8_lossy(&value).into_owned());
                     }
                     if !headers.is_empty() {
                         payload.insert("headers".into(), serde_json::to_value(headers).unwrap());
@@ -1417,7 +1428,11 @@ impl Record {
             writeln!(out, "Upstream Transport: {upstream}")?;
         }
         write!(out, "Timestamp: {}\n\n\n=== HEADERS ===\n", timestamp(self.timestamp))?;
-        headers(out, &self.headers, true)?;
+        for (name, value) in logged_request_headers(&self.headers) {
+            write!(out, "{name}: ")?;
+            out.write_all(&value)?;
+            out.write_all(b"\n")?;
+        }
         out.write_all(b"\n\n")?;
         if !websocket {
             out.write_all(b"=== REQUEST BODY ===\n")?;
@@ -1455,7 +1470,7 @@ impl Record {
             return Ok(());
         }
         write!(out, "=== RESPONSE ===\nStatus: {}\n", self.status)?;
-        headers(out, &self.response_headers, false)?;
+        response_headers(out, &self.response_headers)?;
         if let Some(spool) = &self.response_spool
             && self.redact_sdp
         {
@@ -1485,7 +1500,9 @@ impl Record {
                 write!(out, "\n[DECOMPRESSION ERROR: {error}]")?;
             }
         }
-        if !self.streaming {
+        if self.stream_capture == StreamCapture::Truncated {
+            out.write_all(b"\n[RESPONSE BODY TRUNCATED: capture queue full]\n")?;
+        } else if !self.streaming {
             out.write_all(b"\n")?;
         }
         Ok(())
@@ -1913,12 +1930,18 @@ fn masked_header(name: &str, value: &[u8]) -> Vec<u8> {
     }
 }
 
-fn headers(out: &mut dyn Write, headers: &HeaderMap, mask: bool) -> io::Result<()> {
+/// Both the formatted request log and Home's separate header map use these values.
+fn logged_request_headers(headers: &HeaderMap) -> impl Iterator<Item = (String, Vec<u8>)> {
+    headers.iter().map(|(name, value)| {
+        let name = name.as_str();
+        (header_name(name), masked_header(name, value.as_bytes()))
+    })
+}
+
+fn response_headers(out: &mut dyn Write, headers: &HeaderMap) -> io::Result<()> {
     for (name, value) in headers {
         write!(out, "{}: ", header_name(name.as_str()))?;
-        if mask {
-            out.write_all(&masked_header(name.as_str(), value.as_bytes()))?;
-        } else if cookie(name.as_str()) {
+        if cookie(name.as_str()) {
             out.write_all(REDACTED.as_bytes())?;
         } else {
             out.write_all(value.as_bytes())?;
@@ -2444,6 +2467,11 @@ mod tests {
                 .method("POST")
                 .uri("/fixture")
                 .header("authorization", "Bearer 1234567890")
+                .header("x-api-key", "ab")
+                .header("cookie", "sid=first-session")
+                .header("cookie", "sid=second-session")
+                .header("x-trace", "first")
+                .header("x-trace", "second")
                 .body(Body::empty())
                 .unwrap();
             request.extensions_mut().insert(RequestId("fixture-request-id".into()));
@@ -2465,9 +2493,15 @@ mod tests {
             if let Some(payload) = captured.first() {
                 let payload: serde_json::Value = serde_json::from_slice(payload).unwrap();
                 assert_eq!(payload["request_id"], "fixture-request-id");
-                assert_eq!(payload["headers"]["Authorization"][0], "Bearer 1234567890");
+                let headers = &payload["headers"];
+                assert_eq!(headers["Authorization"][0], "Bearer 1234...7890");
+                assert_eq!(headers["X-Api-Key"][0], "...");
+                assert_eq!(headers["Cookie"], serde_json::json!([REDACTED, REDACTED]));
+                assert_eq!(headers["X-Trace"], serde_json::json!(["first", "second"]));
                 let content = payload["request_log"].as_str().unwrap();
                 assert!(content.contains("Authorization: Bearer 1234...7890"));
+                assert!(content.contains("X-Api-Key: ..."));
+                assert_eq!(content.matches("Cookie: <redacted>").count(), 2);
                 assert!(content.contains(
                     "=== RESPONSE ===\nStatus: 500\nContent-Type: text/plain; charset=utf-8\n\nfixture error\n"
                 ));
@@ -2492,8 +2526,10 @@ mod tests {
         );
         let mut app = router(
             &state,
-            crate::gateway::app(state.rt.clone(), rest)
-                .layer(axum::middleware::from_fn(crate::gateway::management::cors)),
+            crate::gateway::app(state.rt.clone(), rest).layer(axum::middleware::from_fn_with_state(
+                state.rt.clone(),
+                crate::gateway::management::cors,
+            )),
         );
         for method in ["POST", "HEAD"] {
             let response = app
@@ -2501,6 +2537,8 @@ mod tests {
                     HttpRequest::builder()
                         .method(method)
                         .uri("/fixture")
+                        // No client keys: CORS goes to loopback origins only.
+                        .header("origin", "http://localhost:5173")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -2514,7 +2552,7 @@ mod tests {
             let contents: Vec<_> = logs(&dir).iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
             if contents.len() == 2 && contents.iter().all(|s| s.ends_with("outbound\n\n")) {
                 for content in contents {
-                    assert!(content.contains("Access-Control-Allow-Origin: *"));
+                    assert!(content.contains("Access-Control-Allow-Origin: http://localhost:5173"));
                     assert_eq!(content.contains("Content-Length: 9"), content.contains("Method: HEAD"));
                 }
                 break;
@@ -3786,6 +3824,38 @@ mod tests {
         assert!(capture.lock().unwrap().bytes().is_err());
         assert_eq!(capture.lock().unwrap().captured, 0);
         drop(capture);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_log_queue_marks_the_saved_prefix_without_changing_the_response() {
+        use futures_util::FutureExt;
+
+        let dir = scratch();
+        let state = management(&dir, true, false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| {
+            tx.send(log).unwrap();
+            async {
+                let frames = (0..102).map(|i| Ok::<_, io::Error>(Bytes::from(format!("data: {i}\n\n"))));
+                let body = Body::from_stream(futures_util::stream::iter(frames));
+                ([("content-type", "text/event-stream")], body).into_response()
+            }
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::post("/v1/responses").body(Body::empty()).unwrap();
+        let response = app.call(request).await.unwrap();
+        let log = rx.try_recv().unwrap();
+        // Poll all frames before the writer can run on this single-thread runtime.
+        let forwarded = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .now_or_never()
+            .expect("capture must not wait for the writer")
+            .unwrap();
+        let expected: String = (0..102).map(|i| format!("data: {i}\n\n")).collect();
+        assert_eq!(forwarded, expected);
+        log.finished().await;
+        let saved = std::fs::read_to_string(&logs(&dir)[0]).unwrap();
+        assert!(saved.ends_with("data: 99\n\n\n[RESPONSE BODY TRUNCATED: capture queue full]\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

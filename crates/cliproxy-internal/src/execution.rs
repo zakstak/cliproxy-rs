@@ -1003,6 +1003,39 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// Orders an executor's admission of new work against the server starting a drain.
+#[derive(Default)]
+pub(crate) struct DrainAdmission {
+    started: tokio_util::sync::CancellationToken,
+    gate: std::sync::Mutex<()>,
+}
+
+impl DrainAdmission {
+    pub(crate) fn start(&self) {
+        let _gate = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.started.cancel();
+    }
+
+    /// Reserves work and publishes its activity before the start signal can be observed.
+    /// The reservation must be synchronous and must not perform the work itself.
+    pub(crate) fn admit<T>(&self, reserve: impl FnOnce() -> T) -> Option<T> {
+        let _gate = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.is_draining()).then(reserve)
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.started.is_cancelled()
+    }
+
+    pub(crate) async fn draining(&self) {
+        self.started.cancelled().await;
+    }
+
+    pub(crate) async fn run_until_draining<F: Future>(&self, future: F) -> Option<F::Output> {
+        self.started.run_until_cancelled(future).await
+    }
+}
+
 /// A long-lived downstream connection (the Responses WebSocket, `GET /v1/responses`)
 /// whose turns can share upstream state. It travels next to an [`ExecRequest`] in
 /// `crate::providers::Executors::execute_in_session`. Executors that pool upstream sockets key
@@ -1021,6 +1054,36 @@ pub struct ExecSession {
     /// `Options.ExecutionLifecycle`). An executor that pools the upstream socket hands
     /// the pick to it; the pick then lasts as long as the socket.
     pub lease: Option<SessionLease>,
+    /// The turn's place in the standalone in-flight counts (`crate::runtime::in_flight`).
+    /// The turn counts as running until its response stream ends. An executor whose
+    /// stream outlives the requests it answers (Codex response steering) reports through
+    /// it when one runs; `None` when nothing counts (Home mode, tests).
+    pub activity: Option<TurnActivity>,
+}
+
+/// Whether a request runs on a response stream that outlives the requests it answers.
+pub trait StreamActivity: Send + Sync {
+    /// `running`: the stream owes its client a reply, or holds one the client has not
+    /// taken yet. Reported on each change.
+    fn running(&self, running: bool);
+}
+
+/// A shared [`StreamActivity`], compared by identity.
+#[derive(Clone)]
+pub struct TurnActivity(pub std::sync::Arc<dyn StreamActivity>);
+
+impl PartialEq for TurnActivity {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TurnActivity {}
+
+impl fmt::Debug for TurnActivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TurnActivity")
+    }
 }
 
 /// A Home pick a pooled upstream socket can keep beyond the turn (Go

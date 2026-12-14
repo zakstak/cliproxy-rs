@@ -74,9 +74,12 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
             }));
             ([("content-type", "text/event-stream")], Body::from_stream(broken)).into_response()
         }
-        Mode::BeforeCommit | Mode::AfterCommit => {
-            ([("content-type", "text/event-stream")], "data: recovered\n\n").into_response()
-        }
+        // A complete Claude stream: only `message_stop` completes one (#262).
+        Mode::BeforeCommit | Mode::AfterCommit => (
+            [("content-type", "text/event-stream")],
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"recovered\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        )
+            .into_response(),
         _ => ([("content-type", "application/json")], "{\"ok\":true}").into_response(),
     }
 }

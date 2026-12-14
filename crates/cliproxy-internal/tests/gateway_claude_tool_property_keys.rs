@@ -317,3 +317,87 @@ async fn chat_stream_forwards_argument_fragments_as_they_arrive() {
         ]
     );
 }
+
+/// A root `oneOf` reaches Claude folded into one object (#260): the shared renamed key
+/// keeps both branches' values and the client gets its own key back. A strict tool with
+/// that union is refused before anything is sent, since Claude would enforce the wider
+/// folded schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_union_schemas_fold_and_strict_ones_are_refused() {
+    let dir = auth_dir("chat-union");
+    let up = Arc::new(Up::default());
+    let upstream_url = serve(axum::Router::new().fallback(upstream).with_state(up.clone())).await;
+    let url = proxy(&dir, &upstream_url).await;
+    let schema = json!({"oneOf": [
+        {"type": "object", "properties": {
+            "not[labels]": {"type": "string", "enum": ["bug"], "description": "Exclude labels"},
+            "state": {"const": "opened"}
+        }, "required": ["not[labels]"]},
+        {"type": "object", "properties": {
+            "not[labels]": {"type": "string", "enum": ["wip"]},
+            "state": {"const": "closed"}
+        }, "required": ["state"]}
+    ]});
+    let chat = |strict: bool| {
+        json!({"model": "claude-opus-4-6",
+            "tools": [{"type": "function", "function": {"name": "list_merge_requests", "strict": strict, "parameters": schema}}],
+            "messages": [{"role": "user", "content": "hi"}]})
+    };
+
+    let (status, body) = post(&url, "/v1/chat/completions", &chat(true)).await;
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("`oneOf`"));
+    assert!(up.bodies.lock().unwrap().is_empty(), "nothing reaches Claude");
+
+    let (status, body) = post(&url, "/v1/chat/completions", &chat(false)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (sent, _) = last_sent(&up);
+    assert_eq!(
+        sent,
+        json!({"type": "object", "properties": {
+            "not_labels_": {"type": "string", "enum": ["bug", "wip"], "description": "Exclude labels"},
+            "state": {"enum": ["opened", "closed"]}
+        }})
+    );
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let call = &body["choices"][0]["message"]["tool_calls"][0]["function"];
+    assert_eq!(args(&call["arguments"]), want());
+
+    // Responses documents strict arguments as matching the schema too, and an omitted
+    // `strict` as falling back to best effort for a schema strict mode cannot take.
+    let responses = |strict: Value| {
+        let mut tool = json!({"type": "function", "name": "list_merge_requests", "parameters": schema});
+        if !strict.is_null() {
+            tool["strict"] = strict;
+        }
+        json!({"model": "claude-opus-4-6", "tools": [tool],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]})
+    };
+    let before = up.bodies.lock().unwrap().len();
+    let (status, body) = post(&url, "/v1/responses", &responses(json!(true))).await;
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("`list_merge_requests`") && text.contains("`oneOf`"),
+        "{text}"
+    );
+    assert_eq!(up.bodies.lock().unwrap().len(), before, "nothing reaches Claude");
+    for strict in [json!(false), Value::Null] {
+        let (status, body) = post(&url, "/v1/responses", &responses(strict.clone())).await;
+        assert_eq!(status, 200, "{strict}: {}", String::from_utf8_lossy(&body));
+        let (sent, _) = last_sent(&up);
+        assert_eq!(
+            sent["properties"]["state"],
+            json!({"enum": ["opened", "closed"]}),
+            "{strict}"
+        );
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let call = body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "function_call")
+            .unwrap();
+        assert_eq!(args(&call["arguments"]), want());
+    }
+}

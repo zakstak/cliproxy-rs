@@ -71,7 +71,7 @@ fn app(dir: &std::path::Path, yaml: &str) -> (axum::Router, Arc<cliproxy_interna
     // crates/cliproxy/src/main.rs, without Home, observability and the heap trimmer.
     let app = cliproxy_internal::gateway::app(rt.clone(), management::router(state.clone()));
     let app = cliproxy_internal::gateway::safe_mode::router(&rt, app);
-    let app = app.layer(axum::middleware::from_fn(management::cors));
+    let app = app.layer(axum::middleware::from_fn_with_state(rt.clone(), management::cors));
     let app = cliproxy_internal::gateway::request_logging::router(&state, app);
     (cliproxy_internal::gateway::body_limit::layer(&rt, app), rt)
 }

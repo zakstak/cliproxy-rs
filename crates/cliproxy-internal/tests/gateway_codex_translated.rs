@@ -1585,3 +1585,119 @@ async fn unexpressible_custom_tools_are_refused_before_the_send() {
         assert!(proxy.upstream.http().is_empty(), "nothing sent: {answer}");
     }
 }
+
+/// #244: a Chat tool message answers its call by `tool_call_id` across the messages
+/// between them, and the output keeps its place. First-party Codex pairs calls and outputs
+/// by `call_id` across the whole history (`core/src/context_manager/normalize.rs:21-60`),
+/// so the upstream receives the caller's order and IDs, nothing moved or invented.
+#[tokio::test]
+async fn a_tool_result_after_intervening_messages_keeps_its_call_and_place() {
+    let mut request = chat_request(false);
+    request["messages"] = json!([
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+        ]},
+        {"role": "system", "content": "The tool is slow."},
+        {"role": "user", "content": "Still waiting?"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "18C"}
+    ]);
+    let proxy = proxy(vec![completed()], "").await;
+    let (status, answer) = post(&proxy.url, "/v1/chat/completions", &request).await;
+    assert_eq!(status, 200, "{answer}");
+    let body = sent(&proxy);
+    let order: Vec<(String, String)> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let kind = item["type"].as_str().unwrap().to_owned();
+            let detail = match kind.as_str() {
+                "message" => item["role"].as_str().unwrap().to_owned(),
+                _ => item["call_id"].as_str().unwrap().to_owned(),
+            };
+            (kind, detail)
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("message", "user"),
+        ("function_call", "call_1"),
+        ("message", "developer"),
+        ("message", "user"),
+        ("function_call_output", "call_1"),
+    ]
+    .iter()
+    .map(|(k, d)| ((*k).to_owned(), (*d).to_owned()))
+    .collect();
+    assert_eq!(order, want, "{body}");
+    assert_eq!(items(&body, "function_call_output")[0]["output"], "18C", "{body}");
+}
+
+/// A Chat answer's assistant text: a buffered completion's `content`, or a stream's
+/// content deltas joined in order.
+fn chat_text(answer: &str) -> String {
+    if let Ok(completion) = serde_json::from_str::<Value>(answer) {
+        return completion["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+    }
+    answer
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|e| e["choices"][0]["delta"]["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// #244: every message of an answer reaches the client once and in order, streamed and
+/// buffered alike, whether its text streamed as deltas or arrived only on its
+/// `output_item.done`. Deltas count for the message they belong to: one message's deltas
+/// neither hide another message's done-only text nor let its own text repeat. A Claude
+/// client gets one text block per message; a Chat client gets the texts joined as a
+/// buffered answer joins them (OpenAI's `Response.output_text` joins with nothing). No
+/// `phase` is read or shown.
+#[tokio::test]
+async fn each_answer_message_reaches_the_client_once_in_order() {
+    let cases = [
+        ("sse-messages-done-only", ["Hello", "World"]),
+        ("sse-message-deltas-then-done-only", ["First result.", "World"]),
+        ("sse-overlapping-messages", ["Hello", "World"]),
+    ];
+    for (name, texts) in cases {
+        for stream in [true, false] {
+            let claude = proxy(vec![Reply::sse(fixture(name).bytes())], "").await;
+            let (status, answer) = post(&claude.url, "/v1/messages", &claude_request(stream)).await;
+            assert_eq!(status, 200, "{name} stream={stream}: {answer}");
+            let blocks = claude_blocks(&answer);
+            // The probe streams the second message before the first one ends, so a
+            // stream shows it first; a buffered answer follows output order.
+            let mut want: Vec<Value> = texts.iter().map(|t| json!({"type": "text", "text": t})).collect();
+            if stream && name == "sse-overlapping-messages" {
+                want.reverse();
+            }
+            assert_eq!(blocks, want, "{name} stream={stream}: {answer}");
+            for absent in ["phase", "commentary", "partial_answer", "thinking"] {
+                assert!(
+                    !answer.contains(absent),
+                    "{name} stream={stream}: no {absent}: {answer}"
+                );
+            }
+
+            let chat = proxy(vec![Reply::sse(fixture(name).bytes())], "").await;
+            let (status, answer) = post(&chat.url, "/v1/chat/completions", &chat_request(stream)).await;
+            assert_eq!(status, 200, "{name} stream={stream}: {answer}");
+            let mut want: Vec<&str> = texts.to_vec();
+            if stream && name == "sse-overlapping-messages" {
+                want.reverse();
+            }
+            assert_eq!(chat_text(&answer), want.concat(), "{name} stream={stream}: {answer}");
+            for absent in ["phase", "commentary", "partial_answer", "reasoning_content\":\""] {
+                assert!(
+                    !answer.contains(absent),
+                    "{name} stream={stream}: no {absent}: {answer}"
+                );
+            }
+        }
+    }
+}

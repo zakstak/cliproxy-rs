@@ -3,11 +3,13 @@
 //! availability gate (internal/api/server_management.go, server_reload.go) and the
 //! global CORS middleware (internal/api/server_middleware.go).
 //!
-//! Order matters and is Go's: availability (404, empty body) -> version headers ->
-//! active ban (403) -> remote policy (403) -> missing secret (403) -> missing key
-//! (401, counted) -> local password -> MANAGEMENT_PASSWORD -> bcrypt (401, counted).
-//! The fifth counted failure bans the client IP for 30 minutes. "Local" means the
-//! client IP text is exactly `127.0.0.1` or `::1`, after trusted-proxy resolution.
+//! Order: availability (404, empty body) -> a browser request from another website
+//! (403, never counted; cliproxy-rs only) -> version headers -> active ban (403) ->
+//! remote policy (403) -> missing secret (403) -> missing key (401, not counted, where
+//! Go counts it) -> local password -> MANAGEMENT_PASSWORD -> bcrypt (401, counted).
+//! The fifth counted failure bans the client IP for 30 minutes, so only wrong keys can
+//! ban an address (docs/DIFFERENCES-FROM-GO.md). "Local" means the client IP text is
+//! exactly `127.0.0.1` or `::1`, after trusted-proxy resolution.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,8 +222,9 @@ impl Access {
         if secret.is_empty() && self.env_secret.is_empty() && !(local && self.local_secret) {
             return Err((StatusCode::FORBIDDEN, "remote management key not set".into()));
         }
+        // Go counts a missing key too; here only a wrong key does, so a request any page
+        // or RESP client can send without a key cannot lock out the dashboard.
         if provided.is_empty() {
-            self.fail(ip);
             return Err((StatusCode::UNAUTHORIZED, "missing management key".into()));
         }
         let matches = |want: &[u8]| !want.is_empty() && bool::from(want.ct_eq(provided));
@@ -305,6 +308,14 @@ pub(crate) async fn guard(State(state): State<Arc<Management>>, req: Request, ne
     if !state.access.available() {
         return not_found();
     }
+    if from_another_website(&req) {
+        let mut response = json_error(
+            StatusCode::FORBIDDEN,
+            "management requests from another website are refused",
+        );
+        version_headers(response.headers_mut());
+        return response;
+    }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let ip = state.access.client_ip(peer, req.headers());
     let local = ip == "127.0.0.1" || ip == "::1";
@@ -318,13 +329,52 @@ pub(crate) async fn guard(State(state): State<Arc<Management>>, req: Request, ne
     response
 }
 
-/// Go's global CORS middleware: every response is cross-origin readable and every
-/// OPTIONS request ends with 204 before routing or authentication.
-#[derive(Clone)]
-pub(crate) struct Cors;
+/// A browser request from another website, refused before authentication so it never
+/// counts towards a ban. The browser's `Sec-Fetch-Site` decides when present, since a
+/// reverse proxy may rewrite `Host`; without it, an `Origin` must name the request's
+/// own host. A request with neither (curl, the TUI, a script) is not a website's.
+fn from_another_website(req: &Request) -> bool {
+    let headers = req.headers();
+    match headers.get("sec-fetch-site") {
+        Some(_) => crate::gateway::access::cross_site(headers),
+        None => headers
+            .get(header::ORIGIN)
+            .is_some_and(|o| !crate::gateway::access::same_origin(o.as_bytes(), headers, req.uri())),
+    }
+}
 
-pub async fn cors(mut req: Request, next: Next) -> Response {
-    req.extensions_mut().insert(Cors);
+/// The `Access-Control-Allow-Origin` a request's response carries, if any.
+#[derive(Clone)]
+pub(crate) struct Cors(Option<HeaderValue>);
+
+impl Cors {
+    /// Go grants every origin (`*`). cliproxy-rs grants none on management routes, and
+    /// in the keyless local-only mode only a loopback origin the access check admits,
+    /// echoed back (docs/DIFFERENCES-FROM-GO.md "CORS").
+    fn of(rt: &crate::runtime::Runtime, req: &Request) -> Self {
+        let path = super::percent_decode(req.uri().path());
+        let management = ["/v0/management", "/v8/management"].iter().any(|base| {
+            path.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        Self(if management {
+            None
+        } else if crate::gateway::access::local_only(rt, &rt.config()) {
+            req.headers()
+                .get(header::ORIGIN)
+                .filter(|_| crate::gateway::access::refuse_request(req).is_none())
+                .cloned()
+        } else {
+            Some(HeaderValue::from_static("*"))
+        })
+    }
+}
+
+/// Go's global CORS middleware: every OPTIONS request ends with 204 before routing or
+/// authentication, and responses carry the CORS headers [`Cors::of`] allows.
+pub async fn cors(State(rt): State<Arc<crate::runtime::Runtime>>, mut req: Request, next: Next) -> Response {
+    let cors = Cors::of(&rt, &req);
+    req.extensions_mut().insert(cors.clone());
     let mut preflight = None;
     let mut response = if req.method() == Method::OPTIONS {
         preflight = Some(preflight_allow_headers(req.headers()));
@@ -336,8 +386,8 @@ pub async fn cors(mut req: Request, next: Next) -> Response {
         // axum adds `Allow` to method fallbacks; gin's NoRoute 404 has none.
         response.headers_mut().remove(header::ALLOW);
     }
-    cors_headers(&mut response);
-    if let Some(allow) = preflight {
+    cors_headers(&mut response, &cors);
+    if let Some(allow) = preflight.filter(|_| cors.0.is_some()) {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow);
@@ -355,10 +405,29 @@ const ALLOWED_REQUEST_HEADERS: &str =
 
 /// The inner request-log snapshot must see CORS headers before axum framing.
 /// Only [`cors`] answers a preflight, so the request-independent list is right here.
-pub(crate) fn cors_headers(response: &mut Response) {
+/// A response [`Cors`] grants nothing carries no CORS headers at all, including those a
+/// handler set (the SSE helper's `*`, as in Go's handlers).
+pub(crate) fn cors_headers(response: &mut Response, cors: &Cors) {
     let headers = response.headers_mut();
+    let Some(origin) = &cors.0 else {
+        for name in [
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            header::ACCESS_CONTROL_MAX_AGE,
+        ] {
+            headers.remove(name);
+        }
+        return;
+    };
+    // An echoed origin varies by request, so caches must key on it.
+    if origin != "*" && !headers.get_all(header::VARY).iter().any(|v| v == "Origin") {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
     for (name, value) in [
-        ("Access-Control-Allow-Origin", "*"),
         ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"),
         ("Access-Control-Allow-Headers", ALLOWED_REQUEST_HEADERS),
         ("Access-Control-Expose-Headers", EXPOSED_HEADERS),
@@ -531,6 +600,41 @@ mod tests {
             );
         }
         preflight_allow_headers(&headers).to_str().unwrap().to_owned()
+    }
+
+    /// A grant replaces whatever a handler set; no grant removes it, so the SSE helper's
+    /// `*` never survives on a response the policy grants nothing.
+    #[test]
+    fn cors_policy_overrides_handler_set_headers() {
+        let sse = || {
+            let mut response = crate::gateway::respond::sse(axum::body::Body::empty());
+            response
+                .headers_mut()
+                .insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            response
+        };
+        let mut denied = sse();
+        cors_headers(&mut denied, &Cors(None));
+        assert!(
+            !denied
+                .headers()
+                .keys()
+                .any(|name| name.as_str().starts_with("access-control-")),
+            "{:?}",
+            denied.headers()
+        );
+        let mut echoed = sse();
+        cors_headers(
+            &mut echoed,
+            &Cors(Some(HeaderValue::from_static("http://localhost:3000"))),
+        );
+        let headers = echoed.headers();
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://localhost:3000");
+        assert_eq!(headers[header::VARY], "Origin");
+        let mut open = sse();
+        cors_headers(&mut open, &Cors(Some(HeaderValue::from_static("*"))));
+        assert_eq!(open.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(open.headers().get(header::VARY).is_none());
     }
 
     #[test]

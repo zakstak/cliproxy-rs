@@ -126,6 +126,8 @@ struct Client {
     input: tokio::sync::mpsc::Sender<Bytes>,
     frames: ClientFrames,
     session: String,
+    /// The turn's in-flight count ([`ExecSession::activity`]).
+    activity: Option<crate::execution::TurnActivity>,
 }
 
 impl Client {
@@ -139,6 +141,7 @@ impl Client {
             input,
             frames,
             session: session.to_owned(),
+            activity: None,
         }
     }
 
@@ -176,6 +179,7 @@ impl Client {
             id: self.session.clone(),
             continuation: false,
             lease: None,
+            activity: self.activity.clone(),
         };
         let cfg = Config::parse(config).unwrap();
         let response = self
@@ -1334,6 +1338,7 @@ async fn siwc_creates_and_steers_pass_unchanged() {
         id: client.session.clone(),
         continuation: false,
         lease: None,
+        activity: None,
     };
     let response = client
         .executor
@@ -1519,6 +1524,94 @@ async fn later_creates_keep_unknown_bytes_after_a_boundary_refusal() {
     assert!(refused && completed);
     drop(stream);
     up.finish().await;
+}
+
+#[tokio::test]
+async fn shutdown_orders_later_creates_at_the_writer_reservation() {
+    use crate::execution::{DrainAdmission, TurnActivity, UsageObserver, UsageSink};
+    use crate::runtime::in_flight::{Handle, InFlight};
+    use futures_util::FutureExt;
+
+    #[derive(Clone)]
+    struct StartDrain {
+        drain: Arc<DrainAdmission>,
+        activity: Handle,
+    }
+
+    impl UsageObserver for StartDrain {
+        fn response_body(&self, _: Format, _: &[u8]) {}
+        fn response_line(&self, _: Format, _: &[u8]) {}
+        fn request(&self, _: Format, _: &[u8]) {}
+
+        fn detach(&self) -> Option<Arc<dyn UsageObserver>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn successor(&self, request: Option<&[u8]>) -> Option<Arc<dyn UsageObserver>> {
+            assert!(request.is_some(), "only the explicit create starts another response");
+            self.drain.start();
+            assert!(
+                self.activity.idle().now_or_never().is_none(),
+                "the gateway must see the admitted create as active as soon as the drain starts"
+            );
+            None
+        }
+    }
+
+    for admit_before_drain in [true, false] {
+        let up = Scripted::start(move |mut peer: Peer| async move {
+            peer.read().await;
+            peer.write(&event("response.created", "r1")).await;
+            peer.write(&event("response.completed", "r1")).await;
+            if admit_before_drain {
+                if peer.read().await != tiered("next") {
+                    peer.error("the admitted create must reach the writer".into());
+                }
+                peer.write(&event("response.created", "r2")).await;
+                peer.write(&event("response.completed", "r2")).await;
+                peer.idle().await;
+            } else if let Ok(Some(Ok(AxMessage::Text(frame)))) =
+                tokio::time::timeout(Duration::from_secs(5), peer.socket.recv()).await
+            {
+                peer.error(format!("a create after the drain reached upstream: {frame}"));
+            }
+        })
+        .await;
+        let drain = Arc::<DrainAdmission>::default();
+        let tracker = Arc::<InFlight>::default();
+        let counted = tracker.begin();
+        let handle = counted.handle();
+        let mut client = Client::new("drain-admission");
+        client.activity = Some(TurnActivity(Arc::new(handle.clone())));
+        client.executor.attach_steering(
+            &client.session,
+            SteeringInput::new(client.frames.clone(), |_| true).draining(drain.clone()),
+        );
+        let usage = UsageSink::new(Arc::new(StartDrain {
+            drain: drain.clone(),
+            activity: handle.clone(),
+        }));
+        let mut stream = client.start_with(&up.url, &tiered("first"), Format::Codex, usage).await;
+        while get(&next(&mut stream).await.unwrap().unwrap(), "type") != "response.completed" {}
+        assert!(
+            stream.next().now_or_never().is_none(),
+            "nothing is owed after the first completion"
+        );
+        tokio::time::timeout(Duration::from_secs(5), handle.idle())
+            .await
+            .expect("the first response settled");
+        if admit_before_drain {
+            client.send(&tiered("next")).await;
+            while get(&next(&mut stream).await.unwrap().unwrap(), "type") != "response.completed" {}
+            assert!(drain.is_draining(), "the usage observer started the drain");
+        } else {
+            drain.start();
+            client.input.send(Bytes::from(tiered("next"))).await.unwrap();
+            assert!(handle.idle().now_or_never().is_some(), "the held create never runs");
+        }
+        drop(stream);
+        up.finish().await;
+    }
 }
 
 /// #24 (refs #3): on a duplex connection, an explicit later `response.create` is a client
@@ -2256,6 +2349,32 @@ impl Puppet {
     }
 }
 
+/// A disconnected client cancels both records even when the session reader closes
+/// first. With a live client the same reader shutdown is a transport failure.
+#[tokio::test]
+async fn session_shutdown_distinguishes_client_cancellation_from_reader_loss() {
+    for (disconnect, status) in [(true, 499), (false, 502)] {
+        let mut up = Puppet::start("steer-session-shutdown").await;
+        up.forward(&tiered("flex")).await;
+        // Waiting for r2's settings suspends client reads. This forces the duplex
+        // to observe the session shutdown before it can read the end of input.
+        up.client.send(&steer_to("r2", 0)).await;
+        if disconnect {
+            drop(up.client.input);
+        }
+        up.client.executor.close_session(&up.client.session);
+
+        let error = next(&mut up.stream).await.expect("session ended").unwrap_err();
+        assert_eq!(error.scope, FailureScope::Request);
+        assert!(next(&mut up.stream).await.is_none());
+        up.up.finish().await;
+        assert_eq!(
+            up.ledger.sorted(),
+            [("bootstrap".into(), status), ("flex".into(), status)]
+        );
+    }
+}
+
 const STEERS_EXCEEDED: &str = "too many response.steer requests in flight";
 const ACCEPTED_EXCEEDED: &str = "upstream accepted more response.steer requests than";
 
@@ -2737,6 +2856,119 @@ async fn a_create_after_the_responses_ended_renews_the_read_deadline() {
             break;
         }
     }
+    drop(stream);
+    up.finish().await;
+}
+
+/// What a steering turn reported to its in-flight count, in order.
+#[derive(Default)]
+struct Reports(Mutex<Vec<bool>>);
+
+impl crate::execution::StreamActivity for Reports {
+    fn running(&self, running: bool) {
+        self.0.lock().unwrap().push(running);
+    }
+}
+
+impl Reports {
+    fn seen(&self) -> Vec<bool> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Waits until the reports are `want`.
+    async fn reach(&self, want: &[bool]) {
+        let started = Instant::now();
+        while self.seen() != want {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "reports {:?}, want {want:?}",
+                self.seen()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+/// Asks for the next item when none comes: the consumer is done with the last one.
+async fn ask(stream: &mut BoxStream<'static, Result<Bytes, ExecError>>) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "nothing else was sent"
+    );
+}
+
+/// The steering turn's in-flight count (#252) follows the duplex's own state: the turn
+/// runs a request from the client frame that asks for one, before upstream starts it,
+/// until the consumer is done with the event that ends it; between requests it does not
+/// run. A frame the proxy answers itself runs until its answer was taken.
+#[tokio::test]
+async fn activity_follows_the_requests_the_stream_serves() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let up = Scripted::start({
+        let release = release.clone();
+        move |mut c: Peer| {
+            let release = release.clone();
+            async move {
+                c.read().await;
+                c.write(r#"{"type":"response.created","response":{"id":"r1","output":[]}}"#)
+                    .await;
+                release.acquire().await.unwrap().forget();
+                c.write(r#"{"type":"response.completed","response":{"id":"r1","output":[]}}"#)
+                    .await;
+                let next = c.read().await;
+                if get(&next, "type") != "response.create" {
+                    c.error(format!("second create: {next}"));
+                }
+                release.acquire().await.unwrap().forget();
+                c.write(r#"{"type":"response.created","response":{"id":"r2","output":[]}}"#)
+                    .await;
+                c.write(r#"{"type":"response.completed","response":{"id":"r2","output":[]}}"#)
+                    .await;
+                c.idle().await;
+            }
+        }
+    })
+    .await;
+    let reports = Arc::new(Reports::default());
+    let mut client = Client::new("duplex-activity");
+    client.activity = Some(crate::execution::TurnActivity(reports.clone()));
+    let mut stream = client
+        .start(&up.url, r#"{"model":"gpt-6-astra","input":[]}"#, Format::Codex)
+        .await;
+    let created = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(get(&created, "response.id"), "r1");
+    release.add_permits(1);
+    let completed = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(get(&completed, "type"), "response.completed");
+    // The turn runs from dispatch, and still runs while the consumer holds the event that
+    // ends its request.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(reports.seen().is_empty(), "{:?}", reports.seen());
+    ask(&mut stream).await;
+    reports.reach(&[false]).await;
+
+    // The next create runs as soon as the duplex took it, while upstream has not started it.
+    client
+        .send(r#"{"type":"response.create","model":"gpt-6-astra","input":[]}"#)
+        .await;
+    reports.reach(&[false, true]).await;
+    release.add_permits(1);
+    assert_eq!(get(&next(&mut stream).await.unwrap().unwrap(), "response.id"), "r2");
+    let completed = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(get(&completed, "response.id"), "r2");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(reports.seen(), [false, true]);
+    ask(&mut stream).await;
+    reports.reach(&[false, true, false]).await;
+
+    // A frame refused here is answered here.
+    client.send(r#"{"type":"response.bogus"}"#).await;
+    let refused = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(get(&refused, "type"), "error");
+    ask(&mut stream).await;
+    reports.reach(&[false, true, false, true, false]).await;
     drop(stream);
     up.finish().await;
 }

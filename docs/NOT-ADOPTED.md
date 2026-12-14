@@ -1,7 +1,8 @@
 # Features this fork does not adopt
 
-These Go v8.0.67 features were researched under the
-[selective upstream tracker](https://github.com/zakstak/cliproxy-rs/issues/66) and declined.
+These Go features were researched under the selective upstream trackers for
+[v8.0.67](https://github.com/zakstak/cliproxy-rs/issues/66) and
+[v8.1.19](https://github.com/zakstak/cliproxy-rs/issues/266) and declined.
 Each section names the Go feature, the current Rust behavior, the reason, and what would
 reopen the decision. Paths refer to this repository.
 
@@ -187,3 +188,119 @@ needs it. Correct support needs pending queues, active responses, interrupts, fa
 usage per lane: an extra-large state model.
 
 **Reconsider when:** a first-party client sends `stream_id`.
+
+## Per-credential Codex image generation mode (#247)
+
+Go v8.1 (`a44702ef`, Go issue #5874) lets one Codex credential override the global
+`multimedia.disable-image-generation` mode. The setting is `disable-image-generation` on
+a `codex-api-key` entry or on a v8 `api-keys.codex` group or key, and the
+`codex_disable_image_generation` attribute of a credential that Home dispatches. Go
+applies the credential's mode when it adds the image tool to that credential's requests
+or strips it from them. On the Images API, Go skips credentials whose mode is `true`,
+and a credential whose mode allows images can serve when the global mode is `true`.
+
+Rust has only the global mode, and it changes no Codex body. A Codex request that
+carries an `image_generation` tool, or a `tool_choice` that names it, is refused with a
+400 before dispatch when that mode would strip the tool. The Images API keeps its own
+`true` refusal ([Codex settings](codex/CONTRACT.md#settings)). Go's per-credential
+setting is refused instead of ignored. The config does not load, a reload keeps the
+running config, a Management API write is refused, and a Codex credential that Home
+dispatches with the attribute fails with `502 invalid_auth`. A null value on a key,
+which Go reads as no override, still loads from `config.yaml`.
+
+**Reason:** the problem Go fixed does not exist in this fork. Go added
+`{"type":"image_generation"}` to every Codex request by default. Azure OpenAI Responses
+endpoints behind `codex-api-key` reject that tool without an
+`x-ms-oai-image-generation-deployment` header, so every request to such a key failed.
+The override turned off that addition for one key. This fork never adds the tool to a
+request a client sends (#28,
+[Permitted transformations](codex/CONTRACT.md#permitted-transformations)). An
+`image_generation` tool reaches a credential in two cases only: a client puts it in its
+own Responses, Chat Completions or Claude request, or a client calls the Images API and
+the Images adapter builds the tool request for that image
+([Token counts and images](codex/CONTRACT.md#token-counts-and-images)). The pinned
+first-party client never puts the tool in a turn. Its image generation is its own
+`image_gen.imagegen` function tool, which calls the provider's Images API, and it offers
+that tool only on a Codex-backend sign-in that is not on the Free plan, or with an OpenAI
+actor authorization header, for a
+model that accepts image input (`codex-rs/ext/image-generation` and
+`image_generation_available` in `codex-rs/core/src/tools/spec_plan.rs` at
+`44ccf394573c`). Both cases are image requests the client made, which the global mode
+governs. A per-credential mode in
+this fork would not strip the tool. It would have to decide which credential may serve
+a request from the request's body, on native HTTP, native WebSocket, the translated
+route and the Images API. If that check ran after the scheduler picked a credential, the
+same request could pass or be refused depending on the credential picked. A Responses
+WebSocket connection stays on one credential
+([Socket and account ownership](codex/CONTRACT.md#socket-and-account-ownership)), so a
+later turn that adds the tool could not move and would have to be refused in the middle
+of a conversation. No deployment of this fork serves one model name from both
+credentials that can generate images and credentials that cannot, and no operator has
+asked for that.
+
+Accounts that differ do exist. A Sign in with ChatGPT credential does not accept image
+generation, and its refusal is a request fault that no other account retries
+([SIWC Responses profile](codex/CONTRACT.md#siwc-responses-profile)). An operator who
+holds such a credential, or an Azure-backed key, beside ChatGPT logins can keep them
+apart by model name: a `prefix` or `models` aliases on the key, or `excluded-models`.
+Clients then choose a capable pool by the model they name. To refuse image tools on
+every Codex route, set `multimedia.disable-image-generation`.
+
+**Reconsider when:** a deployment must serve one model name from credentials with
+different image capability, and a retained client sends `image_generation` to that
+name. A provider-documented signal for an account's image capability would also reopen
+this. The design would then be a credential filter that the scheduler applies before
+it picks a credential, never a body edit. When no credential qualifies, the request is
+refused with a 400. A bound WebSocket connection whose credential does not qualify
+refuses the turn with a 400 instead of moving.
+
+## Muse Code client routes, `/muse-code/*` (#263)
+
+Go v8.1.19 ([`7fd90c7a`](https://github.com/router-for-me/CLIProxyAPI/commit/7fd90c7a),
+for Go issue [7508](https://github.com/router-for-me/CLIProxyAPI/issues/7508)) serves four
+routes beside `/v1` for the Muse Code CLI:
+
+- `GET /muse-code/models` builds a catalog in the CLI's model-list format from every model
+  the proxy serves.
+- `GET /muse-code/config`, `POST /muse-code/search` and `POST /muse-code/browser_open`
+  send the caller's body, an allowlist of its headers and its query (without `key` and
+  `auth_token`) with a pooled Meta credential. They go to the origin of that credential's
+  base URL, `api.meta.ai` by default. After a 401, Go can refresh the credential and retry
+  once. Request-scoped error rules can move the request to another credential.
+
+Rust serves Muse only through its client protocols: OpenAI Responses, Chat Completions
+(and Completions, which it converts to Chat Completions) and Anthropic Messages. A `/muse-code/*` request gets the 404 of an
+unknown path and reaches no upstream (`muse_code_client_routes_are_not_relayed` in
+`crates/cliproxy-internal/tests/gateway_retained_providers.rs`).
+
+**Reason:** no first-party source documents these endpoints, or a Muse Code CLI that
+sends its key to a proxy. Meta's [Muse Code documentation](https://dev.meta.ai/docs/muse-code),
+read on 2026-12-10, names no `/muse-code/` API path. It documents
+`endpoint_transport.base_url` for one case only: a Google Cloud endpoint with
+`auth: "command"` ([Cloud providers](https://dev.meta.ai/docs/muse-code/cloud-providers)).
+The client's web search sends each query to "Meta's Muse Code search service"
+([Configuration](https://dev.meta.ai/docs/muse-code/configuration)), with no published
+request or response format. `config` and `browser_open` are not described at all. A relay
+would send caller bodies to undocumented Meta endpoints under the operator's account: a
+general credentialed relay, not a client protocol. Meta does not publish the model-list format
+either. Go issue 7508 reports that Muse Code 1.4.18 stopped reading the catalog it had
+cached on disk (schema version 2) and writes a new one (schema version 3), so the client's
+catalog handling changes between releases. The Muse Code CLI is not one of this fork's
+supported clients ([CLIENTS.md](CLIENTS.md)).
+
+Meta documents a model list for an endpoint that serves none. Its Cloud providers page
+gives one `model_catalog` row per model in `settings.json`, "because Google Cloud doesn't
+serve the model list Muse Code reads from Meta Model API". For web search,
+`tools.web_search.mode: "hosted"` runs the search "inside the model request on Meta Model
+API", which is the `/v1/responses` request this fork already sends to Meta. `"off"` turns
+off web search and web fetch. This fork does not test the CLI with these settings.
+
+**Reconsider when:** Meta documents both of these:
+
+- the request, response and authentication of a `/muse-code/` path
+- a Muse Code CLI that uses a third-party endpoint with a bearer key
+
+Also, the CLI must still fail through this proxy with `model_catalog` rows and `hosted` or
+`off` web search. In that case, add only the documented route to the Meta provider. It
+must use the existing credential selection and the shared request-logging sink, and it
+must not relay other paths.

@@ -3793,3 +3793,175 @@ async fn an_opt_out_reload_retires_the_default_pool() {
         drop(executor);
     }
 }
+
+// ------------------------------------------------------------------ #246: header contract refresh
+
+use crate::providers::codex_identity::Origin;
+
+/// The client headers of the #246 cases, as first-party Codex sends them: the pinned
+/// handshake's thread and window (`core/src/client.rs:1571-1575`,
+/// `core/src/responses_metadata.rs:390-392`), and research main `bd88bcfa05ee`'s response
+/// exclusions (`core/src/client.rs:3087-3125`), here as repeated lines with an empty
+/// opt-out value (`core/tests/suite/client_websockets.rs:357-384`).
+fn header_contract_client() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (name, value) in [
+        ("user-agent", "codex_cli_rs/0.0.0 (Linux 6.0; x86_64) xterm"),
+        ("originator", "codex_cli_rs"),
+        ("session-id", "019a0000-0000-7000-8000-00000000000a"),
+        ("thread-id", "019a0000-0000-7000-8000-00000000000b"),
+        ("x-codex-window-id", "019a0000-0000-7000-8000-00000000000b:0"),
+        ("x-codex-exclude", "tools,usage.attribution"),
+        ("x-codex-exclude", "tools"),
+        ("x-codex-exclude-stream-fields", ""),
+    ] {
+        h.append(name, value.parse().unwrap());
+    }
+    h
+}
+
+fn lines<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a [u8]> {
+    headers.get_all(name).iter().map(|v| v.as_bytes()).collect()
+}
+
+/// The exclusion headers shape only what the caller reads, so a caller whose exchange
+/// returns the upstream's bytes forwards every line as sent, the empty opt-out included,
+/// and a request the proxy formulates (a translation, Images) forwards none. SIWC keeps
+/// its rule that no client Codex metadata goes upstream (#26, #92).
+#[test]
+fn response_exclusions_reach_the_upstream_only_from_a_reading_caller() {
+    let client = header_contract_client();
+    let exclude: Vec<&[u8]> = vec![b"tools,usage.attribution", b"tools"];
+    let fields: Vec<&[u8]> = vec![b""];
+    let oauth = oauth_credential("http://127.0.0.1:1");
+    let mut api_key = oauth_credential("http://127.0.0.1:1");
+    api_key.attributes.insert("api_key".into(), "sk-FAKE".into());
+    for credential in [&oauth, &api_key] {
+        let view = View::new(credential);
+        let settings = Settings::scoped(&Config::default(), &view);
+        for stream in [false, true] {
+            let h = request::http_headers(&view, &client, "{}", "gpt-5.4", None, stream, Origin::Caller);
+            assert_eq!(lines(&h, "x-codex-exclude"), exclude, "api key {}", view.api_key);
+            assert_eq!(lines(&h, "x-codex-exclude-stream-fields"), fields);
+            let h = request::http_headers(&view, &client, "{}", "gpt-5.4", None, stream, Origin::Proxy);
+            assert!(!h.contains_key("x-codex-exclude") && !h.contains_key("x-codex-exclude-stream-fields"));
+            let h = request::image_headers(&view, &client, "gpt-image-2", None, stream);
+            assert!(!h.contains_key("x-codex-exclude") && !h.contains_key("x-codex-exclude-stream-fields"));
+        }
+        for native in [false, true] {
+            let h = request::ws_headers(&view, &settings, &client, "{}", "gpt-5.4", None, native, Origin::Caller);
+            assert_eq!(lines(&h, "x-codex-exclude"), exclude);
+            assert_eq!(lines(&h, "x-codex-exclude-stream-fields"), fields);
+        }
+    }
+    // An operator header still replaces the caller's lines (#26).
+    let mut operator = oauth_credential("http://127.0.0.1:1");
+    operator
+        .attributes
+        .insert("header:X-Codex-Exclude".into(), "tools".into());
+    let view = View::new(&operator);
+    let h = request::http_headers(&view, &client, "{}", "gpt-5.4", None, true, Origin::Caller);
+    assert_eq!(lines(&h, "x-codex-exclude"), vec![&b"tools"[..]]);
+    let siwc = siwc_credential("http://127.0.0.1:1");
+    let view = View::new(&siwc);
+    let settings = Settings::scoped(&Config::default(), &view);
+    let h = request::http_headers(&view, &client, "{}", "gpt-5.4", None, true, Origin::Caller);
+    let ws = request::ws_headers(&view, &settings, &client, "{}", "gpt-5.4", None, true, Origin::Caller);
+    for h in [h, ws] {
+        for name in [
+            "x-codex-exclude",
+            "x-codex-exclude-stream-fields",
+            "thread-id",
+            "x-codex-window-id",
+        ] {
+            assert!(!h.contains_key(name), "SIWC forwarded {name}");
+        }
+    }
+    // A client that sends no exclusion gets none: the proxy has no default of its own.
+    let h = request::http_headers(
+        &View::new(&oauth),
+        &HeaderMap::new(),
+        "{}",
+        "gpt-5.4",
+        None,
+        true,
+        Origin::Caller,
+    );
+    assert!(!h.contains_key("x-codex-exclude") && !h.contains_key("x-codex-exclude-stream-fields"));
+}
+
+/// The pinned client's handshake carries `thread-id` and `x-codex-window-id` as its
+/// HTTP requests do. They reach the upstream on both transports whatever
+/// `disable-codex-cloaking` says; the setting still decides only whose session ids the
+/// handshake carries, and then the caller's own lines replace the single values.
+#[test]
+fn thread_and_window_reach_the_websocket_handshake_whatever_cloaking_says() {
+    let client = header_contract_client();
+    let thread: Vec<&[u8]> = vec![b"019a0000-0000-7000-8000-00000000000b"];
+    let window: Vec<&[u8]> = vec![b"019a0000-0000-7000-8000-00000000000b:0"];
+    for cloaking in [None, Some("false"), Some("true")] {
+        let mut credential = oauth_credential("http://127.0.0.1:1");
+        if let Some(value) = cloaking {
+            credential
+                .attributes
+                .insert("codex_disable_cloaking".into(), value.into());
+        }
+        let view = View::new(&credential);
+        let settings = Settings::scoped(&Config::default(), &view);
+        let http = request::http_headers(
+            &view,
+            &client,
+            "{}",
+            "gpt-5.4",
+            Some("cache-FAKE"),
+            true,
+            Origin::Caller,
+        );
+        assert_eq!(lines(&http, "thread-id"), thread, "{cloaking:?}");
+        assert_eq!(lines(&http, "x-codex-window-id"), window, "{cloaking:?}");
+        for native in [false, true] {
+            let ws = request::ws_headers(
+                &view,
+                &settings,
+                &client,
+                "{}",
+                "gpt-5.4",
+                Some("cache-FAKE"),
+                native,
+                Origin::Caller,
+            );
+            assert_eq!(lines(&ws, "thread-id"), thread, "{cloaking:?} native {native}");
+            assert_eq!(lines(&ws, "x-codex-window-id"), window, "{cloaking:?} native {native}");
+            let callers_session = native && cloaking == Some("true");
+            assert_eq!(
+                (lines(&ws, "session_id"), lines(&ws, "session-id")),
+                if callers_session {
+                    (vec![], vec![&b"019a0000-0000-7000-8000-00000000000a"[..]])
+                } else {
+                    (vec![&b"cache-FAKE"[..]], vec![])
+                },
+                "{cloaking:?} native {native}"
+            );
+        }
+    }
+    // Under the caller's own session headers, repeated lines pass as sent.
+    let mut credential = oauth_credential("http://127.0.0.1:1");
+    credential
+        .attributes
+        .insert("codex_disable_cloaking".into(), "true".into());
+    let view = View::new(&credential);
+    let settings = Settings::scoped(&Config::default(), &view);
+    let mut repeated = client.clone();
+    repeated.append("thread-id", "second".parse().unwrap());
+    let ws = request::ws_headers(&view, &settings, &repeated, "{}", "gpt-5.4", None, true, Origin::Caller);
+    assert_eq!(lines(&ws, "thread-id"), vec![thread[0], &b"second"[..]]);
+    // Blank client values are not forwarded, as on HTTP.
+    let mut blank = HeaderMap::new();
+    blank.insert("thread-id", " ".parse().unwrap());
+    blank.insert("x-codex-window-id", "".parse().unwrap());
+    let plain = oauth_credential("http://127.0.0.1:1");
+    let view = View::new(&plain);
+    let settings = Settings::scoped(&Config::default(), &view);
+    let ws = request::ws_headers(&view, &settings, &blank, "{}", "gpt-5.4", None, false, Origin::Caller);
+    assert!(!ws.contains_key("thread-id") && !ws.contains_key("x-codex-window-id"));
+}

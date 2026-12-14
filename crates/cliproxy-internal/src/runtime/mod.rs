@@ -11,6 +11,7 @@ pub(crate) mod classify;
 pub mod config_diff;
 pub(crate) mod error_events;
 pub mod history;
+pub mod in_flight;
 pub mod quota;
 pub mod refresh;
 pub(crate) mod registrations;
@@ -76,6 +77,8 @@ pub struct Runtime {
     catalogs: Mutex<Option<crate::gateway::model_updater::Session>>,
     /// Config revision, serialized through catalog reconfigure and fallback publication.
     config_commit: Arc<Mutex<u64>>,
+    /// Standalone in-flight requests ([`Runtime::begin_request`]).
+    in_flight: Arc<in_flight::InFlight>,
 }
 
 /// A fallback read's config revision. Publication holds the same lock as config
@@ -159,6 +162,7 @@ impl Runtime {
             codex_refreshes: CodexRefreshes::default(),
             catalogs: Mutex::default(),
             config_commit: Arc::default(),
+            in_flight: Arc::default(),
         };
         rt.publish_policy(policy);
         rt.store
@@ -431,6 +435,21 @@ impl Runtime {
             }
         }
         Ok(lease)
+    }
+
+    /// Opens a dispatched request in the standalone in-flight counts; `None` in Home
+    /// mode, whose execution registry tracks its executions (Go `beginInFlight`).
+    pub(crate) fn begin_request(&self) -> Option<in_flight::Scope> {
+        self.remote_dispatch().is_none().then(|| self.in_flight.begin())
+    }
+
+    /// The standalone in-flight request counts; empty in Home mode (Go
+    /// `InFlightSnapshot`).
+    pub fn in_flight(&self) -> in_flight::Snapshot {
+        if self.remote_dispatch().is_some() {
+            return in_flight::Snapshot::default();
+        }
+        self.in_flight.snapshot()
     }
 
     /// The installed remote dispatcher (Go Home mode), if any.
@@ -1280,6 +1299,7 @@ pub enum AcquireError {
     Bound {
         id: String,
         retry_after: Option<Duration>,
+        rule: crate::runtime::scheduler::NeverRule,
     },
 }
 
@@ -1653,6 +1673,33 @@ pub struct CredentialStore {
 /// Ends the upstream WebSocket sessions of one removed credential.
 type SessionCloser = Box<dyn Fn(&str) + Send + Sync>;
 
+/// A saved 401 cooldown of `c` that the last refresh of the token set requests use came
+/// after (Go v8.1.19 `restoreCooldownRecordWithOptionsLocked`, #261): the SIWC partition's
+/// while the executor sends it ([`crate::providers::codex_siwc::enabled`]), else the outer
+/// tokens'. The new tokens answer it, as
+/// [`CredentialStore::recover_unauthorized`] does for a refresh while serving, so only
+/// its forced portion is restored. A quota is never answered by new tokens, and a record
+/// or credential without a time is not known to be older.
+fn answered_by_refresh(c: &Credential, record: &crate::persistence::cooldown::Record) -> bool {
+    let error = record.last_error.as_ref();
+    let status = error.map_or(0, |e| u16::try_from(e.http_status).unwrap_or(0));
+    let text = error
+        .map(|e| e.message.as_str())
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&record.reason)
+        .to_ascii_lowercase();
+    !record.quota.exceeded
+        && crate::runtime::scheduler::names_unauthorized(status, &text, record.model.trim().is_empty())
+        && record
+            .updated_at
+            .zip(if crate::providers::codex_siwc::enabled(c) {
+                crate::providers::codex_siwc::last_refresh(c)
+            } else {
+                crate::providers::last_refresh(c)
+            })
+            .is_some_and(|(saved, refreshed)| std::time::SystemTime::from(refreshed) > saved)
+}
+
 /// The ids in `before` that `after` no longer has.
 fn removed_ids(before: &[Arc<Credential>], after: &[Arc<Credential>]) -> Vec<String> {
     let kept: std::collections::HashSet<&str> = after.iter().map(|c| c.id.as_str()).collect();
@@ -1909,15 +1956,19 @@ impl CredentialStore {
                 let has_models = records
                     .iter()
                     .any(|r| r.auth_id.trim() == c.id && !r.model.trim().is_empty());
-                // With cooling disabled only forced cooldowns come back (Go v8.0.67).
+                // With cooling disabled only forced cooldowns come back (Go v8.0.67), and
+                // likewise for a 401 that a later token refresh answered (#261), in the
+                // form a recovery while serving leaves it.
+                let answered =
+                    answered_by_refresh(c, record).then(|| crate::runtime::scheduler::answered_record(record));
                 scheduler.restore_with(
                     c,
-                    record,
+                    answered.as_ref().unwrap_or(record),
                     has_models,
                     policy.max_trusted_cooldown,
                     now,
                     wall,
-                    policy.cooling_disabled(c),
+                    policy.cooling_disabled(c) || answered.is_some(),
                 );
             }
         }
@@ -2145,7 +2196,8 @@ impl CredentialStore {
                         .iter()
                         .find(|(c, _)| c.id == id)
                         .and_then(|(c, m)| scheduler.wait(c, m, now));
-                    return Err(AcquireError::Bound { id, retry_after });
+                    let rule = policy.session_affinity_rebind.rule();
+                    return Err(AcquireError::Bound { id, retry_after, rule });
                 }
             };
             let (c, m) = eligible.iter().find(|(c, _)| c.id == picked.id).unwrap();
@@ -3472,6 +3524,38 @@ impl CredentialStore {
             .cooldowns_of(id, Instant::now())
     }
 
+    /// Operator release of one explicit session's affinity bindings (#254, Go
+    /// `InvalidateSessionAffinity`): the session-cache bindings that have the session as
+    /// an alias, with their other aliases. Conversation-prefix bindings stay.
+    pub fn release_session_affinity(&self, session: &str) -> crate::runtime::scheduler::Release {
+        self.scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release_session(session, Instant::now())
+    }
+
+    /// Operator release of every affinity binding to credential `id` (#254, Go
+    /// `InvalidateAuthSessionAffinity`): its session-cache and conversation-prefix
+    /// bindings. The credential stays selectable. `None` when `id` no longer has
+    /// `auth_index`: a file replaced since the operator's lookup keeps its bindings.
+    pub fn release_credential_affinity(
+        &self,
+        id: &str,
+        auth_index: &str,
+    ) -> Option<crate::runtime::scheduler::Release> {
+        let inner = self.read();
+        inner
+            .creds
+            .iter()
+            .any(|c| c.id == id && crate::config::credentials::auth_index(c) == auth_index)
+            .then(|| {
+                self.scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .release_credential(id, Instant::now())
+            })
+    }
+
     /// Clears the cooldowns of one credential (Go `Manager.ResetQuota`); returns the
     /// model keys that were cooling.
     pub fn reset_cooldowns(&self, id: &str) -> Vec<String> {
@@ -3636,6 +3720,13 @@ fn rebase_patch(
         .filter(|k| base.contains_key(*k) && kept_by_user(k))
         .cloned()
         .collect();
+    // The Claude plan moves as one (#257): an edit to either field keeps both, so a
+    // profile's plan never sits beside the tier an edit left.
+    let plan = crate::providers::oauth::PLAN_KEYS;
+    if provider == "claude" && plan.iter().any(|k| !kept_by_user(k)) {
+        out.set.retain(|k, _| !plan.contains(&k.as_str()));
+        out.remove.retain(|k| !plan.contains(&k.as_str()));
+    }
     if codex {
         // Go `CredentialRefreshPatch.Apply`: the refreshed tokens apply only while the
         // stored identity is still the one refreshed (or its result), and then only the
@@ -4117,6 +4208,8 @@ pub struct Completing {
 
 struct Slot {
     inner: ExecStream,
+    /// The item after the one last returned, when the inner stream already had it.
+    peeked: Option<Option<Result<Bytes, ExecError>>>,
     lease: Option<Lease>,
     /// The watcher ended the lease; the next poll yields the cancellation error.
     cancelled: bool,
@@ -4128,6 +4221,7 @@ impl Completing {
         let cancelled = lease.remote_cancelled();
         let slot = Arc::new(Mutex::new(Slot {
             inner,
+            peeked: None,
             lease: Some(lease),
             cancelled: false,
             waker: None,
@@ -4156,6 +4250,22 @@ impl Completing {
     }
 }
 
+impl Slot {
+    /// Ends the lease on the stream's end or first error; nothing for another item.
+    fn settle(&mut self, item: Option<&Result<Bytes, ExecError>>) {
+        match item {
+            Some(Ok(_)) => {}
+            None => self.lease.take().unwrap().complete(Outcome::Success),
+            Some(Err(e)) => {
+                // The upstream body closes before the lease ends: a remote lease's release
+                // must not reach the control plane while the response is still open.
+                self.inner = Box::pin(futures_util::stream::empty());
+                self.lease.take().unwrap().complete(Outcome::Failure(e.clone()));
+            }
+        }
+    }
+}
+
 impl Drop for Completing {
     fn drop(&mut self) {
         if let Some(watcher) = &self.watcher {
@@ -4172,22 +4282,29 @@ impl Stream for Completing {
         if std::mem::take(&mut s.cancelled) {
             return Poll::Ready(Some(Err(crate::gateway::remote::cancelled_error())));
         }
+        // Settled, by the stream's ending or by a prefetched one it still returns.
         if s.lease.is_none() {
-            return Poll::Ready(None);
+            return Poll::Ready(s.peeked.take().flatten());
         }
         if self.watcher.is_some() {
             s.waker = Some(cx.waker().clone());
         }
-        let item = ready!(s.inner.poll_next_unpin(cx));
+        let item = match s.peeked.take() {
+            Some(item) => item,
+            None => ready!(s.inner.poll_next_unpin(cx)),
+        };
         match &item {
-            Some(Ok(_)) => {}
-            None => s.lease.take().unwrap().complete(Outcome::Success),
-            Some(Err(e)) => {
-                // The upstream body closes before the lease ends: a remote lease's release
-                // must not reach the control plane while the response is still open.
-                s.inner = Box::pin(futures_util::stream::empty());
-                s.lease.take().unwrap().complete(Outcome::Failure(e.clone()));
+            // #262: an ending the stream has already reached is the outcome now, before
+            // the client has this item, so a client that leaves as soon as it has the
+            // stream's last event does not turn the attempt into a cancelled one. A remote
+            // lease's outcome is its release alone, which waits for the response.
+            Some(Ok(_)) if !s.lease.as_ref().is_some_and(Lease::is_remote) => {
+                if let Poll::Ready(next) = s.inner.poll_next_unpin(cx) {
+                    s.settle(next.as_ref());
+                    s.peeked = Some(next);
+                }
             }
+            item => s.settle(item.as_ref()),
         }
         Poll::Ready(item)
     }
@@ -5496,6 +5613,218 @@ pub(crate) mod tests {
         rt.publish_config(Config::parse(&format!("auth-dir: {}\n", dir.display())).unwrap());
         rt.store.reset_cooldown("b.json");
         assert!(dir.join("b.cds").exists(), "no writes once disabled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A private auth-dir under the system temp directory.
+    fn private_auth_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn persisting_config(dir: &Path) -> Config {
+        Config::parse(&format!(
+            "auth-dir: {}\nrouting:\n  cooldown:\n    save-cooldown-status: true\n",
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    fn local_executors() -> Executors {
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        }
+    }
+
+    /// Writes `body` as `<dir>/<name>` and builds the credential the watcher would.
+    fn file_credential(dir: &Path, name: &str, body: &Value) -> Credential {
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_vec(body).unwrap()).unwrap();
+        Credential::from_file(dir, &path, body.as_object().unwrap().clone()).unwrap()
+    }
+
+    fn wait_of(store: &CredentialStore, id: &str, model: &str) -> Option<Duration> {
+        let c = store.get(id).unwrap();
+        store.scheduler.lock().unwrap().wait(&c, model, Instant::now())
+    }
+
+    /// #261: new tokens clear the 401 cooldowns they answer, whether a token refresh
+    /// commits them or an edited file is reloaded. A cooldown an operator rule forced on
+    /// the same credential stays until its forced deadline, in memory and in the saved
+    /// records.
+    #[test]
+    fn new_tokens_keep_forced_cooldowns_and_clear_unauthorized_ones() {
+        let dir = private_auth_dir("forced-401");
+        let body = |token: &str| {
+            serde_json::json!({
+                "type": "claude",
+                "access_token": token,
+                "request_scoped_errors": [
+                    {"status": 401, "match": ["policy hold"], "action": "continue-and-cooldown"}
+                ],
+            })
+        };
+        let rt = crate::gateway::testing::runtime(
+            persisting_config(&dir),
+            vec![file_credential(&dir, "a.json", &body("t1"))],
+            local_executors(),
+        );
+        let fail = |model: &str, text: &str| {
+            let lease = rt.store.select(Selection::new("claude", model)).unwrap();
+            lease.complete(Outcome::Failure(ExecError::local(401, FailureScope::Model, text)));
+        };
+        fail("forced", "policy hold");
+        fail("plain", "unauthorized");
+        assert!(wait_of(&rt.store, "a.json", "forced").is_some());
+        assert!(wait_of(&rt.store, "a.json", "plain").is_some());
+
+        // A token refresh commits new tokens.
+        let (current, registered) = rt.store.get_registered("a.json").unwrap();
+        let mut patch = MetadataPatch::default();
+        patch.set.insert("access_token".into(), "t2".into());
+        commit_refresh(&rt.store, "a.json", &current, RefreshFence { registered }, &patch).unwrap();
+        let forced = wait_of(&rt.store, "a.json", "forced").expect("the forced cooldown stays");
+        assert!(forced > Duration::from_secs(29 * 60), "{forced:?}");
+        assert_eq!(wait_of(&rt.store, "a.json", "plain"), None);
+        assert!(
+            rt.store.cooldowns("a.json").iter().all(|c| c.status != 401),
+            "the kept hold is no refused token"
+        );
+        let saved = crate::persistence::cooldown::load(&dir).unwrap();
+        let saved: Vec<_> = saved
+            .iter()
+            .map(|r| (r.model.as_str(), r.force_cooldown_until.is_some()))
+            .collect();
+        assert_eq!(saved, [("forced", true)]);
+
+        // An ordinary 401 again, then the file is edited with new tokens and reloaded.
+        fail("plain", "unauthorized");
+        rt.store.reconcile(vec![file_credential(&dir, "a.json", &body("t3"))]);
+        assert!(wait_of(&rt.store, "a.json", "forced").is_some_and(|w| w > Duration::from_secs(29 * 60)));
+        assert_eq!(wait_of(&rt.store, "a.json", "plain"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #261 (Go v8.1.19 `restoreCooldownRecordWithOptionsLocked`): a saved 401 cooldown
+    /// is not restored for a credential refreshed after it was saved, since the new
+    /// tokens answer it; only its live forced portion comes back. A 401 saved after the
+    /// last refresh and a saved quota restore as before.
+    #[test]
+    fn restore_skips_unauthorized_records_older_than_the_last_refresh() {
+        use crate::persistence::cooldown::{LastError, Quota, Record};
+        let dir = private_auth_dir("restore-401");
+        let wall = std::time::SystemTime::now();
+        let ago = |secs: u64| wall - Duration::from_secs(secs);
+        let ahead = |secs: u64| wall + Duration::from_secs(secs);
+        let stamp = |at: std::time::SystemTime| {
+            chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        // Each credential's outer tokens were last refreshed `refreshed` seconds ago; a
+        // SIWC credential's partition, which its requests use, `siwc` seconds ago.
+        let cases = [
+            // (file, refreshed, siwc, status, forced)
+            ("refreshed-401.json", 60_u64, None, 401_u16, false),
+            ("stale-refresh-401.json", 600, None, 401, false),
+            ("refreshed-quota.json", 60, None, 429, false),
+            ("refreshed-forced-401.json", 60, None, 401, true),
+            ("siwc-refreshed-401.json", 600, Some(60_u64), 401, false),
+            ("siwc-outer-refreshed-401.json", 60, Some(600), 401, false),
+        ];
+        let credentials: Vec<Credential> = cases
+            .iter()
+            .map(|(name, refreshed, siwc, _, _)| {
+                let mut body = serde_json::json!({
+                    "type": "claude",
+                    "access_token": "fresh",
+                    "last_refresh": stamp(ago(*refreshed)),
+                });
+                if let Some(siwc) = siwc {
+                    body["type"] = "codex".into();
+                    body["use_siwc"] = true.into();
+                    body["siwc"] = serde_json::json!({"access_token": "siwc", "last_refresh": stamp(ago(*siwc))});
+                }
+                file_credential(&dir, name, &body)
+            })
+            .collect();
+        // Every record was saved two minutes ago.
+        let records = cases
+            .iter()
+            .map(|(name, _, siwc, status, forced)| Record {
+                provider: if siwc.is_some() { "codex" } else { "claude" }.into(),
+                auth_id: (*name).into(),
+                model: "m".into(),
+                status: "cooling".into(),
+                next_retry_after: Some(ahead(1500)),
+                reason: if *status == 429 { "quota" } else { "unauthorized" }.into(),
+                quota: Quota {
+                    exceeded: *status == 429,
+                    reason: if *status == 429 { "quota".into() } else { String::new() },
+                    next_recover_at: (*status == 429).then(|| ahead(1500)),
+                    trust_windows: (*status == 429).then_some(0),
+                    ..Quota::default()
+                },
+                force_cooldown_until: forced.then(|| ahead(300)),
+                force_cooldown_evaluated: true,
+                last_error: Some(LastError {
+                    message: if *status == 429 { "rate limited" } else { "unauthorized" }.into(),
+                    http_status: u32::from(*status),
+                    ..LastError::default()
+                }),
+                updated_at: Some(ago(120)),
+                auth_file: Some(dir.join(name)),
+                ..Record::default()
+            })
+            .collect();
+        crate::persistence::cooldown::save(&dir, records, wall).unwrap();
+
+        let rt = crate::gateway::testing::runtime(persisting_config(&dir), credentials, local_executors());
+        let wait = |name: &str| wait_of(&rt.store, name, "m").map(|w| w.as_secs());
+        assert_eq!(wait("refreshed-401.json"), None, "refreshed after the 401 was saved");
+        assert!(
+            wait("stale-refresh-401.json").is_some_and(|w| w > 1400),
+            "saved after the last refresh"
+        );
+        assert!(
+            wait("refreshed-quota.json").is_some_and(|w| w > 1400),
+            "a quota is no 401"
+        );
+        assert!(
+            wait("refreshed-forced-401.json").is_some_and(|w| (250..=300).contains(&w)),
+            "only the forced portion: {:?}",
+            wait("refreshed-forced-401.json")
+        );
+        assert!(
+            rt.store
+                .cooldowns("refreshed-forced-401.json")
+                .iter()
+                .all(|c| c.status != 401),
+            "restored as a recovery leaves it"
+        );
+        assert_eq!(wait("siwc-refreshed-401.json"), None, "the SIWC tokens were refreshed");
+        assert!(
+            wait("siwc-outer-refreshed-401.json").is_some_and(|w| w > 1400),
+            "only the outer tokens were refreshed"
+        );
+        // The rewrite after the restore holds what came back, nothing more.
+        let mut saved: Vec<_> = crate::persistence::cooldown::load(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.auth_id)
+            .collect();
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                "refreshed-forced-401.json",
+                "refreshed-quota.json",
+                "siwc-outer-refreshed-401.json",
+                "stale-refresh-401.json"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7586,6 +7915,33 @@ pub(crate) mod tests {
             assert_eq!(Value::Object(out.set), want_set, "{name}");
             assert_eq!(out.remove, want_remove, "{name}");
         }
+    }
+
+    /// #257: a refresh that lost the race to an edit of one plan field applies neither,
+    /// and an edit elsewhere leaves the plan to the refresh.
+    #[test]
+    fn the_claude_plan_rebases_as_one() {
+        use serde_json::json;
+        let map = |v: Value| v.as_object().unwrap().clone();
+        let base = json!({"type": "claude", "note": "a",
+            "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"});
+        let patch = MetadataPatch {
+            set: map(json!({"access_token": "new", "organization_type": "claude_pro"})),
+            remove: vec!["rate_limit_tier".into()],
+        };
+        let mut user = map(base.clone());
+        user.insert("rate_limit_tier".into(), "default_claude_max_5x".into());
+        let (out, _) = rebase_patch("claude", &map(base.clone()), &user, &patch);
+        assert_eq!(Value::Object(out.set), json!({"access_token": "new"}));
+        assert!(out.remove.is_empty());
+        let mut user = map(base.clone());
+        user.insert("note".into(), "b".into());
+        let (out, _) = rebase_patch("claude", &map(base.clone()), &user, &patch);
+        assert_eq!(
+            Value::Object(out.set),
+            json!({"access_token": "new", "organization_type": "claude_pro"})
+        );
+        assert_eq!(out.remove, ["rate_limit_tier"]);
     }
 
     /// Go `CredentialRefreshPatch.CanApplyTo`: a refreshed partition that still matches

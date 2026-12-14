@@ -22,6 +22,7 @@ use crate::runtime::Runtime;
 use crate::runtime::scheduler::{ErrorRule, Policy};
 
 mod access;
+mod affinity;
 mod api_call;
 mod auth_files;
 mod auth_index;
@@ -543,6 +544,11 @@ pub fn router(state: Arc<Management>) -> Router {
             "routing/cooldown/reset",
             methods().post(guarded!(s, auth_files::cooldown_reset)),
         ),
+        // Go CLIProxyAPI 73bd198b (#254): release session-affinity bindings; v8 only.
+        (
+            "routing/session-affinity",
+            methods().delete(guarded!(s, affinity::release)),
+        ),
         // Go CLIProxyAPI 10417e5b (after v8.0.35): on-demand model catalog refresh. A GET
         // still reads the `refresh` channel, as gin's GET `:channel` route does.
         (
@@ -562,6 +568,11 @@ pub fn router(state: Arc<Management>) -> Router {
         (
             "observability/usage/queue",
             methods().get(guarded!(s, observability::usage_queue)),
+        ),
+        // Go b285660f (after v8.0.35): counts of the requests running now.
+        (
+            "observability/requests/in-flight",
+            methods().get(guarded!(s, observability::in_flight_requests)),
         ),
         // cliproxy-rs only: the dashboard's non-destructive view of the same records.
         (
@@ -708,7 +719,7 @@ pub fn router(state: Arc<Management>) -> Router {
         // gin reads management bodies without a size limit (uploads, config writes);
         // they are only read after authentication.
         .layer(DefaultBodyLimit::disable())
-        .layer(middleware::from_fn(cors))
+        .layer(middleware::from_fn_with_state(state.rt.clone(), cors))
         .with_state(state)
 }
 

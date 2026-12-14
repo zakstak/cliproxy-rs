@@ -22,6 +22,9 @@
           "optional": "bool"
         },
         "session-affinity-rebind-on": "string",
+        "session-affinity-rebind-on-models": {
+          "list": "string"
+        },
         "force-model-prefix": "bool",
         "retry": {
           "fields": {
@@ -73,6 +76,7 @@
             "key": "string"
           }
         },
+        "shutdown-timeout": "int",
         "commercial-mode": "bool",
         "discovery": {
           "fields": {
@@ -114,7 +118,8 @@
       "fields": {
         "api-keys": {
           "list": "string"
-        }
+        },
+        "allow-open-access": "bool"
       }
     },
     "credentials": {

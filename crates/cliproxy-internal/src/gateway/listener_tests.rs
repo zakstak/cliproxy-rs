@@ -69,7 +69,10 @@ async fn proxy(request_log: bool) -> Proxy {
     );
     // main.rs `app`, without the example-key warning page (no example keys here).
     let app = crate::gateway::app(rt.clone(), crate::gateway::management::router(management.clone()));
-    let app = app.layer(axum::middleware::from_fn(crate::gateway::management::cors));
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        rt.clone(),
+        crate::gateway::management::cors,
+    ));
     let app = crate::gateway::request_logging::router(&management, app);
     let app = crate::gateway::body_limit::layer(&rt, app);
     let app = crate::gateway::observability::router(&rt, app);
@@ -80,7 +83,14 @@ async fn proxy(request_log: bool) -> Proxy {
 async fn spawn(app: Router, management: Option<Arc<Management>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(super::accept(listener, app, None, management, LIMIT));
+    tokio::spawn(super::accept(
+        listener,
+        app,
+        None,
+        management,
+        LIMIT,
+        super::Drain::default(),
+    ));
     addr
 }
 

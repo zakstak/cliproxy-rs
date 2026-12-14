@@ -1264,3 +1264,220 @@ fn a_const_deeper_than_the_argument_walk_declines_the_rename() {
         assert_eq!(out.matches(r#""x y""#).count(), 3, "{client:?}");
     }
 }
+
+// --- root unions (#260) ---
+
+/// A discriminated union whose branches share a renamed key with different values.
+fn union_schema() -> Value {
+    json!({"oneOf": [
+        {"type": "object", "properties": {
+            "op": {"const": "label"},
+            "not[labels]": {"type": "string", "enum": ["bug"], "description": "Exclude labels"}
+        }, "required": ["op", "not[labels]"]},
+        {"type": "object", "properties": {
+            "op": {"const": "state"},
+            "not[labels]": {"type": "string", "enum": ["wip"]},
+            "state": {"type": "string"}
+        }, "required": ["op"]}
+    ]})
+}
+
+#[test]
+fn union_branches_keep_every_shared_value_under_renamed_keys() {
+    let client = json!({"op": "state", "not[labels]": "wip", "state": "opened"});
+    let claude = json!({"op": "state", "not_labels_": "wip", "state": "opened"});
+    for (format, request) in requests(&union_schema(), &client) {
+        let out = translate(format, &request);
+        assert_eq!(
+            claude_tool(&out, "f")["input_schema"],
+            json!({"type": "object", "properties": {
+                "op": {"enum": ["label", "state"]},
+                "not_labels_": {"type": "string", "enum": ["bug", "wip"], "description": "Exclude labels"},
+                "state": {"type": "string"}
+            }}),
+            "{format:?}"
+        );
+    }
+    assert_maps(&union_schema(), &client, &claude);
+}
+
+fn strict_chat_request(parameters: &Value, strict: Value) -> Vec<u8> {
+    json!({"model": "claude-opus-5-5",
+        "tools": [{"type": "function", "function": {"name": "f", "strict": strict, "parameters": parameters}}],
+        "messages": [{"role": "user", "content": "hi"}]})
+    .to_string()
+    .into_bytes()
+}
+
+/// Claude enforces a strict tool's schema, and a folded union accepts arguments the
+/// client's schema rejects (`{"op":"label"}` without `not[labels]`), so that tool is
+/// refused rather than sent wider.
+#[test]
+fn strict_tools_refuse_a_union_the_fold_would_widen() {
+    let refused = translate_request(
+        Format::OpenAI,
+        Format::Claude,
+        &CTX,
+        &strict_chat_request(&union_schema(), json!(true)),
+    )
+    .unwrap_err();
+    assert!(refused.0.contains("`f`") && refused.0.contains("`oneOf`"), "{refused}");
+
+    for strict in [json!(false), Value::Null] {
+        let out = translate(Format::OpenAI, &strict_chat_request(&union_schema(), strict.clone()));
+        let tool = claude_tool(&out, "f");
+        assert_eq!(
+            tool["input_schema"]["properties"]["op"],
+            json!({"enum": ["label", "state"]})
+        );
+        assert_eq!(tool.get("strict"), strict.as_bool().map(Value::from).as_ref());
+    }
+
+    // A conjunction of declarations folds exactly and stays strict.
+    let all_of = json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"],
+        "allOf": [{"type": "object", "properties": {"b[0]": {"type": "integer"}}, "required": ["b[0]"]}]});
+    let out = translate(Format::OpenAI, &strict_chat_request(&all_of, json!(true)));
+    let tool = claude_tool(&out, "f");
+    assert_eq!(tool["strict"], true);
+    assert_eq!(
+        tool["input_schema"],
+        json!({"type": "object", "properties": {"a": {"type": "string"}, "b_0_": {"type": "integer"}},
+            "required": ["a", "b_0_"]})
+    );
+    // Beside `additionalProperties: false` the client's schema refused `b[0]`; the fold
+    // would require it.
+    let mut closed = all_of.clone();
+    closed["additionalProperties"] = json!(false);
+    let refused = translate_request(
+        Format::OpenAI,
+        Format::Claude,
+        &CTX,
+        &strict_chat_request(&closed, json!(true)),
+    )
+    .unwrap_err();
+    assert!(refused.0.contains("`allOf`"), "{refused}");
+}
+
+fn strict_responses_request(parameters: &Value, strict: Value) -> Vec<u8> {
+    let mut tool = json!({"type": "function", "name": "f", "parameters": parameters});
+    if !strict.is_null() {
+        tool["strict"] = strict;
+    }
+    json!({"model": "claude-opus-5-5", "tools": [tool],
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]})
+    .to_string()
+    .into_bytes()
+}
+
+/// Responses documents `strict: true` arguments as always matching the schema and
+/// refuses a root union or `allOf` itself; an omitted `strict` falls back to best
+/// effort for such a schema, as `false` is. The translator does not forward `strict`.
+#[test]
+fn responses_strict_tools_refuse_a_union_the_fold_would_widen() {
+    let refused = translate_request(
+        Format::OpenAIResponse,
+        Format::Claude,
+        &CTX,
+        &strict_responses_request(&union_schema(), json!(true)),
+    )
+    .unwrap_err();
+    assert!(
+        refused.0.contains("tool `f` is strict") && refused.0.contains("`oneOf`"),
+        "{refused}"
+    );
+    for strict in [json!(false), Value::Null] {
+        let out = translate(
+            Format::OpenAIResponse,
+            &strict_responses_request(&union_schema(), strict.clone()),
+        );
+        let tool = claude_tool(&out, "f");
+        assert_eq!(
+            tool["input_schema"]["properties"]["op"],
+            json!({"enum": ["label", "state"]}),
+            "{strict}"
+        );
+        assert!(tool.get("strict").is_none());
+    }
+    // A conjunction of declarations folds exactly, so a strict one is sent.
+    let all_of = json!({"properties": {"a": {"type": "string"}},
+        "allOf": [{"properties": {"b[0]": {"type": "integer"}}, "required": ["b[0]"]}]});
+    let out = translate(Format::OpenAIResponse, &strict_responses_request(&all_of, json!(true)));
+    assert_eq!(
+        claude_tool(&out, "f")["input_schema"],
+        json!({"type": "object", "properties": {"a": {"type": "string"}, "b_0_": {"type": "integer"}},
+            "required": ["b_0_"]})
+    );
+    // A namespaced function is named as the client qualifies it.
+    let request = json!({"model": "claude-opus-5-5",
+        "tools": [{"type": "namespace", "name": "gitlab", "tools": [
+            {"type": "function", "name": "f", "strict": true, "parameters": union_schema()}
+        ]}],
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]});
+    let refused = translate_request(
+        Format::OpenAIResponse,
+        Format::Claude,
+        &CTX,
+        request.to_string().as_bytes(),
+    )
+    .unwrap_err();
+    assert!(
+        refused.0.contains("`oneOf`") && refused.0.contains("gitlab"),
+        "{refused}"
+    );
+}
+
+/// Folding removes the root `allOf`, so a reference into it would dangle: a strict tool
+/// is refused on both routes, and other tools are sent with the reference as written,
+/// as before.
+#[test]
+fn strict_tools_refuse_a_reference_into_a_folded_keyword() {
+    let schema = json!({"properties": {"copy": {"$ref": "#/allOf/0/properties/b"}},
+        "allOf": [{"properties": {"b": {"type": "integer"}}, "required": ["b"]}]});
+    let chat = strict_chat_request(&schema, json!(true));
+    let responses = strict_responses_request(&schema, json!(true));
+    for (format, request) in [(Format::OpenAI, &chat), (Format::OpenAIResponse, &responses)] {
+        let refused = translate_request(format, Format::Claude, &CTX, request).unwrap_err();
+        assert!(
+            refused.0.contains("tool `f` is strict")
+                && refused.0.contains("a reference into `allOf` would not resolve"),
+            "{format:?}: {refused}"
+        );
+    }
+    let chat = strict_chat_request(&schema, json!(false));
+    let responses = strict_responses_request(&schema, Value::Null);
+    for (format, request) in [(Format::OpenAI, &chat), (Format::OpenAIResponse, &responses)] {
+        let out = translate(format, request);
+        assert_eq!(
+            claude_tool(&out, "f")["input_schema"],
+            json!({"type": "object", "properties": {"b": {"type": "integer"},
+                "copy": {"$ref": "#/allOf/0/properties/b"}}, "required": ["b"]}),
+            "{format:?}"
+        );
+    }
+}
+
+/// Claude takes arguments only as an object, so a strict schema that allows none would
+/// be sent as one that allows any object.
+#[test]
+fn strict_tools_refuse_a_schema_that_allows_no_object() {
+    for parameters in [json!({"type": "string"}), json!(false)] {
+        for (format, request) in [
+            (Format::OpenAI, strict_chat_request(&parameters, json!(true))),
+            (
+                Format::OpenAIResponse,
+                strict_responses_request(&parameters, json!(true)),
+            ),
+        ] {
+            let refused = translate_request(format, Format::Claude, &CTX, &request).unwrap_err();
+            assert!(
+                refused.0.contains("allows no object"),
+                "{format:?} {parameters}: {refused}"
+            );
+        }
+        let out = translate(Format::OpenAI, &strict_chat_request(&parameters, json!(false)));
+        assert_eq!(
+            claude_tool(&out, "f")["input_schema"],
+            json!({"type": "object", "properties": {}})
+        );
+    }
+}

@@ -264,6 +264,7 @@ async fn operator_headers_cannot_bypass_the_policy() {
                     id: "conn-identity".into(),
                     continuation: false,
                     lease: None,
+                    activity: None,
                 };
                 executor
                     .execute_in_session(&cred, frame(req), &Config::default(), &session)
@@ -397,6 +398,7 @@ async fn websocket_handshake_follows_the_policy() {
                     id: "conn-identity".into(),
                     continuation: false,
                     lease: None,
+                    activity: None,
                 };
                 let executor = executor();
                 drain(executor.execute_in_session(&cred, frame(req), &cfg, &session).await)
@@ -488,6 +490,7 @@ async fn siwc_requests_follow_the_policy_not_the_configured_identifier() {
             id: "conn-identity".into(),
             continuation: false,
             lease: None,
+            activity: None,
         };
         let executor = executor();
         drain(
