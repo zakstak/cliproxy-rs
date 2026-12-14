@@ -966,6 +966,12 @@ impl Duplex {
             self.queued_creates.clear();
             self.drain_held = true;
         }
+        // Nor a deferred steer once upstream owes nothing (its pending creates were
+        // rejected): it would start new work.
+        if self.input.draining.is_cancelled() && self.deferred_steer.is_some() && !self.waits_for_upstream() {
+            self.deferred_steer = None;
+            self.drain_held = true;
+        }
         if let Some((payload, parent)) = self.deferred_steer.take() {
             if !self.pending.is_empty() || self.writes.capacity() == 0 {
                 self.deferred_steer = Some((payload, parent));

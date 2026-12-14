@@ -484,10 +484,11 @@ During the drain:
   tells a client to reconnect and replay. A connection whose turn runs gets the whole
   reply first and then 1012. A frame the client sent meanwhile is not sent upstream.
 - A `codex.response-steering` connection closes with 1012 once its duplex stream serves
-  nothing, by the executor's own account of what runs. This includes a response whose
-  ending the proxy withheld from the client. Until then, a steer for a response that
-  runs still goes upstream. A new `response.create` is held back, never sent, and no
-  later frame is read.
+  nothing, by the executor's own account of what runs. Until then, a steer for a
+  response that runs still goes upstream. A new `response.create`, and one still queued
+  behind a steer, is held back and never sent, and no later frame is read. An ending the
+  proxy withholds because it carries the upstream credential closes the connection
+  without a close frame, as at any other time.
 - When the time is up, connections and HTTP/2 streams close mid-response, which cancels
   their upstream requests as a client that leaves does. Each Responses WebSocket cancels
   its turn the same way and closes with 1012. The server waits at most five more

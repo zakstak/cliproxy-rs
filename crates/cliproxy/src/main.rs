@@ -1302,8 +1302,11 @@ async fn serve(
         let draining = async {
             tokio::select! {
                 drained = drain.drain(budget) => Some(drained),
-                // A second signal stops waiting.
-                () = interrupted => None,
+                // A second signal closes everything now, without waiting for the cleanup.
+                () = interrupted => {
+                    drain.close().await;
+                    None
+                }
             }
         };
         let cleanup = async {
@@ -1321,10 +1324,7 @@ async fn serve(
                     budget.as_secs()
                 );
             }
-            None => {
-                tracing::warn!("shutdown: second signal; closing running requests now");
-                drain.close().await;
-            }
+            None => tracing::warn!("shutdown: second signal; closed running requests"),
         }
         // A Codex refresh holding a credential file's lock writes its tokens first; after
         // the drain, since a request it let finish may still have needed a refresh.

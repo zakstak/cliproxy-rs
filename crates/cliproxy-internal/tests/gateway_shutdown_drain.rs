@@ -676,6 +676,39 @@ async fn a_create_queued_before_the_drain_is_not_sent() {
     );
 }
 
+/// A steer that waits for a pending create to start is not sent once that create was
+/// rejected during the drain: upstream then owes nothing, and the steer would start
+/// new work.
+#[tokio::test]
+async fn a_deferred_steer_is_not_sent_once_upstream_owes_nothing() {
+    let mut upstream = codex_upstream().await;
+    let mut p = proxy(STEERING, vec![codex_credential(&upstream.base_url)], true).await;
+    let mut socket = connect(&p.addr, true).await;
+    socket.send(create("gpt-5.5", 1)).await.unwrap();
+    upstream.frame().await;
+    upstream.send(&event("response.created", "resp_a"));
+    upstream.send(&event("response.completed", "resp_a"));
+    read(&mut socket, &["response.completed"]).await;
+    socket.send(create("gpt-5.5", 2)).await.unwrap();
+    assert!(upstream.frame().await.contains("turn 2"));
+    // Names a response that has not started: it waits for the pending create.
+    let steer = r#"{"type":"response.steer","previous_response_id":"resp_b","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"steer"}]}]}"#;
+    socket.send(Message::text(steer)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let draining = p.drain(BUDGET);
+    p.stopped().await;
+    upstream.send(r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_value","message":"rejected"}}"#);
+    let rest = read(&mut socket, &[]).await;
+    assert_eq!(rest.kinds(), ["error"], "{rest:?}");
+    assert_eq!(rest.closed, Some(1012));
+    assert_eq!(finished(draining).await, Drained::Finished);
+    assert!(
+        upstream.frames.try_recv().is_err(),
+        "the deferred steer never went upstream"
+    );
+}
+
 /// An ending the client never sees still ends the drain's wait: the upstream's
 /// `response.completed` carries the socket's credential, so the proxy withholds it
 /// (`docs/codex/CONTRACT.md` "Credential isolation") and, as at any other time, ends
