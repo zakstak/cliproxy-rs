@@ -520,6 +520,16 @@ fn de_go_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Err
     Ok(go_string(&Value::deserialize(d)?))
 }
 
+/// yaml.v3 decoding a sequence into a Go `[]string`: each scalar as a string; null is
+/// empty.
+fn de_go_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Vec::new()),
+        Value::Sequence(items) => Ok(items.iter().map(go_string).collect()),
+        _ => Err(serde::de::Error::custom("expected a list of strings")),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RoutingConfig {
@@ -534,6 +544,10 @@ pub struct RoutingConfig {
     /// account is unavailable; anything else (Go's default `any`) moves it.
     #[serde(deserialize_with = "de_go_string", skip_serializing_if = "String::is_empty")]
     pub session_affinity_rebind_on: String,
+    /// Route models whose sessions never move, whatever `session_affinity_rebind_on`
+    /// says (Go e4c08be1, #255). Unlisted models keep that policy.
+    #[serde(deserialize_with = "de_go_strings", skip_serializing_if = "Vec::is_empty")]
+    pub session_affinity_rebind_on_models: Vec<String>,
     pub retry: RetryConfig,
     pub cooldown: CooldownConfig,
 }
@@ -1141,6 +1155,25 @@ mod tests {
             assert!(Config::parse(yaml).is_err(), "{yaml}");
         }
         assert!(Config::parse("api-keys: {claude: [{keys: [{weight: 0}]}]}").is_ok());
+    }
+
+    /// #255: `routing.session-affinity-rebind-on-models` is a list of route models
+    /// (scalars read as strings, like yaml.v3 into `[]string`); omitted or null is empty,
+    /// and a non-list is refused.
+    #[test]
+    fn rebind_on_models_reads_a_list_of_model_names() {
+        let read = |yaml: &str| Config::parse(yaml).map(|c| c.routing.session_affinity_rebind_on_models);
+        assert_eq!(
+            read("routing:\n  session-affinity-rebind-on-models: [claude-opus-4-6, 5, ' Fable(high) ']\n").unwrap(),
+            ["claude-opus-4-6", "5", " Fable(high) "]
+        );
+        assert!(read("routing: {}\n").unwrap().is_empty());
+        assert!(
+            read("routing:\n  session-affinity-rebind-on-models:\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read("routing:\n  session-affinity-rebind-on-models: claude-opus-4-6\n").is_err());
     }
 
     #[test]

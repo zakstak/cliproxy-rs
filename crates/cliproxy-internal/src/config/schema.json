@@ -22,6 +22,9 @@
           "optional": "bool"
         },
         "session-affinity-rebind-on": "string",
+        "session-affinity-rebind-on-models": {
+          "list": "string"
+        },
         "force-model-prefix": "bool",
         "retry": {
           "fields": {
