@@ -751,28 +751,41 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
     let split_error = "event: error\ndata: {\"type\":\"error\",\ndata: \"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}}\n\n".to_owned();
     // The Responses framer delivers the joined event before its blank line, which the
     // upstream withholds here: the stream still ends with it.
-    let case = "completed without its blank line";
-    let unended = split_completed.strip_suffix('\n').unwrap().to_owned();
-    let pieces = vec![responses::created(model), responses::delta(), unended];
-    let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
-    let mut conn = p.request(Client::Responses).await;
-    read_all(&mut conn, case).await;
-    p.upstream_closed(case).await;
-    p.settled(stats(1, 0, 0), case).await;
-    assert_eq!(
-        outcome(&p.record(case).await),
-        (false, 200, String::new(), 7, 10),
-        "{case}"
-    );
+    let delta = responses::delta();
+    for (case, delta) in [
+        ("completed without its blank line", delta.as_str()),
+        (
+            "a named delta without its blank line",
+            delta.strip_suffix('\n').unwrap(),
+        ),
+    ] {
+        let unended = split_completed.strip_suffix('\n').unwrap().to_owned();
+        let pieces = vec![responses::created(model), delta.to_owned(), unended];
+        let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
+        let mut conn = p.request(Client::Responses).await;
+        let body = read_all(&mut conn, case).await;
+        assert!(body.contains("response.output_text.delta"), "{case}: {body}");
+        assert!(body.contains("response.completed"), "{case}: {body}");
+        p.upstream_closed(case).await;
+        p.settled(stats(1, 0, 0), case).await;
+        assert_eq!(
+            outcome(&p.record(case).await),
+            (false, 200, String::new(), 7, 10),
+            "{case}"
+        );
+    }
     // So does a split failure, also one named only by its SSE event, and also when the
     // request declares an `apply_patch` tool: the upstream's failure settles first.
     let untyped = "event: error\ndata: {\"error\":{\"type\":\"invalid_request_error\",\ndata: \"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}}\n\n".to_owned();
+    let late_name =
+        "data: {\"code\":\"invalid_argument\",\nevent: error\ndata: \"message\":\"Multiline error.\"}\n\n".to_owned();
     let (_, plain) = Client::Responses.request(model);
     let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
     with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
     for (case, event, body) in [
         ("error without its blank line", &split_error, plain.clone()),
         ("untyped error without its blank line", &untyped, plain.clone()),
+        ("error name after the first data line", &late_name, plain.clone()),
         (
             "error without its blank line, apply_patch declared",
             &split_error,

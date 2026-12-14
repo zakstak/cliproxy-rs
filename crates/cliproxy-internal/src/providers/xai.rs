@@ -1212,7 +1212,16 @@ impl Pipeline {
 
     /// One scanned upstream line; false ends the stream.
     fn line(&mut self, line: &[u8]) -> bool {
-        if line.starts_with(b"event:") {
+        if let Some(name) = line.strip_prefix(b"event:") {
+            // A named whole event has already been classified and framed. The next
+            // name starts its own payload even if the upstream omitted the blank line.
+            if self.event_whole && !self.event_name.is_empty() {
+                self.event_data.clear();
+                self.event_lines = 0;
+                self.event_whole = false;
+            }
+            // The SSE event field can follow the first data line of a split payload.
+            self.event_name = trim_space(name).to_vec();
             if let Some(pending) = self.pending.take()
                 && !self.emit(response::summary_event_line(&pending, ""))
             {
@@ -1232,9 +1241,7 @@ impl Pipeline {
                 .as_deref()
                 .map(|line| trim_space(line.strip_prefix(b"event:").unwrap_or_default()).to_vec())
                 .unwrap_or_default();
-            if self.event_lines == 0 {
-                self.event_name = sse_name.clone();
-            } else {
+            if self.event_lines > 0 {
                 self.event_data.push(b'\n');
             }
             self.event_data.extend_from_slice(trim_space(rest));
