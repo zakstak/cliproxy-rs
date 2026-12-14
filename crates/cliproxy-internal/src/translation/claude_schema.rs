@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::protocol::json::{self as gj, Kind, Res, WALK_DEPTH_LIMIT};
 use crate::protocol::schema::{SCHEMA_MAP_KEYWORDS, SCHEMA_VALUE_KEYWORDS};
 use crate::translation::Error;
-use crate::translation::claude_property_keys::{UriCache, percent_decode, uri_parts};
+use crate::translation::claude_property_keys::{UriCache, percent_decode, remove_dot_segments, uri_parts};
 
 const EMPTY_SCHEMA: &[u8] = br#"{"type":"object","properties":{}}"#;
 
@@ -299,10 +299,9 @@ fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec
 /// reference against the closest enclosing resource. A reference whose fragment,
 /// percent-decoded, is a JSON Pointer starting at a removed keyword (none holds `~` or
 /// `/`) points into the root unless it names another resource: a fragment-only one
-/// inside a nested resource, or one whose URI resolves to a nested `$id`'s exactly.
-/// Resource URIs match with the scheme and host compared ASCII-case-insensitively (RFC
-/// 3986 §6.2.2.1) and nothing else normalized, so a URI that might still name the
-/// root's resource (percent-encoding, say) and no nested one counts as the root's.
+/// inside a nested resource, or one whose URI resolves exactly to a nested `$id`'s that
+/// is not the root's. A URI is the root's when its [`resource_key`] is, which errs
+/// toward equal; with a root `$id`, one that names neither counts as the root's too.
 /// Without a root `$id`, the root's URI is empty, and a URI that resolves to anything
 /// else names another document. Resolution is charged against [`UriCache`]'s budget,
 /// linear in the schema's size; past it, or past [`WALK_DEPTH_LIMIT`], a removed keyword
@@ -311,7 +310,7 @@ fn reference_into(schema: &[u8], removed: &[&'static str], root_id: Option<&[u8]
     let mut walk = References {
         removed,
         root: vec![],
-        root_parts: RootUri::default(),
+        root_key: vec![],
         has_id: false,
         uris: UriCache::new(schema),
         resources: HashSet::new(),
@@ -321,13 +320,7 @@ fn reference_into(schema: &[u8], removed: &[&'static str], root_id: Option<&[u8]
         let Some(root) = walk.uris.resolve(b"", without_fragment(id)) else {
             return Some(removed[0]);
         };
-        let parts = uri_parts(&root);
-        walk.root_parts = RootUri {
-            scheme: parts.scheme.map(<[u8]>::to_vec),
-            authority: parts.authority.map(<[u8]>::to_vec),
-            path: parts.path.to_vec(),
-            query: parts.query.map(<[u8]>::to_vec),
-        };
+        walk.root_key = resource_key(&root);
         walk.root = root;
         walk.has_id = true;
     }
@@ -346,13 +339,43 @@ fn without_fragment(uri: &[u8]) -> &[u8] {
     &uri[..uri.iter().position(|&b| b == b'#').unwrap_or(uri.len())]
 }
 
-/// The root resource's URI, split (RFC 3986 §3).
-#[derive(Default)]
-struct RootUri {
-    scheme: Option<Vec<u8>>,
-    authority: Option<Vec<u8>>,
-    path: Vec<u8>,
-    query: Option<Vec<u8>>,
+/// A resolved URI with RFC 3986 §6.2.2 normalization and then some, so that equivalent
+/// URIs get equal keys and a few others may too: every escape decoded (`%2F` meets
+/// `/`), the scheme and authority lower-cased, dot segments removed again, an empty
+/// path with an authority as `/`, and an HTTP(S) default port dropped. The path's case
+/// is kept: `T.json` and `t.json` are different resources.
+/// ponytail: other scheme-based forms (IDN hosts, IPv6 spellings) are not normalized;
+/// a schema that names one resource twice that way, which JSON Schema says to refuse
+/// anyway, can clear a reference into the root. Fuller normalization is the upgrade.
+fn resource_key(uri: &[u8]) -> Vec<u8> {
+    let decoded = percent_decode(uri).map_or_else(|| uri.to_vec(), |(d, _)| d);
+    let parts = uri_parts(&decoded);
+    let mut key = vec![];
+    let scheme = parts.scheme.map(<[u8]>::to_ascii_lowercase);
+    if let Some(scheme) = &scheme {
+        key.extend_from_slice(scheme);
+        key.push(b':');
+    }
+    if let Some(authority) = parts.authority {
+        let mut authority = authority.to_ascii_lowercase();
+        for (name, port) in [(&b"http"[..], &b":80"[..]), (b"https", b":443"), (b"", b":")] {
+            if (name.is_empty() || scheme.as_deref() == Some(name)) && authority.ends_with(port) {
+                authority.truncate(authority.len() - port.len());
+            }
+        }
+        key.extend_from_slice(b"//");
+        key.extend_from_slice(&authority);
+    }
+    let path = remove_dot_segments(parts.path);
+    if path.is_empty() && parts.authority.is_some() {
+        key.push(b'/');
+    }
+    key.extend_from_slice(&path);
+    if let Some(query) = parts.query {
+        key.push(b'?');
+        key.extend_from_slice(query);
+    }
+    key
 }
 
 /// [`reference_into`]'s walk.
@@ -360,8 +383,8 @@ struct References<'a> {
     removed: &'a [&'static str],
     /// The root resource's URI: its `$id`, resolved, or empty.
     root: Vec<u8>,
-    /// `root`, split.
-    root_parts: RootUri,
+    /// `root`'s [`resource_key`].
+    root_key: Vec<u8>,
     /// The root has an `$id`.
     has_id: bool,
     uris: UriCache,
@@ -372,20 +395,9 @@ struct References<'a> {
 }
 
 impl References<'_> {
-    /// Whether a resolved URI may name the root's resource.
-    /// Compares with the root's parts, split once, so each call costs at most `uri`'s
-    /// length.
+    /// Whether a resolved URI may name the root's resource; costs `uri`'s length.
     fn is_root(&self, uri: &[u8]) -> bool {
-        let root = &self.root_parts;
-        let uri = uri_parts(uri);
-        let same = |x: &Option<Vec<u8>>, y: Option<&[u8]>| match (x, y) {
-            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
-            (x, y) => x.as_deref() == y,
-        };
-        same(&root.scheme, uri.scheme)
-            && same(&root.authority, uri.authority)
-            && root.path == uri.path
-            && root.query.as_deref() == uri.query
+        resource_key(uri) == self.root_key
     }
 
     /// A subschema of the resource `base` names; `in_root` when that is the root's.
@@ -1393,6 +1405,18 @@ mod tests {
             (
                 all_of(json!({"$id": "https://example.test/t.json",
                     "properties": {"c": {"$ref": "https://example.test/%74.json#/allOf/0"}}})),
+                reference,
+            ),
+            // An escape's hex case does not: `t%3a.json` is the root's `t%3A.json`.
+            (
+                all_of(json!({"$id": "https://example.test/t%3A.json",
+                    "$defs": {"n": {"$id": "t%3a.json", "allOf": [{"type": "string"}]}},
+                    "properties": {"c": {"$ref": "t%3a.json#/allOf/0"}}})),
+                reference,
+            ),
+            (
+                all_of(json!({"$id": "https://example.test:443/a/t.json",
+                    "$defs": {"n": {"$id": "HTTPS://Example.test/a/x/%2E%2E/%74.json", "$ref": "#/allOf/0"}}})),
                 reference,
             ),
             // A path's case matters: `T.json` is another resource.

@@ -1811,7 +1811,7 @@ pub(crate) fn uri_parts(uri: &[u8]) -> UriParts<'_> {
 }
 
 /// RFC 3986 §5.2.4: `path` without its `.` and `..` segments.
-fn remove_dot_segments(path: &[u8]) -> Vec<u8> {
+pub(crate) fn remove_dot_segments(path: &[u8]) -> Vec<u8> {
     let mut out: Vec<&[u8]> = vec![];
     let absolute = path.first() == Some(&b'/');
     let segments: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
