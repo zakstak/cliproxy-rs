@@ -340,16 +340,17 @@ fn without_fragment(uri: &[u8]) -> &[u8] {
 }
 
 /// A resolved URI with RFC 3986 §6.2.2 normalization and then some, so that equivalent
-/// URIs get equal keys and a few others may too: every escape decoded (`%2F` meets
-/// `/`), the scheme and authority lower-cased, dot segments removed again, an empty
+/// URIs get equal keys and a few others may too: split first, then every escape in a
+/// part decoded (`%2F` meets `/`), the scheme and authority lower-cased, dot segments removed again, an empty
 /// path with an authority as `/`, and an HTTP(S) default port dropped. The path's case
 /// is kept: `T.json` and `t.json` are different resources.
 /// ponytail: other scheme-based forms (IDN hosts, IPv6 spellings) are not normalized;
 /// a schema that names one resource twice that way, which JSON Schema says to refuse
 /// anyway, can clear a reference into the root. Fuller normalization is the upgrade.
 fn resource_key(uri: &[u8]) -> Vec<u8> {
-    let decoded = percent_decode(uri).map_or_else(|| uri.to_vec(), |(d, _)| d);
-    let parts = uri_parts(&decoded);
+    // Each part is decoded after the split, so a decoded `/` or `@` moves no boundary.
+    let decode = |part: &[u8]| percent_decode(part).map_or_else(|| part.to_vec(), |(d, _)| d);
+    let parts = uri_parts(uri);
     let mut key = vec![];
     let scheme = parts.scheme.map(<[u8]>::to_ascii_lowercase);
     if let Some(scheme) = &scheme {
@@ -357,7 +358,7 @@ fn resource_key(uri: &[u8]) -> Vec<u8> {
         key.push(b':');
     }
     if let Some(authority) = parts.authority {
-        let mut authority = authority.to_ascii_lowercase();
+        let mut authority = decode(authority).to_ascii_lowercase();
         for (name, port) in [(&b"http"[..], &b":80"[..]), (b"https", b":443"), (b"", b":")] {
             if (name.is_empty() || scheme.as_deref() == Some(name)) && authority.ends_with(port) {
                 authority.truncate(authority.len() - port.len());
@@ -366,14 +367,14 @@ fn resource_key(uri: &[u8]) -> Vec<u8> {
         key.extend_from_slice(b"//");
         key.extend_from_slice(&authority);
     }
-    let path = remove_dot_segments(parts.path);
+    let path = remove_dot_segments(&decode(parts.path));
     if path.is_empty() && parts.authority.is_some() {
         key.push(b'/');
     }
     key.extend_from_slice(&path);
     if let Some(query) = parts.query {
         key.push(b'?');
-        key.extend_from_slice(query);
+        key.extend_from_slice(&decode(query));
     }
     key
 }
@@ -1417,6 +1418,13 @@ mod tests {
             (
                 all_of(json!({"$id": "https://example.test:443/a/t.json",
                     "$defs": {"n": {"$id": "HTTPS://Example.test/a/x/%2E%2E/%74.json", "$ref": "#/allOf/0"}}})),
+                reference,
+            ),
+            // An escape decodes within its part: the host stays a host.
+            (
+                all_of(json!({"$id": "ftp://u%2Fv@EXAMPLE.test/t.json",
+                    "$defs": {"n": {"$id": "ftp://u%2Fv@example.test/t.json", "allOf": [{"type": "string"}]}},
+                    "properties": {"c": {"$ref": "ftp://u%2Fv@example.test/t.json#/allOf/0"}}})),
                 reference,
             ),
             // A path's case matters: `T.json` is another resource.
