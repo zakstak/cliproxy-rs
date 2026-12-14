@@ -103,14 +103,19 @@ pub fn response(rt: &Runtime, client_version: &str) -> Response {
     // on its profile (`CodexExecutor::documents_audio_input`). Admission and upstream
     // models are dispatch's own (`gateway::dispatch` `route` and `run_routed`), so a
     // prefix, alias or mixed pool that reaches another model or profile keeps text and
-    // image. `auto` never qualifies: dispatch replaces it with whichever model is newest
-    // when the request arrives.
+    // image. `auto`, with or without a thinking suffix, never qualifies: dispatch
+    // replaces it with whichever model is newest when the request arrives.
     let credentials = rt.store().snapshot();
     let aliases = crate::runtime::registry::global_aliases(&cfg);
     let audio_routes = |model: &str| {
         let model = model.trim();
         let providers = registry.providers(model);
-        if providers.is_empty() || model == "auto" {
+        // Dispatch's own suffix split (`gateway::dispatch` `route`).
+        let base = match model.rfind('(') {
+            Some(i) if model.ends_with(')') => &model[..i],
+            _ => model,
+        };
+        if providers.is_empty() || base == "auto" {
             return false;
         }
         let selection = crate::runtime::Selection {

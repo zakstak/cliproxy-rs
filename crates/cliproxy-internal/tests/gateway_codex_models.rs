@@ -502,15 +502,18 @@ async fn audio_is_advertised_only_for_documented_astra_routes() {
     assert_eq!(modalities(&catalog, "team/astra-alias"), audio);
     assert_eq!(modalities(&catalog, "team/gpt-6.2-astra"), plain);
 
-    // An alias named `auto`: dispatch replaces `auto` with the newest available model.
-    let (_, _, catalog) = get_with(
-        VERSION,
-        "oauth-model-alias:\n  codex:\n    - {name: gpt-6.3-astra, alias: auto, fork: true}\n",
-        vec![login("auto", "plus", false, serde_json::json!({}))],
-    )
-    .await;
-    assert_eq!(modalities(&catalog, "gpt-6.3-astra"), audio);
-    assert_eq!(modalities(&catalog, "auto"), plain);
+    // An alias named `auto`, with or without a thinking suffix: dispatch replaces it
+    // with the newest available model.
+    for alias in ["auto", "auto()", "auto(high)"] {
+        let (_, _, catalog) = get_with(
+            VERSION,
+            &format!("oauth-model-alias:\n  codex:\n    - {{name: gpt-6.3-astra, alias: '{alias}', fork: true}}\n"),
+            vec![login("auto", "plus", false, serde_json::json!({}))],
+        )
+        .await;
+        assert_eq!(modalities(&catalog, "gpt-6.3-astra"), audio, "{alias}");
+        assert_eq!(modalities(&catalog, alias), plain, "{alias}");
+    }
 
     // Sign in with ChatGPT: the preview limitations exclude audio and video input.
     let (_, _, catalog) = get_with(VERSION, "", vec![login("siwc", "plus", true, serde_json::json!({}))]).await;
