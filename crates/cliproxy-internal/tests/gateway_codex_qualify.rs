@@ -96,7 +96,7 @@ fn credential(profile: Profile, base_url: &str, websockets: bool) -> Credential 
         credential.attributes.insert(key.into(), value.into());
     }
     // The historical first-party fixtures name GPT-5.5, which a ChatGPT login no longer
-    // registers (#235).
+    // registers (#235). The plan registers GPT-6.3 Astra for the media fixtures (#302).
     credential = cliproxy_internal::gateway::testing::fixture_models(credential, &["gpt-5.5"]);
     if profile == Profile::Compatible {
         credential.attributes.insert("api_key".into(), "key-FAKE".into());
@@ -196,6 +196,15 @@ fn bodies() -> Vec<(&'static str, String)> {
         (
             "http-request-tool-output-media",
             client_body("http-request-tool-output-media"),
+        ),
+        // #302: GPT-6.3 Astra audio and video understanding as OpenAI's guides document
+        // them (provider-docs evidence): file-backed and inline audio, a hosted video read
+        // and a stateless client video read continuation with its frames and audio.
+        ("http-request-audio-inputs", client_body("http-request-audio-inputs")),
+        ("http-request-video-hosted", client_body("http-request-video-hosted")),
+        (
+            "http-request-video-client-replay",
+            client_body("http-request-video-client-replay"),
         ),
     ]
 }
@@ -944,4 +953,185 @@ async fn upstream_retry_advice_sets_the_cooldown_on_every_transport() {
             );
         }
     }
+}
+
+/// The client-side `video_read_call` item of `sse-video-read-client-call`, as the fixture
+/// spells it.
+fn video_read_call() -> String {
+    let frames = fixture("sse-video-read-client-call").frames();
+    let done = CodexBody::parse(&frames[1]).unwrap();
+    text(done.get("item").unwrap().raw)
+}
+
+/// #302: a client-side video read round trip on every profile. The upstream's
+/// `video_read_call` reaches the client unchanged, streamed, buffered and on a WebSocket
+/// turn, and the client's next request replays that item with its
+/// `video_read_call_output` (frames and audio) byte for byte. A stored continuation that
+/// sends only the new `video_metadata_call_output` and `video_read_call_output` with
+/// `previous_response_id` passes unchanged over HTTP and gets ordinary text output.
+#[tokio::test]
+async fn video_read_items_round_trip_across_profiles_and_transports() {
+    let call = text(&fixture("sse-video-read-client-call").bytes());
+    let item = video_read_call();
+    let replay = client_body("http-request-video-client-replay");
+    assert!(replay.contains(&item), "the replay fixture carries the upstream's item");
+    // The guide's client read: the hosted request with `execution: client` on the tool and
+    // the reference, and a `video_id` the app recognizes in place of the file ID.
+    let first = client_body("http-request-video-hosted").replace(r#""execution":"server""#, r#""execution":"client""#);
+    let first = first.replace(r#""file_id":"file-abc123""#, r#""video_id":"checkout""#);
+    let response = terminal_response("sse-video-read-client-call");
+    for profile in PROFILES {
+        // HTTP, streamed and buffered. A buffered client off `chatgpt` keeps
+        // `stream: false`, so the destination answers with the response object.
+        for stream in [true, false] {
+            let completed = text(&fixture("sse-completed").bytes());
+            let reply = if stream || profile == Profile::Chatgpt {
+                Reply::sse(Bytes::from(call.clone()))
+            } else {
+                Reply::json(200, response.clone())
+            };
+            let mock = proxy(
+                Script {
+                    http: vec![reply, Reply::sse(Bytes::from(completed.clone()))],
+                    ..Script::default()
+                },
+                "",
+                |url| vec![credential(profile, url, false)],
+            )
+            .await;
+            let case = format!("{profile:?} stream={stream}");
+            let client = with(&first, "stream", if stream { "true" } else { "false" });
+            let (status, answer) = post(&mock, "/v1/responses", &client).await;
+            assert_eq!(status, 200, "{case}: {answer}");
+            let want = if stream { &call } else { &response };
+            assert_eq!(&answer, want, "{case}: the upstream's answer");
+            assert!(answer.contains(&item), "{case}: the call reaches the client unchanged");
+            let next = with(&replay, "stream", "true");
+            let (status, answer) = post(&mock, "/v1/responses", &next).await;
+            assert_eq!(
+                (status, answer.as_str()),
+                (200, completed.as_str()),
+                "{case}: text output"
+            );
+            let sent = mock.upstream.http();
+            assert_eq!(sent.len(), 2, "{case}");
+            let want = if !stream && profile == Profile::Chatgpt {
+                with(&client, "stream", "true")
+            } else {
+                client.clone()
+            };
+            assert_eq!(text(&sent[0].body), want, "{case}: the first request");
+            assert_eq!(text(&sent[1].body), next, "{case}: the replay, byte for byte");
+            for exchange in &sent {
+                assert_isolated(&case, profile, &exchange.headers);
+            }
+        }
+
+        // A WebSocket connection on an upstream socket: two turns.
+        let completed: Vec<String> = fixture("sse-completed").frames().iter().map(|f| text(f)).collect();
+        let events: Vec<String> = fixture("sse-video-read-client-call")
+            .frames()
+            .iter()
+            .map(|f| text(f))
+            .collect();
+        let mock = proxy(
+            Script {
+                ws: vec![
+                    fixture("sse-video-read-client-call").frames(),
+                    fixture("sse-completed").frames(),
+                ],
+                ..Script::default()
+            },
+            "",
+            |url| vec![credential(profile, url, true)],
+        )
+        .await;
+        let case = format!("{profile:?} websocket");
+        let mut socket = websocket(&mock).await;
+        let first_frame = with(&first, "type", r#""response.create""#);
+        socket.send(Message::text(first_frame.clone())).await.unwrap();
+        let (frames, closed) = turn(&mut socket).await;
+        assert_eq!((frames, closed), (events, None), "{case}: the call's events");
+        let replay_frame = with(&replay, "type", r#""response.create""#);
+        socket.send(Message::text(replay_frame.clone())).await.unwrap();
+        let (frames, closed) = turn(&mut socket).await;
+        assert_eq!((frames, closed), (completed, None), "{case}: text output");
+        let sent: Vec<String> = mock
+            .upstream
+            .sockets()
+            .iter()
+            .flat_map(|s| s.frames.iter().map(|f| text(f)))
+            .collect();
+        assert_eq!(sent, [first_frame, replay_frame], "{case}: both frames, byte for byte");
+        for socket in mock.upstream.sockets() {
+            assert_isolated(&case, profile, &socket.headers);
+        }
+
+        // A stored continuation sends only the new results.
+        let mock = proxy(
+            Script {
+                http: vec![Reply::sse(fixture("sse-completed").bytes())],
+                ..Script::default()
+            },
+            "",
+            |url| vec![credential(profile, url, false)],
+        )
+        .await;
+        let results = with(&client_body("http-request-video-client-results"), "stream", "true");
+        let (status, answer) = post(&mock, "/v1/responses", &results).await;
+        assert_eq!(
+            (status, answer),
+            (200, text(&fixture("sse-completed").bytes())),
+            "{profile:?}: stored results"
+        );
+        let sent = mock.upstream.http().pop().unwrap();
+        assert_eq!(text(&sent.body), results, "{profile:?}: stored results, byte for byte");
+        assert_isolated(&format!("{profile:?} stored"), profile, &sent.headers);
+    }
+}
+
+/// #302: media does not move a request between credentials. In a pool of a ChatGPT
+/// login and a compatible key, an audio or video request goes where its model routes:
+/// GPT-6.3 Astra to the login, which alone serves it, and a key alias of another model
+/// to the key with only `model` replaced, although that model has no documented audio
+/// or video input. The proxy refuses nothing for its media; the upstream judges it.
+#[tokio::test]
+async fn media_requests_keep_their_model_route() {
+    let extra = "codex-api-key:\n  - api-key: key-FAKE\n    base-url: {upstream}\n    models:\n      - name: gpt-6.2-sol\n        alias: key-only\n";
+    let bodies = [
+        client_body("http-request-audio-inputs"),
+        client_body("http-request-video-hosted"),
+        client_body("http-request-video-client-replay"),
+    ];
+    let proxy = proxy(
+        Script {
+            http: (0..bodies.len() * 2)
+                .map(|_| Reply::sse(fixture("sse-completed").bytes()))
+                .collect(),
+            ..Script::default()
+        },
+        extra,
+        |url| vec![credential(Profile::Chatgpt, url, false)],
+    )
+    .await;
+    for body in &bodies {
+        let body = with(body, "stream", "true");
+        let (status, _) = post(&proxy, "/v1/responses", &body).await;
+        assert_eq!(status, 200);
+        let sent = proxy.upstream.http().pop().unwrap();
+        assert_eq!(text(&sent.body), body, "GPT-6.3 Astra: unchanged");
+        assert_isolated("astra", Profile::Chatgpt, &sent.headers);
+
+        let aliased = body.replacen(r#""model":"gpt-6.3-astra""#, r#""model":"key-only""#, 1);
+        let (status, _) = post(&proxy, "/v1/responses", &aliased).await;
+        assert_eq!(status, 200);
+        let sent = proxy.upstream.http().pop().unwrap();
+        assert_eq!(
+            text(&sent.body),
+            with(&aliased, "model", r#""gpt-6.2-sol""#),
+            "the key alias: only the model"
+        );
+        assert_isolated("key alias", Profile::Compatible, &sent.headers);
+    }
+    assert_eq!(proxy.upstream.http().len(), bodies.len() * 2);
 }

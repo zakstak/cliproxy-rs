@@ -78,6 +78,30 @@ impl Profile {
             Self::Compatible
         })
     }
+
+    /// Whether a source documents audio input for upstream `model` on this profile
+    /// (`docs/codex/CONTRACT.md` "Audio and video input"). The Codex client catalog
+    /// advertises audio only for such a route, because the first-party client keeps audio
+    /// in its history only for a model whose entry lists it (openai/codex 193a81d544
+    /// `strip_unsupported_media`).
+    ///
+    /// - `api-key`: OpenAI's audio understanding guide documents `input_audio` for
+    ///   GPT-6.3 Astra alone.
+    /// - `chatgpt`: the first-party bundled catalog lists audio input for GPT-6.3 Astra
+    ///   (openai/codex 219674a394), and the Codex plan page bills its audio and video.
+    /// - `siwc`: the preview limitations exclude audio and video input.
+    /// - `compatible`: no source covers the endpoint.
+    ///
+    /// A thinking suffix names the same upstream model. ASCII case is ignored, as model
+    /// routing ignores it.
+    // ponytail: one documented model; widen the list when OpenAI documents audio input
+    // for another model on these profiles.
+    pub(crate) fn documents_audio_input(self, model: &str) -> bool {
+        const AUDIO_INPUT_MODELS: [&str; 1] = ["gpt-6.3-astra"];
+        let model = request::base_model(model);
+        matches!(self, Self::Chatgpt | Self::ApiKey)
+            && AUDIO_INPUT_MODELS.iter().any(|m| model.trim().eq_ignore_ascii_case(m))
+    }
 }
 
 /// Whether `req` on `view` may take the native route: Responses formats on both sides, a

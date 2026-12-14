@@ -2116,6 +2116,43 @@ mod tests {
         assert!(xai.iter().any(|m| m.id == "grok-imagine-video-1.5-lite"), "X4 (#87)");
     }
 
+    /// #302: GPT-6.3 Astra from openai/codex 219674a394 models-manager/models.json
+    /// (unchanged at f97d449bb661): paid plans and API keys, 272,000-token context, `low`
+    /// to `ultra` effort (the first-party `persistent` effort has no thinking level here),
+    /// native web search, configuration updates on logins, and text, image and audio
+    /// input. learn.chatgpt.com/docs/pricing "Feature availability", read 2026-12-13.
+    #[test]
+    fn gpt_6_3_astra_follows_plan_rules_and_lists_audio_input() {
+        let cfg = Config::default();
+        for plan in ["free", "go", "plus", "team", "business", "pro", "enterprise", "edu", ""] {
+            let credential = file(
+                "codex.json",
+                serde_json::json!({"type":"codex"}),
+                &[("plan_type", plan)],
+            );
+            let registry = Registry::build(&cfg, &[credential]);
+            if matches!(plan, "free" | "go") {
+                assert!(registry.providers("gpt-6.3-astra").is_empty(), "{plan}");
+                continue;
+            }
+            assert_eq!(registry.providers("gpt-6.3-astra"), ["codex"], "{plan}");
+            let info = registry.info("gpt-6.3-astra", Some("codex")).unwrap();
+            assert_eq!(info.context_length, 272_000, "{plan}");
+            assert_eq!(info.max_completion_tokens, 0, "{plan}");
+            assert_eq!(
+                info.thinking.as_ref().unwrap().levels,
+                ["low", "medium", "high", "xhigh", "max", "ultra"],
+                "{plan}"
+            );
+            assert_eq!(info.supported_input_modalities, ["text", "image", "audio"], "{plan}");
+            assert_eq!(info.native_web_search, Some(true), "{plan}");
+            assert!(info.support_configuration_update, "{plan}");
+        }
+        let key = config("codex", "key", serde_json::json!({}), &[("api_key", "sk-fake")]);
+        let registry = Registry::build(&cfg, &[key]);
+        assert_eq!(registry.providers("gpt-6.3-astra"), ["codex"]);
+    }
+
     /// GPT-6.2 metadata: openai/codex@6c0cee502d21 models-manager/models.json and
     /// developers.openai.com/api/docs/models/gpt-6.2-{sol,astra}, read 2026-11-17.
     /// Paid-plan availability follows learn.chatgpt.com/docs/pricing.
@@ -2283,7 +2320,8 @@ mod tests {
         }
         assert!(ids("codex-pro").contains(&"gpt-5.5"));
 
-        let first_party: [(&str, i64, &str); 12] = [
+        let first_party: [(&str, i64, &str); 13] = [
+            ("gpt-6.3-astra", 272_000, "Our most capable and intuitive model."),
             (
                 "gpt-6.2-sol",
                 500_000,
@@ -2292,7 +2330,7 @@ mod tests {
             (
                 "gpt-6.2-astra",
                 272_000,
-                "Our most capable model for complex coding and professional work.",
+                "Previous generation model for complex coding and professional work.",
             ),
             (
                 "gpt-6-astra",
@@ -2415,6 +2453,7 @@ mod tests {
             let ids = registered(&login);
             assert_eq!(ids, free, "{plan:?}");
             for id in [
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-sol",

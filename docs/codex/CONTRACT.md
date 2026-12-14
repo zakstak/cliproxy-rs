@@ -336,6 +336,81 @@ below spell out what that means for the fields Codex sends.
   [Request boundary](#request-boundary) defines malformed input, duplicate keys and
   size limits.
 
+## Audio and video input
+
+[#302](https://github.com/zakstak/cliproxy-rs/issues/302). GPT-6.3 Astra adds audio
+input and video understanding to Responses. Sources, read 2026-12-13:
+
+- OpenAI's [audio understanding](https://developers.openai.com/api/docs/guides/audio-understanding)
+  guide: an `input_audio` content part with a `file_id` from the Files API
+  (`purpose: user_data`) or an inline base64 `audio_url` data URL, an optional
+  `format` (`audio/pcm` with `sample_rate`) and `prompt_cache_breakpoint`. Only
+  GPT-6.3 Astra supports it. Limits: 20 minutes per recording, 100 MiB per upload,
+  50 MiB per inline data URL and 64 MiB of decoded audio per request, history included.
+- OpenAI's [video understanding](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+  guide: a `video_read` tool with `execution: "server"` or `"client"`, and an
+  `input_video_reference` part with the same `execution` and a `file_id` (hosted) or a
+  `video_id` the app recognizes (client). A client read comes back as a
+  `video_read_call` output item and is answered with a `video_read_call_output`
+  (`frames` with `timestamp_seconds` and `image_url`, `audio` with `start_seconds` and
+  `audio_url`, or a diagnostic string); a metadata request is answered with a
+  `video_metadata_call_output`. Inline data URLs of one request total less than 512 MiB.
+  Video is a Responses tool: it is not an `input_modalities` value and not the
+  `/v1/videos` generation API.
+- First-party Codex at [`f97d449bb661`](https://github.com/openai/codex/tree/f97d449bb661d270561823fe276e7682b2496064):
+  `ContentItem::InputAudio` and `AudioReference` (`protocol/src/models.rs:973-976`,
+  1016-1023) send the same two `input_audio` shapes, in messages and tool outputs. Its
+  bundled catalog lists GPT-6.3 Astra with `["text","image","audio"]` (219674a394), and
+  the client replaces audio with a text placeholder for a model whose catalog entry
+  omits `audio` (193a81d544, `strip_unsupported_media`). The client sends no video
+  items.
+- The [Codex plan page](https://learn.chatgpt.com/docs/pricing) lists GPT-6.3 Astra
+  for Plus, Pro, Business, Enterprise and Edu, and bills its audio and video as input
+  tokens. The [SIWC preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+  exclude audio and video input and the Files upload API.
+
+| Behaviour | `chatgpt` | `api-key` | `siwc` | `compatible` |
+| --- | --- | --- | --- | --- |
+| `input_audio`, inline or file-backed | FP for GPT-6.3 Astra (catalog and request type); each form's acceptance unknown | Docs, GPT-6.3 Astra | Docs: not accepted | Unknown |
+| `video_read` and `input_video_reference`, hosted or client | Unknown | Docs, GPT-6.3 Astra | Docs: not accepted | Unknown |
+
+The proxy's rules:
+
+- **Native routes.** These items are ordinary Responses members: every native HTTP and
+  WebSocket route forwards them byte for byte, and an upstream's `video_read_call` and
+  other output items reach the client unchanged
+  ([Field preservation](#field-preservation)). The proxy refuses nothing for its media,
+  on any model or profile; the upstream judges the request. It adds no Files API relay,
+  fetches or decodes no media, and never moves a request to another credential because
+  of its media: source selection and credential scoping are unchanged.
+- **Account scope.** A `file_id`, hosted video included, must already resolve for the
+  upstream account the request is routed to. The proxy does not upload, copy or
+  translate files between accounts, and a pool can route a follow-up to another
+  account. Inline audio and client-side video reads need no upload.
+- **Transport limits.** The server reads a client HTTP request up to 64 MiB, or a
+  smaller `server.max-request-body-bytes`, and a WebSocket message up to 64 MiB
+  ([Request boundary](#request-boundary), [Message size limits](#message-size-limits)).
+  That is below the guide's 512 MiB for a video request's data URLs. A larger request needs a
+  `file_id` or fewer inline items. An upstream socket's own limit applies as for any
+  message.
+- **Client catalog.** `GET /v1/models?client_version=` lists `audio` in a model's
+  `input_modalities` only when its source (the client template, the registry entry or
+  the operator's explicit modalities) lists it and every enabled credential serving
+  the ID, after prefixes and aliases, is a Codex credential that sends `gpt-6.3-astra`
+  to the `chatgpt` or `api-key` profile (`CodexExecutor::documents_audio_input`). A SIWC
+  or compatible credential, a mixed pool, or an ID that credentials map to different
+  upstream models keeps `["text","image"]`, so the client keeps its placeholder
+  instead of sending audio a route cannot take. Video is never advertised there.
+- **Translated route.** Unchanged: Chat `input_audio` in `wav` or `mp3` becomes an
+  `input_audio` data URL, other formats are refused, and Chat and Claude Messages have
+  no video input ([Translated route](#translated-route)).
+
+Not qualified: no live request has run on any profile. `chatgpt` acceptance of each
+audio form, and of hosted or client video reads, rests on the first-party catalog and
+the plan page, not on a documented payload. Hosted `video_read_call` and
+`video_read_call_output` output items are not shown in full by the guide, so no
+fixture spells them.
+
 ## Request boundary
 
 `protocol::codex_body::CodexBody::parse` is the one parser for Codex request bodies
@@ -1830,7 +1905,8 @@ with permitted edits applied explicitly.
 
 - `crates/cliproxy-internal/tests/gateway_codex_qualify.rs` covers HTTP streaming, buffered replies,
   WebSocket turns on sockets and over HTTP, compaction, aliases, and failures across
-  the endpoint profiles a loopback mock can represent.
+  the endpoint profiles a loopback mock can represent, including the documented audio and video
+  items and a client video read round trip (#302).
 - `crates/cliproxy-internal/tests/gateway_codex_native_request.rs` and `codex_native_ws.rs` cover
   native route behaviour, credential isolation, cancellation, and socket ownership.
 - `crates/cliproxy-internal/tests/gateway_codex_translated.rs` covers cross-API conversion.

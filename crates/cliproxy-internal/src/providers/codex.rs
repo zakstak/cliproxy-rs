@@ -136,6 +136,13 @@ impl CodexExecutor {
         native::eligible(&View::new(credential), req).is_some()
     }
 
+    /// Whether `credential` sends upstream model `model` to an endpoint profile with
+    /// documented audio input ([`native::Profile::documents_audio_input`]). The Codex
+    /// client catalog advertises audio only where every route of a model passes.
+    pub fn documents_audio_input(credential: &Credential, model: &str) -> bool {
+        native::Profile::of(&View::new(credential)).is_some_and(|profile| profile.documents_audio_input(model))
+    }
+
     /// Whether a WebSocket turn whose client frame is `frame` takes the native WebSocket
     /// route on `credential` (`codex_native.rs`, #24): the same handover as
     /// [`Self::native_http`], for a `response.create` on a credential with `websockets`.

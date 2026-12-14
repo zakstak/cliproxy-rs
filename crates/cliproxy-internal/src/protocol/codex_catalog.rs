@@ -257,12 +257,15 @@ pub trait Registry {
 /// `BuildResponseForClientWithToolCapabilities`: `{"models": [...]}` for `available`
 /// (Go's `GetAvailableModels("openai")` maps). `apply_patch` is set when the
 /// `client.codex.enable-apply-patch` capability check applies, `tool_search` while
-/// `upstream.claude.tool-search` is on (`SupportsNativeToolSearchForModel`).
+/// `upstream.claude.tool-search` is on (`SupportsNativeToolSearchForModel`). `audio`
+/// tells whether every route of a model reaches a profile with documented audio input
+/// (see `filter_modalities`); without it no entry advertises audio.
 pub fn build_response(
     available: &[Map],
     registry: &dyn Registry,
     apply_patch: Option<&dyn Fn(&str) -> bool>,
     tool_search: Option<&dyn Fn(&str) -> bool>,
+    audio: Option<&dyn Fn(&str) -> bool>,
     optimize_multi_agent_v2: bool,
     client_version: &str,
 ) -> GoValue {
@@ -274,6 +277,7 @@ pub fn build_response(
                 registry,
                 apply_patch,
                 tool_search,
+                audio,
                 optimize_multi_agent_v2,
                 client_version,
             )
@@ -289,12 +293,14 @@ pub fn marshal_compact(payload: &GoValue) -> Vec<u8> {
     payload.marshal_no_html()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_models(
     templates: &Templates,
     available: &[Map],
     registry: &dyn Registry,
     apply_patch: Option<&dyn Fn(&str) -> bool>,
     tool_search: Option<&dyn Fn(&str) -> bool>,
+    audio: Option<&dyn Fn(&str) -> bool>,
     optimize: bool,
     version: &str,
 ) -> Option<Vec<Map>> {
@@ -304,13 +310,14 @@ fn build_models(
         if id.is_empty() {
             continue;
         }
+        let audio = audio.is_some_and(|routes| routes(&id));
         let metadata_id = metadata_model_id(&id, registry);
         if let Some(template) = templates.by_slug.get(&metadata_id) {
             let mut entry = template.clone();
             entry.insert("slug".into(), GoValue::String(id.clone()));
-            filter_inherited_modalities(&mut entry);
+            filter_inherited_modalities(&mut entry, audio);
             let info = registry.lookup(&id, None);
-            apply_capabilities(&mut entry, &id, &metadata_id, info.as_ref(), registry, version);
+            apply_capabilities(&mut entry, &id, &metadata_id, info.as_ref(), registry, version, audio);
             for key in ["display_name", "description", "base_instructions"] {
                 let value = string(model, key);
                 if !value.is_empty() {
@@ -340,8 +347,10 @@ fn build_models(
             continue;
         }
         let mut entry = templates.default.clone();
-        filter_inherited_modalities(&mut entry);
-        apply_model_metadata(&mut entry, &id, model, optimize, version, registry);
+        // The synthesis template describes another model: its modalities never grant
+        // audio.
+        filter_inherited_modalities(&mut entry, false);
+        apply_model_metadata(&mut entry, &id, model, optimize, version, registry, audio);
         apply_max_tokens(&mut entry, model);
         apply_search_tool(&mut entry, &id, false, registry, tool_search);
         apply_web_search(&mut entry, &id, registry, version);
@@ -430,13 +439,9 @@ fn hide(entry: &mut Map) {
     entry.remove("supports_image_detail_original");
 }
 
-/// A template's own `input_modalities`, narrowed to text and image as `filter_modalities`
-/// already narrows registry modalities. This is a conservative advertising policy: the
-/// client strips audio from its history only for a model whose entry omits it
-/// (openai/codex `strip_audio_when_unsupported`), and the backend has refused audio for a
-/// model a catalog still advertised it for (CLIProxyAPI issue #8036). Removes
-/// `supports_image_detail_original` when no image input remains.
-fn filter_inherited_modalities(entry: &mut Map) {
+/// A template's own `input_modalities`, narrowed as `filter_modalities` narrows registry
+/// modalities. Removes `supports_image_detail_original` when no image input remains.
+fn filter_inherited_modalities(entry: &mut Map, audio: bool) {
     let Some(GoValue::Array(inherited)) = entry.get("input_modalities") else {
         return;
     };
@@ -447,7 +452,7 @@ fn filter_inherited_modalities(entry: &mut Map) {
             _ => None,
         })
         .collect();
-    let filtered = filter_modalities(&inherited);
+    let filtered = filter_modalities(&inherited, audio);
     if !filtered.iter().any(|m| matches!(m, GoValue::String(s) if s == "image")) {
         entry.remove("supports_image_detail_original");
     }
@@ -475,6 +480,7 @@ fn apply_capabilities(
     info: Option<&ModelFacts>,
     registry: &dyn Registry,
     version: &str,
+    audio: bool,
 ) {
     if info.is_some_and(|i| i.kind == IMAGE_MODEL_TYPE) {
         hide(entry);
@@ -506,7 +512,7 @@ fn apply_capabilities(
         modalities = Some(info.input_modalities.clone());
     }
     if let Some(modalities) = modalities {
-        set_modalities(entry, filter_modalities(&modalities));
+        set_modalities(entry, filter_modalities(&modalities, audio));
     }
     let mut thinking: Option<ThinkingSupport> = None;
     let mut constrained = false;
@@ -673,6 +679,7 @@ fn apply_model_metadata(
     optimize: bool,
     version: &str,
     registry: &dyn Registry,
+    audio: bool,
 ) {
     let info = registry.lookup(id, None);
     if !info.as_ref().is_some_and(|i| i.kind == IMAGE_MODEL_TYPE) {
@@ -700,7 +707,7 @@ fn apply_model_metadata(
         if info.kind == IMAGE_MODEL_TYPE {
             hide(entry);
         } else {
-            let modalities = filter_modalities(&info.input_modalities);
+            let modalities = filter_modalities(&info.input_modalities, audio);
             if !modalities.is_empty() {
                 set_modalities(entry, modalities);
             }
@@ -783,13 +790,24 @@ fn apply_visibility(entry: &mut Map, id: &str) {
     }
 }
 
-/// `filterCodexInputModalities`: text and image, in order, once each.
-fn filter_modalities(modalities: &[String]) -> Vec<GoValue> {
+/// `filterCodexInputModalities`: text and image, in order, once each, and audio where
+/// `audio` allows it. The source's own list still decides: audio is never added, and an
+/// operator catalog or model entry that omits it is honoured.
+///
+/// Audio is a conservative advertising policy. The first-party client keeps audio in its
+/// history only for a model whose entry lists it, and replaces it with a text placeholder
+/// otherwise (openai/codex 193a81d544 `strip_unsupported_media`). The backend has refused
+/// audio for a model a catalog still advertised it for (CLIProxyAPI issue #8036). So the
+/// caller allows audio only where every credential that serves the model sends a model
+/// with documented audio input to a profile that documents it
+/// (`CodexExecutor::documents_audio_input`); mixed, compatible and SIWC routes stay at
+/// text and image.
+fn filter_modalities(modalities: &[String], audio: bool) -> Vec<GoValue> {
     let mut seen = HashSet::new();
     modalities
         .iter()
         .map(|m| m.trim().go_lower())
-        .filter(|m| (m == "text" || m == "image") && seen.insert(m.clone()))
+        .filter(|m| (m == "text" || m == "image" || (audio && m == "audio")) && seen.insert(m.clone()))
         .map(GoValue::String)
         .collect()
 }
