@@ -1297,8 +1297,8 @@ impl Pipeline {
                 }
             }
             // The Responses framer hands the client a frame as soon as its data lines make
-            // whole JSON, before the blank line: a terminal one that spans several lines
-            // ends the stream now too, classified as its joined data (`end`).
+            // whole JSON, before the blank line: a terminal or failure event that spans
+            // several lines ends the stream now too, classified as its joined data (`end`).
             let framed_terminal = self.responses
                 && !self.event_whole
                 && self.ready.iter().skip(delivered).any(|frame| {
@@ -1309,7 +1309,10 @@ impl Pipeline {
                         .map(trim_space)
                         .collect::<Vec<_>>()
                         .join(&b'\n');
-                    HTTP_USAGE_EVENTS.contains(&&*gj::get(&payload, "type").str())
+                    matches!(
+                        &*gj::get(&payload, "type").str(),
+                        "response.completed" | "response.incomplete" | "response.failed" | "error"
+                    )
                 });
             // #262: the terminal event ends the response. The stream ends on its data
             // line, before any later read, so the attempt settles with the event's usage

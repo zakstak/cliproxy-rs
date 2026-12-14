@@ -760,6 +760,18 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
         (false, 200, String::new(), 7, 10),
         "{case}"
     );
+    // So does a split failure.
+    let case = "error without its blank line";
+    let unended = split_error.strip_suffix('\n').unwrap().to_owned();
+    let pieces = vec![responses::created(model), responses::delta(), unended];
+    let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
+    let mut conn = p.request(Client::Responses).await;
+    let body = read_all(&mut conn, case).await;
+    assert!(body.contains("Multiline error."), "{case}: {body}");
+    p.upstream_closed(case).await;
+    p.settled(stats(0, 1, 0), case).await;
+    let (failed, status, _, _, _) = outcome(&p.record(case).await);
+    assert_eq!((failed, status), (true, 400), "{case}");
     for client in CLIENTS {
         let case = format!("completed/{client:?}");
         let pieces = vec![responses::created(model), responses::delta(), split_completed.clone()];
