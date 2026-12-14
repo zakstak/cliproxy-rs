@@ -476,8 +476,10 @@ During the drain:
   and so does a connection still in its TLS handshake or before its first byte.
 - A running HTTP request finishes. The drain waits until hyper has written the whole
   response to the connection and flushed it to the socket, not only until the handler
-  returned. An HTTP/1.1 connection closes after its request. An HTTP/2 connection sends
-  GOAWAY and closes after its open streams. A retry inside the request, a streamed
+  returned. An HTTP/1.1 connection closes after its request; a request pipelined behind
+  it that the server read as the drain started gets `503` with `Connection: close`. An
+  HTTP/2 connection sends GOAWAY and closes after its open streams; a client that never
+  answers the server's PING keeps its idle connection open until the time is up. A retry inside the request, a streamed
   video download and every other response count the same way. A client that leaves
   ends its request as it does at any other time.
 - An idle Responses WebSocket closes at once with 1012 (service restart), the close that

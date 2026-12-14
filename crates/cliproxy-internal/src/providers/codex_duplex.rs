@@ -979,8 +979,10 @@ impl Duplex {
             }
             self.steer(payload, parent);
         }
+        // The drain is checked for each create: it can start while this runs.
         while !self.done
             && self.failing.is_none()
+            && !self.input.draining.is_cancelled()
             && !self.queued_creates.is_empty()
             && self.ready_for_create()
             && self.writes.capacity() > 0

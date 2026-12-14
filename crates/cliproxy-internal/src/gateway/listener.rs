@@ -461,10 +461,20 @@ async fn serve_connection<I>(
         let (requested, drain) = (requested.clone(), drain.clone());
         move |mut req: hyper::Request<hyper::body::Incoming>| {
             requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            // An HTTP/1.1 request hyper read in the same poll in which the drain started
+            // (a pipelined one): the connection closes after this answer, and the client
+            // sends the request again elsewhere, as Go's Shutdown reads no further
+            // request. HTTP/2 tells its client which streams it took (GOAWAY).
+            let refused = !h2 && drain.is_draining();
             req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
             req.extensions_mut().insert(drain.clone());
             let mut app = app.clone();
-            tower_service::Service::call(&mut app, req.map(axum::body::Body::new))
+            async move {
+                if refused {
+                    return Ok(refused_while_draining());
+                }
+                tower_service::Service::call(&mut app, req.map(axum::body::Body::new)).await
+            }
         }
     });
     let io = hyper_util::rt::TokioIo::new(io);
@@ -509,6 +519,23 @@ async fn serve_connection<I>(
     if let Err(e) = result {
         tracing::trace!(%peer, "connection error: {e}");
     }
+}
+
+/// The answer to an HTTP/1.1 request that arrived after draining started: `503` with
+/// `Connection: close`, before any handler runs.
+fn refused_while_draining() -> axum::response::Response {
+    let mut response = axum::response::Response::new(axum::body::Body::from("server shutting down\n"));
+    *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONNECTION,
+        axum::http::HeaderValue::from_static("close"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
 #[cfg(test)]
@@ -883,6 +910,62 @@ mod tests {
         );
         assert!(reply.ends_with("\r\n0\r\n\r\n"), "the chunked body ended");
         assert_eq!(reply.matches('x').count(), SIZE);
+    }
+
+    /// A request pipelined behind one that runs as the drain starts never reaches a
+    /// handler: the connection answers it `503` or closes before reading it.
+    #[tokio::test]
+    async fn a_pipelined_request_after_the_drain_starts_runs_no_handler() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = ran.clone();
+        let app = Router::new()
+            .route(
+                "/first",
+                axum::routing::get(|axum::Extension(drain): axum::Extension<Drain>| async move {
+                    tokio::spawn({
+                        let drain = drain.clone();
+                        async move { drain.drain(PATIENCE).await }
+                    });
+                    while !drain.is_draining() {
+                        tokio::task::yield_now().await;
+                    }
+                    "first"
+                }),
+            )
+            .route(
+                "/second",
+                axum::routing::get(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { "second" }
+                }),
+            );
+        let drain = Drain::default();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        drain.tasks.spawn(serve_connection(
+            server,
+            peer,
+            app,
+            false,
+            HANDSHAKE_DEADLINE,
+            drain.clone(),
+        ));
+        client
+            .write_all(b"GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(PATIENCE, client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(
+            reply.starts_with("HTTP/1.1 200 OK") && reply.contains("first"),
+            "{reply}"
+        );
+        assert!(!reply.contains("second"), "{reply}");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Whatever outlives the budget is closed: the stuck response never ends, and its
