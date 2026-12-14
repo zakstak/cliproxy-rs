@@ -394,10 +394,11 @@ The proxy's rules:
   `file_id` or fewer inline items. An upstream socket's own limit applies as for any
   message.
 - **Client catalog.** `GET /v1/models?client_version=` lists `audio` in a model's
-  `input_modalities` only when its source (the client template, the registry entry or
-  the operator's explicit modalities) lists it and every enabled credential serving
-  the ID, after prefixes and aliases, is a Codex credential that sends `gpt-6.3-astra`
-  to the `chatgpt` or `api-key` profile (`CodexExecutor::documents_audio_input`). A SIWC
+  `input_modalities` only when its source lists it (the client template, else the
+  registry entry; an operator's remote catalogs replace both) and every enabled
+  credential that dispatch would admit for the ID, after prefixes and aliases, is a
+  Codex credential that sends exactly `gpt-6.3-astra` to the `chatgpt` or `api-key`
+  profile (`CodexExecutor::documents_audio_input`). A SIWC
   or compatible credential, a mixed pool, or an ID that credentials map to different
   upstream models keeps `["text","image"]`, so the client keeps its placeholder
   instead of sending audio a route cannot take. Video is never advertised there.

@@ -67,10 +67,11 @@ catalogs list it with audio input for Plus, Team and Pro.
   listed: this proxy has no such thinking level, and the client catalog drops levels
   it does not know, as before.
 - **Audio in the client catalog.** Go lists only `text` and `image` in every Codex
-  client entry. cliproxy-rs keeps `audio` when the template, registry entry or explicit
-  `input-modalities` list it and every enabled credential serving the ID, after
-  prefixes and aliases, is a Codex credential that sends `gpt-6.3-astra` to the
-  ChatGPT backend or to `api.openai.com` with an API key. With audio listed, the
+  client entry. cliproxy-rs keeps `audio` when the client template, else the registry
+  entry, lists it (a remote catalog the operator selects replaces both) and every
+  enabled credential that would serve the ID, after prefixes and aliases, is a Codex
+  credential that sends exactly `gpt-6.3-astra` to the ChatGPT backend or to
+  `api.openai.com` with an API key. With audio listed, the
   first-party client keeps audio in its history instead of replacing it with a
   placeholder. A Sign in with ChatGPT credential, a Codex API key on another base URL,
   a pool mixed with such credentials or with another provider, and an ID that

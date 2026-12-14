@@ -59,40 +59,77 @@ pub fn response(rt: &Runtime, client_version: &str) -> Response {
     } else {
         None
     };
-    let credentials = rt.store().snapshot();
-    let aliases = crate::runtime::registry::global_aliases(&cfg);
-    let routes = |model: &str| routes(&credentials, &registry, &aliases, model);
     // Go `SupportsNativeToolSearchForModel`, consulted while upstream.claude.tool-search
     // is on: every enabled credential serving the model (else its unprefixed ID) is a
     // Claude credential with native tool search for its execution model.
-    let claude_native =
-        flag(&cfg, &["upstream", "claude", "tool-search"]).then(|| crate::providers::claude::native_tool_search(&cfg));
+    let native = flag(&cfg, &["upstream", "claude", "tool-search"]).then(|| {
+        (
+            rt.store().snapshot(),
+            crate::runtime::registry::global_aliases(&cfg),
+            crate::providers::claude::native_tool_search(&cfg),
+        )
+    });
     let native_search = |model: &str| {
-        let Some(claude_native) = &claude_native else {
+        let Some((credentials, aliases, claude_native)) = &native else {
             return false;
         };
-        let found = routes(model);
+        let serving = |model: &str| -> Vec<&crate::credential::Credential> {
+            credentials
+                .iter()
+                .filter(|c| !model.is_empty() && !c.disabled && registry.client_supports(&c.id, model))
+                .map(|c| &**c)
+                .collect()
+        };
+        let mut model = model.trim();
+        let mut found = serving(model);
+        if found.is_empty()
+            && let Some((_, base)) = model.split_once('/')
+        {
+            model = base.trim();
+            found = serving(model);
+        }
         !found.is_empty()
-            && found.iter().all(|(c, upstream)| {
-                c.provider == "claude" && rt.executors.supports(&c.provider) && claude_native(c, upstream)
+            && found.iter().all(|c| {
+                c.provider == "claude" && rt.executors.supports(&c.provider) && {
+                    let (models, _) = crate::runtime::registry::execution_models(aliases, c, model);
+                    let upstream = models.first().map(|m| m.trim()).filter(|m| !m.is_empty());
+                    claude_native(c, upstream.unwrap_or(model))
+                }
             })
     };
-    let tool_search: Option<&dyn Fn(&str) -> bool> = if claude_native.is_some() {
-        Some(&native_search)
-    } else {
-        None
-    };
-    // Audio input is advertised only where every enabled credential serving the model
-    // is a Codex credential that sends a model with documented audio input to a profile
-    // that documents it (`CodexExecutor::documents_audio_input`). A mixed route, or one
-    // that maps the same ID to different upstream models, keeps text and image.
+    let tool_search: Option<&dyn Fn(&str) -> bool> = if native.is_some() { Some(&native_search) } else { None };
+    // Audio input is advertised only where every credential dispatch would admit for the
+    // model is a Codex credential whose every upstream model has documented audio input
+    // on its profile (`CodexExecutor::documents_audio_input`). Admission and upstream
+    // models are dispatch's own (`gateway::dispatch` `route` and `run_routed`), so a
+    // prefix, alias or mixed pool that reaches another model or profile keeps text and
+    // image.
+    let credentials = rt.store().snapshot();
+    let aliases = crate::runtime::registry::global_aliases(&cfg);
     let audio_routes = |model: &str| {
-        let found = routes(model);
-        !found.is_empty()
-            && found.iter().all(|(c, upstream)| {
+        let model = model.trim();
+        let providers = registry.providers(model);
+        if providers.is_empty() {
+            return false;
+        }
+        let selection = crate::runtime::Selection {
+            providers,
+            model: model.to_owned(),
+            ..crate::runtime::Selection::default()
+        };
+        let admit = crate::runtime::admission(&registry, &aliases, &selection, &rt.executors);
+        let mut admitted = credentials
+            .iter()
+            .filter(|c| !c.disabled && admit(c).is_some())
+            .peekable();
+        admitted.peek().is_some()
+            && admitted.all(|c| {
+                let (upstream, _) = crate::runtime::registry::execution_models(&aliases, c, model);
                 c.provider == "codex"
-                    && rt.executors.supports(&c.provider)
-                    && crate::providers::codex::CodexExecutor::documents_audio_input(c, upstream)
+                    && !upstream.is_empty()
+                    && upstream
+                        .iter()
+                        .all(|m| crate::providers::codex::CodexExecutor::documents_audio_input(c, m))
             })
     };
     let body = codex_catalog::build_response(
@@ -108,44 +145,6 @@ pub fn response(rt: &Runtime, client_version: &str) -> Response {
         200,
         String::from_utf8_lossy(&codex_catalog::marshal_compact(&body)).into_owned(),
     )
-}
-
-/// The enabled credentials that serve `model`, else its unprefixed ID, each with the
-/// upstream model it sends (the first execution candidate, else the requested ID).
-fn routes<'a>(
-    credentials: &'a [std::sync::Arc<crate::credential::Credential>],
-    registry: &Registry,
-    aliases: &std::collections::HashMap<String, Vec<crate::runtime::registry::OAuthAlias>>,
-    model: &str,
-) -> Vec<(&'a crate::credential::Credential, String)> {
-    let serving = |model: &str| -> Vec<&'a crate::credential::Credential> {
-        credentials
-            .iter()
-            .filter(|c| !model.is_empty() && !c.disabled && registry.client_supports(&c.id, model))
-            .map(|c| &**c)
-            .collect()
-    };
-    let mut model = model.trim();
-    let mut found = serving(model);
-    if found.is_empty()
-        && let Some((_, base)) = model.split_once('/')
-    {
-        model = base.trim();
-        found = serving(model);
-    }
-    found
-        .into_iter()
-        .map(|c| {
-            let (models, _) = crate::runtime::registry::execution_models(aliases, c, model);
-            let upstream = models
-                .first()
-                .map(|m| m.trim())
-                .filter(|m| !m.is_empty())
-                .unwrap_or(model)
-                .to_owned();
-            (c, upstream)
-        })
-        .collect()
 }
 
 /// `convertModelToMap(model, "openai")`.

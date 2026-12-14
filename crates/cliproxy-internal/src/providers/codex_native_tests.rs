@@ -845,7 +845,7 @@ fn credential_with(base: &str) -> Credential {
 /// #302: audio input is documented for GPT-6.3 Astra on `chatgpt` (the first-party
 /// bundled catalog and the Codex plan page) and `api-key` (OpenAI's audio understanding
 /// guide); the SIWC preview limitations exclude it, and no source covers a compatible
-/// endpoint. A thinking suffix and ASCII case name the same model.
+/// endpoint. The upstream ID must match exactly: native routes refuse a thinking suffix.
 #[test]
 fn audio_input_is_documented_only_for_astra_on_chatgpt_and_api_key() {
     let cases = [
@@ -859,19 +859,22 @@ fn audio_input_is_documented_only_for_astra_on_chatgpt_and_api_key() {
     ];
     for (credential, documented) in &cases {
         let profile = Profile::of(&View::new(credential));
-        for model in [
-            "gpt-6.3-astra",
-            "GPT-6.3-Astra",
-            "gpt-6.3-astra(xhigh)",
-            " gpt-6.3-astra ",
-        ] {
+        for model in ["gpt-6.3-astra", " gpt-6.3-astra "] {
             assert_eq!(
                 CodexExecutor::documents_audio_input(credential, model),
                 *documented,
                 "{profile:?} {model}"
             );
         }
-        for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra-mini", "gpt-6.3", ""] {
+        for model in [
+            "gpt-6.3-astra(xhigh)",
+            "GPT-6.3-Astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra-mini",
+            "gpt-6.3",
+            "",
+        ] {
             assert!(
                 !CodexExecutor::documents_audio_input(credential, model),
                 "{profile:?} {model}"

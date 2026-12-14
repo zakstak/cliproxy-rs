@@ -277,11 +277,9 @@ fn synthesized_entries_drop_unsupported_template_modalities() {
     assert_eq!(models[0]["supports_image_detail_original"], true);
 }
 
-/// A Codex-only registry whose explicit model entries carry `modalities` (an operator's
-/// `input-modalities`), and whose `alias` resolves to `gpt-6.3-astra`.
-struct CodexRegistry {
-    explicit: Option<Vec<String>>,
-}
+/// A Codex-only registry whose entries list text, image and audio input, and whose
+/// `alias` resolves to `gpt-6.3-astra`.
+struct CodexRegistry;
 impl Registry for CodexRegistry {
     fn lookup(&self, id: &str, _: Option<&str>) -> Option<ModelFacts> {
         let metadata = if id == "alias" { "gpt-6.3-astra" } else { id };
@@ -289,11 +287,7 @@ impl Registry for CodexRegistry {
             id: id.into(),
             kind: "openai".into(),
             metadata_model_id: metadata.into(),
-            input_modalities: self
-                .explicit
-                .clone()
-                .unwrap_or_else(|| vec!["text".into(), "image".into(), "audio".into()]),
-            explicit_input_modalities: self.explicit.is_some(),
+            input_modalities: vec!["text".into(), "image".into(), "audio".into()],
             ..ModelFacts::default()
         })
     }
@@ -306,8 +300,7 @@ impl Registry for CodexRegistry {
 }
 
 /// #302: audio stays only where the caller's route check allows it, and only when the
-/// source lists it: a template or registry entry without audio is never widened, an
-/// operator's explicit modalities win, and the synthesis template never grants audio.
+/// source lists it: a template or operator catalog entry without audio is never widened.
 #[test]
 fn audio_is_kept_only_for_allowed_routes_that_declare_it() {
     let catalog = json!({"models": [
@@ -316,8 +309,8 @@ fn audio_is_kept_only_for_allowed_routes_that_declare_it() {
         template("gpt-6.2-astra", json!(["text", "image"]), json!({})),
     ]});
     let ids = ["gpt-6.3-astra", "alias", "gpt-6.2-astra", "custom"];
-    let allowed = |id: &str| id != "custom-denied";
-    let registry = CodexRegistry { explicit: None };
+    let allowed = |_: &str| true;
+    let registry = CodexRegistry;
     let models = build_with_audio(&catalog, &ids, &registry, Some(&allowed));
     let find = |models: &[Value], slug: &str| models.iter().find(|m| m["slug"] == slug).unwrap().clone();
     assert_eq!(
@@ -353,29 +346,12 @@ fn audio_is_kept_only_for_allowed_routes_that_declare_it() {
         }
     }
 
-    // An operator's explicit modalities narrow the template.
-    let registry = CodexRegistry {
-        explicit: Some(vec!["text".into()]),
-    };
-    let models = build_with_audio(&catalog, &ids, &registry, Some(&allowed));
-    assert_eq!(find(&models, "gpt-6.3-astra")["input_modalities"], json!(["text"]));
-    assert!(
-        find(&models, "gpt-6.3-astra")
-            .get("supports_image_detail_original")
-            .is_none()
-    );
-
     // An operator catalog whose Astra entry omits audio is honoured.
     let narrowed = json!({"models": [
         template("gpt-5.5", json!(["text", "image"]), json!({})),
         template("gpt-6.3-astra", json!(["text", "image"]), json!({})),
     ]});
-    let models = build_with_audio(
-        &narrowed,
-        &["gpt-6.3-astra"],
-        &CodexRegistry { explicit: None },
-        Some(&allowed),
-    );
+    let models = build_with_audio(&narrowed, &["gpt-6.3-astra"], &CodexRegistry, Some(&allowed));
     assert_eq!(models[0]["input_modalities"], json!(["text", "image"]));
 }
 

@@ -975,10 +975,15 @@ async fn video_read_items_round_trip_across_profiles_and_transports() {
     let item = video_read_call();
     let replay = client_body("http-request-video-client-replay");
     assert!(replay.contains(&item), "the replay fixture carries the upstream's item");
-    // The guide's client read: the hosted request with `execution: client` on the tool and
-    // the reference, and a `video_id` the app recognizes in place of the file ID.
-    let first = client_body("http-request-video-hosted").replace(r#""execution":"server""#, r#""execution":"client""#);
-    let first = first.replace(r#""file_id":"file-abc123""#, r#""video_id":"checkout""#);
+    // The stateless first turn is the replay without the call and its result: the guide's
+    // continuation appends the response output, then the new results, to the original
+    // input (store false, encrypted reasoning included, same model and tools).
+    let at = replay
+        .find(&format!(",{item},"))
+        .expect("the call follows the original input");
+    assert!(replay.ends_with("}]}"), "the result closes the input");
+    let first = format!("{}]}}", &replay[..at]);
+    assert!(CodexBody::parse(first.as_bytes()).is_ok());
     let response = terminal_response("sse-video-read-client-call");
     for profile in PROFILES {
         // HTTP, streamed and buffered. A buffered client off `chatgpt` keeps
@@ -1091,7 +1096,8 @@ async fn video_read_items_round_trip_across_profiles_and_transports() {
 }
 
 /// #302: media does not move a request between credentials. In a pool of a ChatGPT
-/// login and a compatible key, an audio or video request goes where its model routes:
+/// login and a compatible key, an audio or video request goes where its model routes,
+/// and between two credentials serving the same model it takes the text-only pick:
 /// GPT-6.3 Astra to the login, which alone serves it, and a key alias of another model
 /// to the key with only `model` replaced, although that model has no documented audio
 /// or video input. The proxy refuses nothing for its media; the upstream judges it.
@@ -1103,7 +1109,7 @@ async fn media_requests_keep_their_model_route() {
         client_body("http-request-video-hosted"),
         client_body("http-request-video-client-replay"),
     ];
-    let proxy = proxy(
+    let mock = proxy(
         Script {
             http: (0..bodies.len() * 2)
                 .map(|_| Reply::sse(fixture("sse-completed").bytes()))
@@ -1116,16 +1122,16 @@ async fn media_requests_keep_their_model_route() {
     .await;
     for body in &bodies {
         let body = with(body, "stream", "true");
-        let (status, _) = post(&proxy, "/v1/responses", &body).await;
+        let (status, _) = post(&mock, "/v1/responses", &body).await;
         assert_eq!(status, 200);
-        let sent = proxy.upstream.http().pop().unwrap();
+        let sent = mock.upstream.http().pop().unwrap();
         assert_eq!(text(&sent.body), body, "GPT-6.3 Astra: unchanged");
         assert_isolated("astra", Profile::Chatgpt, &sent.headers);
 
         let aliased = body.replacen(r#""model":"gpt-6.3-astra""#, r#""model":"key-only""#, 1);
-        let (status, _) = post(&proxy, "/v1/responses", &aliased).await;
+        let (status, _) = post(&mock, "/v1/responses", &aliased).await;
         assert_eq!(status, 200);
-        let sent = proxy.upstream.http().pop().unwrap();
+        let sent = mock.upstream.http().pop().unwrap();
         assert_eq!(
             text(&sent.body),
             with(&aliased, "model", r#""gpt-6.2-sol""#),
@@ -1133,5 +1139,31 @@ async fn media_requests_keep_their_model_route() {
         );
         assert_isolated("key alias", Profile::Compatible, &sent.headers);
     }
-    assert_eq!(proxy.upstream.http().len(), bodies.len() * 2);
+    assert_eq!(mock.upstream.http().len(), bodies.len() * 2);
+
+    // A pool where both credentials serve GPT-6.3 Astra: each request picks the
+    // credential a text-only request on a fresh pool picks.
+    let shared =
+        "codex-api-key:\n  - api-key: key-FAKE\n    base-url: {upstream}\n    models:\n      - name: gpt-6.3-astra\n";
+    let text_only =
+        client_body("http-request-minimal").replacen(r#""model":"gpt-5.5""#, r#""model":"gpt-6.3-astra""#, 1);
+    let pick = async |body: &str| {
+        let pool = proxy(
+            Script {
+                http: vec![Reply::sse(fixture("sse-completed").bytes())],
+                ..Script::default()
+            },
+            shared,
+            |url| vec![credential(Profile::Chatgpt, url, false)],
+        )
+        .await;
+        let (status, answer) = post(&pool, "/v1/responses", &with(body, "stream", "true")).await;
+        assert_eq!(status, 200, "{answer}");
+        let [sent] = pool.upstream.http().try_into().unwrap();
+        sent.headers["authorization"].to_str().unwrap().to_owned()
+    };
+    let want = pick(&text_only).await;
+    for body in &bodies {
+        assert_eq!(pick(body).await, want, "media changes no pick");
+    }
 }
