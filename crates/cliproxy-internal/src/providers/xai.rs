@@ -1296,29 +1296,23 @@ impl Pipeline {
                     return false;
                 }
             }
-            // The Responses framer hands the client a frame as soon as its data lines make
-            // whole JSON, before the blank line: a terminal or failure event that spans
-            // several lines ends the stream now too, classified as its joined data (`end`).
-            let framed_terminal = self.responses
+            // The Responses framer hands the client a frame as soon as an event's data
+            // lines make whole JSON, before the blank line: the joined event is classified
+            // now, as at its blank line (`event_end`), so a failure or terminal event the
+            // client already has settles the attempt. One check per framed event.
+            if self.responses
                 && !self.event_whole
-                && self.ready.iter().skip(delivered).any(|frame| {
-                    let frame = frame.as_deref().unwrap_or_default();
-                    let payload = frame
-                        .split(|b| *b == b'\n')
-                        .filter_map(|l| l.strip_prefix(b"data:"))
-                        .map(trim_space)
-                        .collect::<Vec<_>>()
-                        .join(&b'\n');
-                    matches!(
-                        &*gj::get(&payload, "type").str(),
-                        "response.completed" | "response.incomplete" | "response.failed" | "error"
-                    )
-                });
+                && self.ready.len() > delivered
+                && gj::valid(&self.event_data)
+                && !self.event_end(false)
+            {
+                return false;
+            }
             // #262: the terminal event ends the response. The stream ends on its data
             // line, before any later read, so the attempt settles with the event's usage
             // even when the client leaves as soon as it has the event (Codex does, Go
             // v8.0.35 `claude_executor_stream_terminal_test.go`).
-            if self.terminal_seen || framed_terminal {
+            if self.terminal_seen {
                 self.flush_responses();
                 self.end(None);
                 return false;
@@ -1403,6 +1397,11 @@ impl Pipeline {
         {
             return;
         }
+        // An event the body ended inside, classified before the bridge finishes, as at
+        // its blank line.
+        if scan_error.is_none() && !self.event_end(true) {
+            return;
+        }
         let (events, finish_error) = self.apply_patch.finish_stream();
         let failed = finish_error.is_some();
         for event in events {
@@ -1417,10 +1416,6 @@ impl Pipeline {
         if let Some(error) = scan_error {
             self.capture.error(&error);
             return self.terminal(error);
-        }
-        // An event the body ended inside.
-        if !self.event_end(true) {
-            return;
         }
         // #262: a clean end after data but before a terminal event truncated the
         // response: the request-scoped fault a buffered answer reports for it.

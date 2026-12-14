@@ -382,6 +382,10 @@ impl Proxy {
     /// Opens a client connection and sends a streamed request in `client`'s format.
     async fn request(&self, client: Client) -> TcpStream {
         let (path, body) = client.request(self.provider.model());
+        self.send(path, body).await
+    }
+
+    async fn send(&self, path: &str, body: String) -> TcpStream {
         let mut conn = TcpStream::connect(&self.addr).await.unwrap();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer client-key\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -760,18 +764,32 @@ async fn a_grok_event_split_across_data_lines_is_read_whole() {
         (false, 200, String::new(), 7, 10),
         "{case}"
     );
-    // So does a split failure.
-    let case = "error without its blank line";
-    let unended = split_error.strip_suffix('\n').unwrap().to_owned();
-    let pieces = vec![responses::created(model), responses::delta(), unended];
-    let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
-    let mut conn = p.request(Client::Responses).await;
-    let body = read_all(&mut conn, case).await;
-    assert!(body.contains("Multiline error."), "{case}: {body}");
-    p.upstream_closed(case).await;
-    p.settled(stats(0, 1, 0), case).await;
-    let (failed, status, _, _, _) = outcome(&p.record(case).await);
-    assert_eq!((failed, status), (true, 400), "{case}");
+    // So does a split failure, also one named only by its SSE event, and also when the
+    // request declares an `apply_patch` tool: the upstream's failure settles first.
+    let untyped = "event: error\ndata: {\"error\":{\"type\":\"invalid_request_error\",\ndata: \"code\":\"invalid_argument\",\"message\":\"Multiline error.\"}}\n\n".to_owned();
+    let (_, plain) = Client::Responses.request(model);
+    let mut with_patch: Value = serde_json::from_str(&plain).unwrap();
+    with_patch["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "Apply a patch."}]);
+    for (case, event, body) in [
+        ("error without its blank line", &split_error, plain.clone()),
+        ("untyped error without its blank line", &untyped, plain.clone()),
+        (
+            "error without its blank line, apply_patch declared",
+            &split_error,
+            with_patch.to_string(),
+        ),
+    ] {
+        let unended = event.strip_suffix('\n').unwrap().to_owned();
+        let pieces = vec![responses::created(model), responses::delta(), unended];
+        let mut p = proxy(Provider::Xai, Upstream::Sse(pieces, After::Open)).await;
+        let mut conn = p.send("/v1/responses", body).await;
+        let body = read_all(&mut conn, case).await;
+        assert!(body.contains("Multiline error."), "{case}: {body}");
+        p.upstream_closed(case).await;
+        p.settled(stats(0, 1, 0), case).await;
+        let (failed, status, _, _, _) = outcome(&p.record(case).await);
+        assert_eq!((failed, status), (true, 400), "{case}");
+    }
     for client in CLIENTS {
         let case = format!("completed/{client:?}");
         let pieces = vec![responses::created(model), responses::delta(), split_completed.clone()];
