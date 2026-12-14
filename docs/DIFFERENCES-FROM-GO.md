@@ -176,11 +176,14 @@ pending, slowdown, denial and expiry outcomes.
 
 ## Claude caller cache TTLs
 
-On a cloaked Claude request, a `cache_control` breakpoint that the caller sets keeps
-its `ttl` and `scope`. This applies to system blocks that cloaking moves into the
-conversation and to the first user text block. Go v8.0.35 replaces these markers
-with its default marker and then upgrades them to 1h on Claude Code logins.
-Go adopts the new behavior in
+When cloaking adds a default breakpoint to the first user text block, it keeps any
+valid caller `cache_control` already there. Cloaking also carries valid markers on
+system text it moves into the conversation as system blocks, as on Opus 5. For
+models such as Sonnet 4.6 that move this text into `<system-reminder>` blocks,
+automatic cache mode carries a marker only if it includes a `ttl`. A marker that
+sets `scope` alone is dropped from those reminders. Go v8.0.35 replaces caller
+markers on the first user text block and moved system blocks with default markers,
+then upgrades them to 1h on Claude Code logins. Go adopts caller TTL preservation in
 [`bb282dba`](https://github.com/router-for-me/CLIProxyAPI/commit/bb282dba54e57ea01dcd7e7a66d1763aef27f53c).
 
 - If the caller's breakpoints name `"ttl": "5m"` and none names `"1h"`, the
@@ -196,8 +199,8 @@ Go adopts the new behavior in
   caller's `1h` breakpoint also become 1h. Go v8.0.35 leaves them at 5m and
   drops the caller's `1h`.
 
-Requests whose breakpoints name no `ttl`, and requests with
-`prompt_cache_options.mode: explicit`, keep their behavior. Go's newer
+The default TTL policy for requests whose breakpoints name no `ttl` is unchanged,
+as is handling in `prompt_cache_options.mode: explicit`. Go's newer
 `cloak.cache-ttl` setting and `cloak_cache_ttl` credential attribute are not read.
 
 For OpenAI Responses clients, a `cache_control` object on a `function_call_output`
