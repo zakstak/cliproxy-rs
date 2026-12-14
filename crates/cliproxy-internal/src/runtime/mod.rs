@@ -1299,6 +1299,7 @@ pub enum AcquireError {
     Bound {
         id: String,
         retry_after: Option<Duration>,
+        rule: crate::runtime::scheduler::NeverRule,
     },
 }
 
@@ -2195,7 +2196,8 @@ impl CredentialStore {
                         .iter()
                         .find(|(c, _)| c.id == id)
                         .and_then(|(c, m)| scheduler.wait(c, m, now));
-                    return Err(AcquireError::Bound { id, retry_after });
+                    let rule = policy.session_affinity_rebind.rule();
+                    return Err(AcquireError::Bound { id, retry_after, rule });
                 }
             };
             let (c, m) = eligible.iter().find(|(c, _)| c.id == picked.id).unwrap();
@@ -3522,6 +3524,38 @@ impl CredentialStore {
             .cooldowns_of(id, Instant::now())
     }
 
+    /// Operator release of one explicit session's affinity bindings (#254, Go
+    /// `InvalidateSessionAffinity`): the session-cache bindings that have the session as
+    /// an alias, with their other aliases. Conversation-prefix bindings stay.
+    pub fn release_session_affinity(&self, session: &str) -> crate::runtime::scheduler::Release {
+        self.scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release_session(session, Instant::now())
+    }
+
+    /// Operator release of every affinity binding to credential `id` (#254, Go
+    /// `InvalidateAuthSessionAffinity`): its session-cache and conversation-prefix
+    /// bindings. The credential stays selectable. `None` when `id` no longer has
+    /// `auth_index`: a file replaced since the operator's lookup keeps its bindings.
+    pub fn release_credential_affinity(
+        &self,
+        id: &str,
+        auth_index: &str,
+    ) -> Option<crate::runtime::scheduler::Release> {
+        let inner = self.read();
+        inner
+            .creds
+            .iter()
+            .any(|c| c.id == id && crate::config::credentials::auth_index(c) == auth_index)
+            .then(|| {
+                self.scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .release_credential(id, Instant::now())
+            })
+    }
+
     /// Clears the cooldowns of one credential (Go `Manager.ResetQuota`); returns the
     /// model keys that were cooling.
     pub fn reset_cooldowns(&self, id: &str) -> Vec<String> {
@@ -4174,6 +4208,8 @@ pub struct Completing {
 
 struct Slot {
     inner: ExecStream,
+    /// The item after the one last returned, when the inner stream already had it.
+    peeked: Option<Option<Result<Bytes, ExecError>>>,
     lease: Option<Lease>,
     /// The watcher ended the lease; the next poll yields the cancellation error.
     cancelled: bool,
@@ -4185,6 +4221,7 @@ impl Completing {
         let cancelled = lease.remote_cancelled();
         let slot = Arc::new(Mutex::new(Slot {
             inner,
+            peeked: None,
             lease: Some(lease),
             cancelled: false,
             waker: None,
@@ -4213,6 +4250,22 @@ impl Completing {
     }
 }
 
+impl Slot {
+    /// Ends the lease on the stream's end or first error; nothing for another item.
+    fn settle(&mut self, item: Option<&Result<Bytes, ExecError>>) {
+        match item {
+            Some(Ok(_)) => {}
+            None => self.lease.take().unwrap().complete(Outcome::Success),
+            Some(Err(e)) => {
+                // The upstream body closes before the lease ends: a remote lease's release
+                // must not reach the control plane while the response is still open.
+                self.inner = Box::pin(futures_util::stream::empty());
+                self.lease.take().unwrap().complete(Outcome::Failure(e.clone()));
+            }
+        }
+    }
+}
+
 impl Drop for Completing {
     fn drop(&mut self) {
         if let Some(watcher) = &self.watcher {
@@ -4229,22 +4282,29 @@ impl Stream for Completing {
         if std::mem::take(&mut s.cancelled) {
             return Poll::Ready(Some(Err(crate::gateway::remote::cancelled_error())));
         }
+        // Settled, by the stream's ending or by a prefetched one it still returns.
         if s.lease.is_none() {
-            return Poll::Ready(None);
+            return Poll::Ready(s.peeked.take().flatten());
         }
         if self.watcher.is_some() {
             s.waker = Some(cx.waker().clone());
         }
-        let item = ready!(s.inner.poll_next_unpin(cx));
+        let item = match s.peeked.take() {
+            Some(item) => item,
+            None => ready!(s.inner.poll_next_unpin(cx)),
+        };
         match &item {
-            Some(Ok(_)) => {}
-            None => s.lease.take().unwrap().complete(Outcome::Success),
-            Some(Err(e)) => {
-                // The upstream body closes before the lease ends: a remote lease's release
-                // must not reach the control plane while the response is still open.
-                s.inner = Box::pin(futures_util::stream::empty());
-                s.lease.take().unwrap().complete(Outcome::Failure(e.clone()));
+            // #262: an ending the stream has already reached is the outcome now, before
+            // the client has this item, so a client that leaves as soon as it has the
+            // stream's last event does not turn the attempt into a cancelled one. A remote
+            // lease's outcome is its release alone, which waits for the response.
+            Some(Ok(_)) if !s.lease.as_ref().is_some_and(Lease::is_remote) => {
+                if let Poll::Ready(next) = s.inner.poll_next_unpin(cx) {
+                    s.settle(next.as_ref());
+                    s.peeked = Some(next);
+                }
             }
+            item => s.settle(item.as_ref()),
         }
         Poll::Ready(item)
     }

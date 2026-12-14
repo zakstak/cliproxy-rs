@@ -338,6 +338,11 @@ pub(crate) struct DeferredUsage {
 }
 
 impl DeferredUsage {
+    /// The sink the held usage is reported to.
+    pub(crate) fn sink(&self) -> &crate::execution::UsageSink {
+        &self.sink
+    }
+
     /// Reports the held usage.
     pub(crate) fn commit(&self) {
         let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner));

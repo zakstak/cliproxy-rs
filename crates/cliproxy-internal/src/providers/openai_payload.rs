@@ -86,7 +86,9 @@ pub fn ensure_responses_usage_details(payload: &[u8]) -> Vec<u8> {
         return payload.to_vec();
     }
     let patch = |body: &[u8]| -> Option<Vec<u8>> {
-        if *gj::get(body, "object").bytes() == *b"response.compaction" {
+        // An SSE data line may carry only a fragment of a JSON value. Editing it can
+        // close a partial usage object before the frame's remaining lines arrive.
+        if !gj::valid(body) || *gj::get(body, "object").bytes() == *b"response.compaction" {
             return None;
         }
         let updated = usage_details_at(usage_details_at(body.to_vec(), "response.usage"), "usage");

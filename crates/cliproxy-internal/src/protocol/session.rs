@@ -92,6 +92,26 @@ const KNOWN_SESSION_PREFIXES: [&str; 20] = [
     "derived:",
 ];
 
+/// Go `sessionAffinityCandidateIDs` (73bd198b): the session keys an operator's session
+/// ID names. An ID with a known prefix names only itself; a bare ID also names its form
+/// under each prefix (Go `CandidateSessionPrefixes`, the known prefixes without `ctx:`),
+/// so a client's own session ID finds the `claude:<id>` or `codex:<id>` key it was bound
+/// under. Each candidate is bounded as session keys are ([`bound_session_identity`]).
+pub fn affinity_candidates(id: &str) -> Vec<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let prefixes = KNOWN_SESSION_PREFIXES.iter().filter(|p| !p.starts_with("ctx:"));
+    if prefixes.clone().any(|p| id.starts_with(p)) {
+        return vec![bound_session_identity(id)];
+    }
+    std::iter::once(id.to_owned())
+        .chain(prefixes.map(|p| format!("{p}{id}")))
+        .map(|candidate| bound_session_identity(&candidate))
+        .collect()
+}
+
 fn is_canonical_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
@@ -1830,7 +1850,7 @@ fn session_hash(system: &[u8], user: &[u8], assistant: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::cpa_session_id;
+    use super::{affinity_candidates, bound_session_identity, cpa_session_id};
 
     /// Issue #146: a user turn nested near encoding/json's limit derives an identity on a
     /// 2 MiB thread (an async worker's stack) instead of aborting the process, and
@@ -1884,6 +1904,24 @@ mod tests {
         assert_eq!(bounded.len(), 255);
         assert_eq!(bounded, super::bound_session_identity(&long));
         assert_eq!(cpa_session_id(None), None);
+    }
+
+    /// #254: a bare ID names itself and its prefixed forms, bounded as the session keys
+    /// a long client ID is bound under; a prefixed ID names only itself.
+    #[test]
+    fn affinity_candidates_follow_go_prefixes_and_bound_keys() {
+        let id = "6f0e8a51-3c2d-4b7a-9e10-2a4b6c8d0e1f";
+        let candidates = affinity_candidates(id);
+        assert_eq!(candidates.len(), 19);
+        assert_eq!(candidates[0], id);
+        assert!(candidates.contains(&format!("claude:{id}")));
+        assert!(!candidates.iter().any(|c| c.starts_with("ctx:")));
+        assert_eq!(affinity_candidates(&format!(" codex:{id} ")), [format!("codex:{id}")]);
+        assert!(affinity_candidates("  ").is_empty());
+        let long = "x".repeat(250);
+        let bound = bound_session_identity(&format!("claude:{long}"));
+        assert_ne!(bound, format!("claude:{long}"));
+        assert!(affinity_candidates(&long).contains(&bound));
     }
 
     /// A large escaped `system` string and many top-level keys that session extraction

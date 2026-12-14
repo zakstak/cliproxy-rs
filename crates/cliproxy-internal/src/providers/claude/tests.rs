@@ -2631,6 +2631,9 @@ impl crate::execution::UsageObserver for Usage {
     fn publish_failure(&self, status: u16, body: &str) {
         self.push("publish_failure", &format!("{status} {body}"));
     }
+    fn publish_failure_with_usage(&self, status: u16, body: &str) {
+        self.push("publish_failure_with_usage", &format!("{status} {body}"));
+    }
     fn usage_required(&self) {
         self.push("usage_required", "");
     }

@@ -113,13 +113,13 @@ impl Recorder {
     /// Waits until everything recorded before this call is written, at most `limit`.
     /// For an orderly shutdown; returns false when the writer did not finish in time.
     pub async fn flush(&self, limit: std::time::Duration) -> bool {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        // The queue may be full; waiting for room is fine here, unlike on the request path.
-        let sent = tokio::time::timeout(limit, self.tx.send(Item::Flush(tx))).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            return false;
-        }
-        matches!(tokio::time::timeout(limit, rx).await, Ok(Ok(())))
+        // Waiting for queue space and for the writer share the shutdown budget.
+        tokio::time::timeout(limit, async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.tx.send(Item::Flush(tx)).await.is_ok() && rx.await.is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn offer(&self, item: Item) {
@@ -362,6 +362,24 @@ mod tests {
                 .await,
             "a stuck store times out"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flush_shares_one_deadline_between_queue_and_writer() {
+        let recorder = Recorder::start(Arc::new(Stuck), 0);
+        let mut slots = recorder.tx.reserve_many(QUEUE).await.unwrap();
+        let limit = Duration::from_secs(5);
+        let flush = recorder.flush(limit);
+        tokio::pin!(flush);
+        assert!(futures_util::poll!(&mut flush).is_pending());
+
+        // Four seconds of the shutdown budget go to waiting for queue space.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        slots.next().unwrap().send(Item::Request(Box::new(entry(1))));
+        drop(slots);
+        assert!(futures_util::poll!(&mut flush).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(futures_util::poll!(flush), std::task::Poll::Ready(false));
     }
 
     #[tokio::test]

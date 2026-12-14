@@ -186,8 +186,7 @@ pub trait Writer: Send + 'static {
 /// `dispatch::Done::Stream`), `rest` alone decides what follows and how it ends.
 pub fn stream<W: Writer>(first: Option<Bytes>, rest: ExecStream, mut writer: W, keepalive: Option<Duration>) -> Body {
     let ready = first.map(|event| writer.chunk(event)).unwrap_or_default();
-    let finished = writer.stopped();
-    resume(ready, finished, rest, writer, keepalive)
+    resume(ready, rest, writer, keepalive)
 }
 
 /// Continues a stream whose first bytes the writer already produced.
@@ -198,13 +197,7 @@ pub fn stream<W: Writer>(first: Option<Bytes>, rest: ExecStream, mut writer: W, 
 /// multi-line event, and a comment there would split or corrupt that event (Go v8.0.67
 /// 91e0dee8 does this for image streams). A tick that finds the body mid-event writes
 /// nothing; the next tick tries again.
-pub fn resume<W: Writer>(
-    ready: Vec<Bytes>,
-    finished: bool,
-    rest: ExecStream,
-    writer: W,
-    keepalive: Option<Duration>,
-) -> Body {
+pub fn resume<W: Writer>(ready: Vec<Bytes>, rest: ExecStream, writer: W, keepalive: Option<Duration>) -> Body {
     let ready: VecDeque<Bytes> = ready.into();
     struct State<W> {
         rest: ExecStream,
@@ -224,7 +217,7 @@ pub fn resume<W: Writer>(
         rest,
         writer,
         ready,
-        finished,
+        finished: false,
         ticker,
         tail: SseTail::START,
     };
@@ -236,6 +229,20 @@ pub fn resume<W: Writer>(
             }
             if s.finished {
                 return None;
+            }
+            if s.writer.stopped() {
+                // The writer wrote its terminal error and forwards nothing more. #262:
+                // an ending the stream has already decided (the failure a provider queued
+                // behind the event, or its end) is still taken, so the attempt settles
+                // with it instead of as a client that left. Whatever is not ready yet
+                // is dropped with the body.
+                match futures_util::FutureExt::now_or_never(s.rest.next()) {
+                    Some(Some(Ok(_))) => continue,
+                    _ => {
+                        s.finished = true;
+                        continue;
+                    }
+                }
             }
             let next = match s.ticker.as_mut() {
                 Some(ticker) => tokio::select! {
@@ -250,10 +257,7 @@ pub fn resume<W: Writer>(
                     let beat = s.writer.heartbeat();
                     s.ready.push_back(beat);
                 }
-                Some(Some(Ok(event))) => {
-                    s.ready.extend(s.writer.chunk(event));
-                    s.finished = s.writer.stopped();
-                }
+                Some(Some(Ok(event))) => s.ready.extend(s.writer.chunk(event)),
                 Some(Some(Err(error))) => {
                     s.ready.extend(s.writer.error(&error));
                     s.finished = true;
@@ -347,26 +351,6 @@ pub fn ensure_frame(event: Bytes) -> Bytes {
     } else {
         Bytes::from([b"data: ".as_slice(), &event, b"\n\n"].concat())
     }
-}
-
-/// The `data:` payloads of one SSE frame, joined with newlines.
-pub fn data_payload(frame: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Option<Vec<u8>> = None;
-    for line in frame.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
-        let Some(data) = line.strip_prefix(b"data:") else {
-            continue;
-        };
-        let data = data.trim_ascii();
-        match &mut out {
-            Some(buf) => {
-                buf.push(b'\n');
-                buf.extend_from_slice(data);
-            }
-            None => out = Some(data.to_vec()),
-        }
-    }
-    out
 }
 
 /// The `event:` name of one SSE frame.
@@ -701,17 +685,19 @@ mod tests {
 
     #[test]
     fn frames_and_payloads() {
+        use crate::translation::sse::frame_data;
+
         assert_eq!(ensure_frame(Bytes::from_static(b"{}")), "data: {}\n\n");
         assert_eq!(ensure_frame(Bytes::from_static(b"data: {}\n")), "data: {}\n\n");
         assert_eq!(
-            data_payload(b"event: x\r\ndata: {\"a\":1}\r\n\r\n").unwrap(),
+            frame_data(b"event: x\r\ndata: {\"a\":1}\r\n\r\n").unwrap().as_ref(),
             b"{\"a\":1}"
         );
         assert_eq!(
             event_name(b"event: response.completed\ndata: {}\n\n"),
             "response.completed"
         );
-        assert!(data_payload(b": ping\n\n").is_none());
+        assert!(frame_data(b": ping\n\n").is_none());
     }
 
     /// Go `handlers.FilterUpstreamHeaders` (tests/reference/server/main.go

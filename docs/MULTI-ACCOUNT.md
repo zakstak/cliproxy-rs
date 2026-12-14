@@ -90,7 +90,44 @@ With `never`, a bound conversation is served only by its account:
 - Bindings are per model: the same conversation on another model picks its own account. A fork or a subagent that would only inherit its parent's account picks by the strategy when that account is unavailable.
 - Changing `strategy`, `session-affinity`, `session-affinity-ttl` or `session-affinity-subagents` clears every binding. Changing `session-affinity-rebind-on` keeps them.
 
-To leave a stuck conversation, start a new session in the client. `any` is the default. CLIProxyAPI's `quota` value is not supported and works as `any`. Home mode picks accounts remotely and ignores this setting.
+To leave a stuck conversation, start a new session in the client or [release it](#release-a-conversation). `any` is the default. CLIProxyAPI's `quota` value is not supported and works as `any`. Home mode picks accounts remotely and ignores this setting.
+
+To keep only some models' conversations in place, list them instead. Other models then follow `session-affinity-rebind-on`:
+
+```yaml
+routing:
+  session-affinity: true
+  session-affinity-rebind-on: any
+  session-affinity-rebind-on-models:
+    - claude-opus-4-6
+```
+
+A listed model behaves as under `never`, including when its account is removed or its cooldown is reset; other models' conversations move as usual. Name the model as clients request it: for a model alias, list the alias, not the upstream model behind it. Letter case and a thinking suffix such as `claude-opus-4-6(high)` are ignored. Changing the list keeps existing bindings. With `session-affinity-rebind-on: never`, the list changes nothing. Home mode ignores the list too.
+
+### Release a conversation
+
+An operator can free a conversation from its account without changing the routing policy or restarting. Name the session ID the client sends, for example Claude Code's session UUID:
+
+```bash
+curl -X DELETE -H "Authorization: Bearer $MANAGEMENT_KEY" \
+  "http://127.0.0.1:8317/v8/management/routing/session-affinity?session_id=$SESSION_ID"
+```
+
+To free every conversation bound to one account, pass its `auth_index`, or its `name` (the file name or ID), instead of `session_id`. The answer counts the bindings removed: `cache_removed` for sessions, `lcp_removed` for conversations matched by their messages.
+
+```json
+{"status": "ok", "session_id": "6f0e8a51-3c2d-4b7a-9e10-2a4b6c8d0e1f", "removed": 1, "cache_removed": 1, "lcp_removed": 0, "active": true}
+```
+
+What each selector releases:
+
+- `session_id` releases the session's bindings on every model and client key, with the aliases bound together with it: a prompt-cache key and its conversation ID name the same binding. A bare ID also matches its client-prefixed forms (`claude:<id>`, `codex:<id>` and the like); a prefixed ID matches only itself. The session's subagents and forks have bindings of their own and keep them. A subagent or fork released by its own ID can take its parent's account again while the parent is bound.
+- `session_id` does not release a conversation the proxy recognises by its messages (a request without a session header or field). Release its account instead.
+- `auth_index` or `name` releases every session and message-matched conversation bound to that account, whatever `session-affinity-rebind-on` says. The account stays available, with its cooldowns, and other accounts' bindings stay.
+
+After a release, the conversation's next request picks an account by the routing strategy and is bound to it. Requests already in flight finish on their account and do not bind the released conversation to it again. An open Responses WebSocket connection keeps its account until it closes.
+
+Passing both `session_id` and an account, or neither, answers `400`; an unknown account answers `404`. With `session-affinity` off, the answer has `"active": false` and removes nothing. The route exists only under `/v8/management`, and a Home mode node serves no Management API.
 
 ## Cooldowns and limits
 
