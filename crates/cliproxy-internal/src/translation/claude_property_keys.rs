@@ -1767,14 +1767,14 @@ fn dynamic_reference(keyword: &[u8], value: &[u8]) -> bool {
 }
 
 /// A URI reference split into its RFC 3986 components, fragment excluded.
-struct UriParts<'a> {
-    scheme: Option<&'a [u8]>,
-    authority: Option<&'a [u8]>,
-    path: &'a [u8],
-    query: Option<&'a [u8]>,
+pub(crate) struct UriParts<'a> {
+    pub(crate) scheme: Option<&'a [u8]>,
+    pub(crate) authority: Option<&'a [u8]>,
+    pub(crate) path: &'a [u8],
+    pub(crate) query: Option<&'a [u8]>,
 }
 
-fn uri_parts(uri: &[u8]) -> UriParts<'_> {
+pub(crate) fn uri_parts(uri: &[u8]) -> UriParts<'_> {
     let uri = &uri[..uri.iter().position(|&b| b == b'#').unwrap_or(uri.len())];
     let (scheme, rest) = match uri.iter().position(|&b| matches!(b, b':' | b'/' | b'?')) {
         Some(n)

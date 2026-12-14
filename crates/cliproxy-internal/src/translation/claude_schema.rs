@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::protocol::json::{self as gj, Kind, Res, WALK_DEPTH_LIMIT};
 use crate::protocol::schema::{SCHEMA_MAP_KEYWORDS, SCHEMA_VALUE_KEYWORDS};
 use crate::translation::Error;
-use crate::translation::claude_property_keys::{UriCache, percent_decode};
+use crate::translation::claude_property_keys::{UriCache, percent_decode, uri_parts};
 
 const EMPTY_SCHEMA: &[u8] = br#"{"type":"object","properties":{}}"#;
 
@@ -299,28 +299,39 @@ fn branch_properties(branch: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec
 /// reference against the closest enclosing resource. A reference whose fragment,
 /// percent-decoded, is a JSON Pointer starting at a removed keyword (none holds `~` or
 /// `/`) points into the root unless it names another resource: a fragment-only one
-/// inside a nested resource, or one whose URI resolves to a nested `$id`'s exactly. URIs
-/// are not normalized, so one that names the root's only after normalization (case,
-/// percent-encoding) counts as the root's, as does any URI ASCII-case-insensitively
-/// equal to it; without a root `$id`, a URI names no resource here. Resolution is
-/// charged against [`UriCache`]'s budget, linear in the schema's size; past it, or past
-/// [`WALK_DEPTH_LIMIT`], a removed keyword is reported.
+/// inside a nested resource, or one whose URI resolves to a nested `$id`'s exactly.
+/// Resource URIs match with the scheme and host compared ASCII-case-insensitively (RFC
+/// 3986 §6.2.2.1) and nothing else normalized, so a URI that might still name the
+/// root's resource (percent-encoding, say) and no nested one counts as the root's.
+/// Without a root `$id`, the root's URI is empty, and a URI that resolves to anything
+/// else names another document. Resolution is charged against [`UriCache`]'s budget,
+/// linear in the schema's size; past it, or past [`WALK_DEPTH_LIMIT`], a removed keyword
+/// is reported.
 fn reference_into(schema: &[u8], removed: &[&'static str], root_id: Option<&[u8]>) -> Option<&'static str> {
     let mut walk = References {
         removed,
-        root: None,
+        root: vec![],
+        root_parts: RootUri::default(),
+        has_id: false,
         uris: UriCache::new(schema),
         resources: HashSet::new(),
         pending: vec![],
     };
-    let mut base = vec![];
     if let Some(id) = root_id.filter(|id| id.first() != Some(&b'#')) {
         let Some(root) = walk.uris.resolve(b"", without_fragment(id)) else {
             return Some(removed[0]);
         };
-        walk.root = Some(root.clone());
-        base = root;
+        let parts = uri_parts(&root);
+        walk.root_parts = RootUri {
+            scheme: parts.scheme.map(<[u8]>::to_vec),
+            authority: parts.authority.map(<[u8]>::to_vec),
+            path: parts.path.to_vec(),
+            query: parts.query.map(<[u8]>::to_vec),
+        };
+        walk.root = root;
+        walk.has_id = true;
     }
+    let base = walk.root.clone();
     if let Err(keyword) = walk.schema(&gj::parse(schema), 0, &base, true) {
         return Some(keyword);
     }
@@ -335,11 +346,24 @@ fn without_fragment(uri: &[u8]) -> &[u8] {
     &uri[..uri.iter().position(|&b| b == b'#').unwrap_or(uri.len())]
 }
 
+/// The root resource's URI, split (RFC 3986 §3).
+#[derive(Default)]
+struct RootUri {
+    scheme: Option<Vec<u8>>,
+    authority: Option<Vec<u8>>,
+    path: Vec<u8>,
+    query: Option<Vec<u8>>,
+}
+
 /// [`reference_into`]'s walk.
 struct References<'a> {
     removed: &'a [&'static str],
-    /// The root resource's URI: its `$id`, resolved.
-    root: Option<Vec<u8>>,
+    /// The root resource's URI: its `$id`, resolved, or empty.
+    root: Vec<u8>,
+    /// `root`, split.
+    root_parts: RootUri,
+    /// The root has an `$id`.
+    has_id: bool,
     uris: UriCache,
     /// The URIs nested `$id`s name, other than the root's.
     resources: HashSet<Vec<u8>>,
@@ -349,8 +373,19 @@ struct References<'a> {
 
 impl References<'_> {
     /// Whether a resolved URI may name the root's resource.
+    /// Compares with the root's parts, split once, so each call costs at most `uri`'s
+    /// length.
     fn is_root(&self, uri: &[u8]) -> bool {
-        self.root.as_deref().is_some_and(|root| root.eq_ignore_ascii_case(uri))
+        let root = &self.root_parts;
+        let uri = uri_parts(uri);
+        let same = |x: &Option<Vec<u8>>, y: Option<&[u8]>| match (x, y) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            (x, y) => x.as_deref() == y,
+        };
+        same(&root.scheme, uri.scheme)
+            && same(&root.authority, uri.authority)
+            && root.path == uri.path
+            && root.query.as_deref() == uri.query
     }
 
     /// A subschema of the resource `base` names; `in_root` when that is the root's.
@@ -369,7 +404,7 @@ impl References<'_> {
                 .uris
                 .resolve(base, without_fragment(&id.s))
                 .ok_or(self.removed[0])?;
-            let in_root = self.is_root(&own) || self.root.is_none() && own.is_empty();
+            let in_root = self.is_root(&own);
             if !in_root {
                 self.resources.insert(own.clone());
             }
@@ -433,14 +468,13 @@ impl References<'_> {
         if hash == 0 {
             return if in_root { Err(keyword) } else { Ok(()) };
         }
-        if self.root.is_none() {
-            return Ok(());
-        }
         let uri = self.uris.resolve(base, &reference[..hash]).ok_or(keyword)?;
         if self.is_root(&uri) {
             return Err(keyword);
         }
-        self.pending.push((uri, keyword));
+        if self.has_id {
+            self.pending.push((uri, keyword));
+        }
         Ok(())
     }
 }
@@ -1361,6 +1395,15 @@ mod tests {
                     "properties": {"c": {"$ref": "https://example.test/%74.json#/allOf/0"}}})),
                 reference,
             ),
+            // A path's case matters: `T.json` is another resource.
+            (
+                all_of(json!({"$id": "https://example.test/t.json",
+                    "$defs": {"n": {"$id": "T.json", "allOf": [{"type": "string"}]}},
+                    "properties": {"c": {"$ref": "T.json#/allOf/0"}}})),
+                None,
+            ),
+            // Without a root `$id`, a URI that resolves to the empty one names the root.
+            (all_of(json!({"properties": {"c": {"$ref": "./#/allOf/0"}}})), reference),
             // A plain-name fragment `$id` is an anchor and starts no resource.
             (
                 all_of(json!({"$defs": {"n": {"$id": "#n", "$ref": "#/allOf/0"}}})),
