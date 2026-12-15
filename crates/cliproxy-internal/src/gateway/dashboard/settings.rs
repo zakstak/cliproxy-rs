@@ -75,6 +75,8 @@ pub(crate) async fn page(
 
 async fn render(ctx: &Ctx, section: &str, status: StatusCode) -> Response {
     let state = &ctx.state;
+    // `general` names the first section too, as action paths and return paths spell it.
+    let section = if section == "general" { "" } else { section };
     let Some((id, name)) = SECTIONS.iter().copied().find(|(id, _)| *id == section) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -102,7 +104,7 @@ async fn render(ctx: &Ctx, section: &str, status: StatusCode) -> Response {
         div.page {
             div.head { h1 { "Settings" } }
             div.settings-layout {
-                nav.settings-nav aria-label="Settings sections" {
+                nav.subnav aria-label="Settings sections" {
                     @for (sid, label) in SECTIONS {
                         a href={ (ctx.root) "settings" @if !sid.is_empty() { "/" (sid) } } aria-current=[(sid == id).then_some("page")] {
                             (label)
@@ -120,7 +122,8 @@ async fn render(ctx: &Ctx, section: &str, status: StatusCode) -> Response {
             }
         }
     };
-    html_response(status, super::document(ctx, "Settings", Nav::Settings, None, main))
+    let badge = super::activity::badge(ctx).await;
+    html_response(status, super::document(ctx, "Settings", Nav::Settings, badge, main))
 }
 
 /// A setting's value as shown, with what an unset one stands for.
@@ -267,7 +270,7 @@ async fn keys(ctx: &Ctx, config: &Value) -> Html {
                 }
             }
             span.grow {}
-            @if !groups.is_empty() { a.btn.small.quiet href=(link(if reveal { "" } else { "&reveal=1" })) aria-pressed=(if reveal { "true" } else { "false" }) { (if reveal { "Hide full keys" } else { "Show full keys" }) } }
+            @if !groups.is_empty() { a.btn.small.quiet href=(link(if reveal { "" } else { "&reveal=1" })) { (if reveal { "Hide full keys" } else { "Show full keys" }) } }
         }
         @if usage.is_none() { p.small.muted { "Per-key traffic could not be read." } }
         @if groups.is_empty() { p.muted { "No " (model::label(&family)) " API keys. Add a group below." } } @else {
@@ -285,7 +288,7 @@ async fn keys(ctx: &Ctx, config: &Value) -> Html {
                                 (dot("warn"))
                                 div.stack.tight {
                                     span { "Delete " strong { (group_name(g, gi)) } " and its " (plural_s(keys.len() as i64, "key")) " (" (keys.iter().map(|k| mask(s(k, "api-key"))).collect::<Vec<_>>().join(", ")) ")? Requests stop using them at once." }
-                                    div.row { (post("remove-group", &[("group", gi.to_string())], html! { "Delete group" }, "small danger")) a.btn.small.keep href=(link("")) { "Keep it" } }
+                                    div.row { a.btn.small.keep href={ (link("")) "#group-" (gi) } autofocus { "Keep it" } (post("remove-group", &[("group", gi.to_string())], html! { "Delete group" }, "small danger")) }
                                 }
                             }
                         }
@@ -304,7 +307,7 @@ async fn keys(ctx: &Ctx, config: &Value) -> Html {
                                     @if confirm == format!("k:{gi}:{ki}") {
                                         div.stack.tight.basis-full role="group" aria-label={ "Remove " (mask(s(k, "api-key"))) } {
                                             p.small.wrap-anywhere { "Remove " span.mono { (mask(s(k, "api-key"))) } " from " (group_name(g, gi)) "?" @if keys.len() == 1 { " It is the group's only key." } }
-                                            div.row { (post("remove-key", &[("group", gi.to_string()), ("key", ki.to_string())], html! { "Remove " (mask(s(k, "api-key"))) }, "small danger")) a.btn.small.keep href=(link("")) { "Keep it" } }
+                                            div.row { a.btn.small.keep href={ (link("")) "#key-" (gi) "-" (ki) } autofocus { "Keep it" } (post("remove-key", &[("group", gi.to_string()), ("key", ki.to_string())], html! { "Remove " (mask(s(k, "api-key"))) }, "small danger")) }
                                         }
                                     } @else {
                                         @if !index.is_empty() { a.btn.small.quiet href={ (ctx.root) "accounts/" (url_component(index)) } { "Account" } }
@@ -401,8 +404,8 @@ async fn models(ctx: &Ctx, config: &Value) -> Html {
                                     p.small { "Remove the alias " span.mono { (s(a, "alias")) } "? Tools that ask for " (s(a, "alias")) " stop getting " (s(a, "name")) "." }
                                     form.row method="post" action={ (ctx.root) "settings/models/remove-alias" } {
                                         (hidden(&alias_ver)) input type="hidden" name="index" value=(i);
+                                        a.btn.small.keep href={ (ctx.root) "settings/models?channel=" (channel) } autofocus { "Keep it" }
                                         button.btn.small.danger type="submit" { "Remove " (s(a, "alias")) }
-                                        a.btn.small.keep href={ (ctx.root) "settings/models?channel=" (channel) } { "Keep it" }
                                     }
                                 }
                             } @else {
@@ -528,8 +531,8 @@ fn payload(ctx: &Ctx, config: &Value) -> Html {
                                 p.small { "Remove the " (kind) " rule for " (rule_name(rule)) "? Matching requests are sent without it from the next request." }
                                 form.row method="post" action={ (ctx.root) "settings/payload/remove-rule" } {
                                     (csrf(ctx)) input type="hidden" name="kind" value=(kind); input type="hidden" name="version" value=(ver); input type="hidden" name="index" value=(i);
+                                    a.btn.small.keep href={ (ctx.root) "settings/payload?kind=" (kind) } autofocus { "Keep it" }
                                     button.btn.small.danger type="submit" { "Remove rule" }
-                                    a.btn.small.keep href={ (ctx.root) "settings/payload?kind=" (kind) } { "Keep it" }
                                 }
                             }
                         } @else {
@@ -695,12 +698,13 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                         div.stack.tight {
                             span { "Discard your draft of " span.mono { (title) } @if !d.versions.is_empty() { ", including your " (version_word(d.versions.len())) } "? None of it was written to the server." }
                             div.row {
-                                a.btn.small.primary href={ (ctx.root) "settings/config#ed-" (id) } { "Keep editing" }
+                                a.btn.small.primary href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep editing" }
                                 form.inline method="post" action=(action("discard")) { (hidden) button.btn.small.danger type="submit" { "Discard" @if !d.versions.is_empty() { " all" } } }
                             }
                         }
                     }
                 } @else if matches!(e.phase, Phase::Review) {
+                    @if !e.invalid.is_empty() { (notice("warn", html! { (e.invalid) })) }
                     @let text = diff::diff_lines(&diff::lines(&d.shown(&d.base)), &diff::lines(&d.shown(&d.text)));
                     p.small #{ (id) "-review" } { strong { "Your changes to " (title) ":" } " " (diff::describe(&text).to_lowercase()) "."
                         (if yaml { " The server checks the YAML before saving and may tidy its layout." } else { " Shown as indented JSON; the value written is the JSON you typed." }) }
@@ -709,7 +713,7 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                         (notice("warn", html! { "Writing also discards your " (version_word(d.versions.len())) " of this draft." @if !d.unapplied.is_empty() { " " (plural_s(d.unapplied.len() as i64, "change")) " from them were never applied." } }))
                     }
                     div.row {
-                        form.inline method="post" action=(action("write")) { (hidden) button.btn.small.primary type="submit" { (if d.versions.is_empty() { "Write these changes".to_owned() } else { format!("Write, and discard {}", version_word(d.versions.len())) }) } }
+                        form.inline method="post" action=(action("write")) { (hidden) input type="hidden" name="reviewed" value=(d.revision()); button.btn.small.primary type="submit" { (if d.versions.is_empty() { "Write these changes".to_owned() } else { format!("Write, and discard {}", version_word(d.versions.len())) }) } }
                         form.inline method="post" action=(action("back")) { (hidden) button.btn.small type="submit" { "Keep editing" } }
                     }
                 } @else {
@@ -740,12 +744,15 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                     summary.small { "Version " (v.n) ", kept at " (fmt::time(v.kept_at, false)) ": " (diff::describe(&vd).to_lowercase()) }
                                     div.stack.tight {
                                         (diff_markup(&d.shown(&v.base), &d.shown(&v.text), &format!("Your changes in version {}", v.n)))
-                                        pre.code #{ (id) "-v" (v.n) } hidden { (v.text) }
+                                        details.draft-text {
+                                            summary.small { "Full text of version " (v.n) }
+                                            pre.code #{ (id) "-v" (v.n) } { (v.text) }
+                                        }
                                         @if removing == v.n.to_string() {
                                             div.row role="group" {
                                                 span.small { "Remove version " (v.n) "? It was never written to the server." }
+                                                a.btn.small href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep it" }
                                                 form.inline method="post" action=(action("drop-version")) { (hidden) input type="hidden" name="n" value=(v.n); button.btn.small.danger type="submit" { "Remove version " (v.n) } }
-                                                a.btn.small href={ (ctx.root) "settings/config#ed-" (id) } { "Keep it" }
                                             }
                                         } @else {
                                             div.row {
@@ -760,6 +767,13 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                     }
                     form.stack.tight method="post" action=(action("review")) data-draft {
                         (hidden)
+                        // The saved draft, readable and copyable without script.
+                        @if d.unsaved() {
+                            details.draft-text {
+                                summary.small { "Full text of the saved draft" }
+                                pre.code { (d.text) }
+                            }
+                        }
                         label.field for={ (id) "-text" } { (if d.versions.is_empty() { format!("{title}, {}", if yaml { "YAML" } else { "JSON" }) } else { "Text to write".into() }) }
                         textarea #{ (id) "-text" } name="text" rows=(if yaml { "18" } else { "10" }) spellcheck="false" aria-invalid=[(!e.invalid.is_empty()).then_some("true")] { (d.text) }
                         @if !e.invalid.is_empty() { p.small.code-status.bad role="alert" { (e.invalid) } }
@@ -1277,6 +1291,15 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
             let Some(mut e) = get(&session) else {
                 return super::see_other(&ctx.to(&anchor));
             };
+            // Only the exact text that was reviewed is written: another tab may have changed
+            // the draft since.
+            if !matches!(e.phase, Phase::Review) || form.get("reviewed") != e.draft.revision() {
+                e.phase = Phase::Review;
+                e.invalid = "This draft changed after you reviewed it, for example in another tab. Nothing was written. Review the changes below again.".into();
+                set(e);
+                return render(ctx, "config", StatusCode::CONFLICT).await;
+            }
+            e.invalid.clear();
             match data::save_text(state, &path, &e.draft.base, &e.draft.text).await {
                 data::Saved::Written => {
                     session.state().editors.remove(&path);

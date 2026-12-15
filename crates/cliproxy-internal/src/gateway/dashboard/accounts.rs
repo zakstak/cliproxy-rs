@@ -202,7 +202,6 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
     let opened = open
         .as_deref()
         .and_then(|k| all.iter().find(|i| i.key == k || s(&i.a, "name") == k));
-    let issues = model::issues(&snap.list, &state.dashboard.limits.readings(), &[], None, "", now);
     let count = |l: Lamp| all.iter().filter(|i| i.lamp == l).count();
     let summary: Vec<String> = [Lamp::Ok, Lamp::Warn, Lamp::Bad, Lamp::Off, Lamp::Idle]
         .into_iter()
@@ -288,7 +287,7 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                         button.btn.small type="submit" name="action" value="disable" { "Disable" }
                         button.btn.small type="submit" name="action" value="renew" { "Renew tokens" }
                         button.btn.small.danger type="submit" name="action" value="delete" { "Delete…" }
-                        span.small.muted { "API keys are managed in " a href={ (ctx.root) "settings/keys" } { "Provider keys" } "." }
+                        span.small.muted.hint { "API keys are managed in " a href={ (ctx.root) "settings/keys" } { "Provider keys" } "." }
                     }
                 }
                 div class={ "split accounts" (if detail.is_some() { " open" } else { "" }) } {
@@ -313,14 +312,14 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                                         @for it in &rows {
                                             @let a = &it.a;
                                             @let selected = batch.as_ref().is_some_and(|(_, _, f)| f.contains(&it.key));
-                                            tr class={ (if opened.is_some_and(|o| o.key == it.key) { "sel" } else { "" }) (if b(a, "disabled") { " dim" } else { "" }) } {
+                                            tr #{ "row-" (url_component(&it.key)) } class={ (if opened.is_some_and(|o| o.key == it.key) { "sel" } else { "" }) (if b(a, "disabled") { " dim" } else { "" }) } {
                                                 td.pickcol {
                                                     @if !b(a, "runtime_only") {
                                                         label.pick-hit { input type="checkbox" form="batch" name="k" value=(it.key) checked[selected] aria-label={ "Select " (model::with_provider(a)) }; }
                                                     }
                                                 }
                                                 td {
-                                                    a.cellbtn.name href={ (ctx.root) "accounts/" (url_component(&it.key)) @if !q.is_empty() { "?" (q) } } { strong { (model::account_name(a)) } }
+                                                    a.cellbtn.name href={ (ctx.root) "accounts/" (url_component(&it.key)) @if !q.is_empty() { "?" (q) } "#detail" } { strong { (model::account_name(a)) } }
                                                     div.small.muted { (model::subtitle(a)) }
                                                 }
                                                 td {
@@ -345,17 +344,20 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
             }
         }
     };
-    let badge = super::activity::issue_badge(&issues);
+    let badge = super::activity::badge(ctx).await;
     respond(ctx, "Accounts", Nav::Accounts, badge, live, |live| {
         html! {
             div.page.fill.accounts-page {
                 div.head {
                     h1 { "Accounts" }
-                    form.inline method="post" action={ (ctx.root) "accounts/check-all" } {
-                        (csrf(ctx))
-                        button.btn type="submit" aria-describedby="check-all-help" { "Check all limits" }
+                    // Only accounts with a usage source can be checked.
+                    @if all.iter().any(|i| model::has_limit_source(&i.a)) {
+                        form.inline method="post" action={ (ctx.root) "accounts/check-all" } {
+                            (csrf(ctx))
+                            button.btn type="submit" aria-describedby="check-all-help" { "Check all limits" }
+                        }
+                        span.sr #check-all-help { "Asks each provider once, one account at a time. Each account at most once every 2 minutes." }
                     }
-                    span.sr #check-all-help { "Asks each provider once, one account at a time. Each account at most once every 2 minutes." }
                     a.btn.primary href={ (ctx.root) "add-account" } { "Add account" }
                 }
                 @if !all.is_empty() {
@@ -417,9 +419,9 @@ fn detail(ctx: &Ctx, it: &Item, view: &View, models: Option<&Result<Vec<String>,
     let now = fmt::now_ms();
     let q = view.query(&view.provider);
     let close = if q.is_empty() {
-        ctx.to("accounts")
+        format!("{}#row-{}", ctx.to("accounts"), url_component(&it.key))
     } else {
-        format!("{}?{q}", ctx.to("accounts"))
+        format!("{}?{q}#row-{}", ctx.to("accounts"), url_component(&it.key))
     };
     let base = format!("{}accounts/{}", ctx.root, url_component(&it.key));
     let blocked = !ctx.state.dashboard.limits.wait(&it.key).is_zero();
@@ -431,10 +433,10 @@ fn detail(ctx: &Ctx, it: &Item, view: &View, models: Option<&Result<Vec<String>,
             .unwrap_or_default()
     };
     html! {
-        aside.panel aria-label={ (model::account_name(a)) " details" } {
+        aside.panel #detail tabindex="-1" aria-label={ (model::account_name(a)) " details" } {
             header {
                 div.grow { h2 { (model::account_name(a)) } p.small.muted { (model::subtitle(a)) } }
-                a.btn.small.quiet.close href=(close) { "Close" }
+                a.btn.small.quiet.close href=(close) data-close { "Close" }
             }
             div.body {
                 @if model::is_api_key(a) {
@@ -564,8 +566,8 @@ fn detail(ctx: &Ctx, it: &Item, view: &View, models: Option<&Result<Vec<String>,
                                 p.small.muted { "Deletes " (s(a, "name")) " from the server. The sign-in at the provider is not revoked." }
                                 @if confirm_delete {
                                     div.row.delete-confirm {
+                                        a.btn.small.keep href={ (base) "#detail" } autofocus { "Keep it" }
                                         (super::action_button(ctx, &format!("{base}/delete"), html! { "Delete " (model::account_name(a)) }, "danger small", &[]))
-                                        a.btn.small.keep href={ (base) } { "Keep it" }
                                     }
                                 } @else {
                                     div.row { a.btn.danger.small href={ (base) "?confirm=delete#delete" } { "Delete account…" } }
@@ -782,20 +784,26 @@ pub(crate) async fn batch(State(state): State<Arc<Management>>, req: Request) ->
             div.page.narrow {
                 div.head { h1 { "Delete " (plural_s(picked.len() as i64, "account")) "?" } }
                 div.stack {
-                    p { "Deletes these from the server. Sign-ins at the providers are not revoked." }
+                    p { (if picked.len() == 1 { "Deletes this account from the server. The sign-in at the provider is not revoked." } else { "Deletes these accounts from the server. Sign-ins at the providers are not revoked." }) }
                     ul.bullets { @for a in &picked { li { (model::with_provider(a)) } } }
                     form.row method="post" action={ (ctx.root) "accounts/batch" } {
                         (csrf(&ctx))
                         @for a in &picked { input type="hidden" name="k" value=(model::key(a)); }
-                        button.btn.danger type="submit" name="action" value="delete-confirmed" { "Delete " (picked.len()) }
-                        a.btn.keep href={ (ctx.root) "accounts" } { "Keep them" }
+                        a.btn.keep href={ (ctx.root) "accounts" } autofocus { (if picked.len() == 1 { "Keep it" } else { "Keep them" }) }
+                        button.btn.danger type="submit" name="action" value="delete-confirmed" { (if picked.len() == 1 { "Delete it".to_owned() } else { format!("Delete {}", picked.len()) }) }
                     }
                 }
             }
         };
         return html_response(
             StatusCode::OK,
-            super::document(&ctx, "Delete accounts", Nav::Accounts, None, main),
+            super::document(
+                &ctx,
+                "Delete accounts",
+                Nav::Accounts,
+                super::activity::badge(&ctx).await,
+                main,
+            ),
         );
     }
     let verb = match action.as_str() {
@@ -924,7 +932,13 @@ pub(crate) async fn add_page(State(state): State<Arc<Management>>, req: Request)
     };
     html_response(
         StatusCode::OK,
-        super::document(&ctx, "Add an account", Nav::Accounts, None, main),
+        super::document(
+            &ctx,
+            "Add an account",
+            Nav::Accounts,
+            super::activity::badge(&ctx).await,
+            main,
+        ),
     )
 }
 
@@ -1167,7 +1181,8 @@ pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): P
             }
         }
     };
-    respond(&ctx, &title, Nav::Accounts, None, live, |live| {
+    let badge = super::activity::badge(&ctx).await;
+    respond(&ctx, &title, Nav::Accounts, badge, live, |live| {
         html! {
             div.page.narrow {
                 div.head { h1 { (title) } }
@@ -1202,12 +1217,9 @@ pub(crate) async fn login_act(
                 &body,
             )
             .await;
+            // The sign-in page itself says how it went: no message on top of it.
             if r.ok() {
-                ctx.done(
-                    &here,
-                    "Address sent. Waiting for the server to finish the sign-in.",
-                    false,
-                )
+                ctx.done(&here, "", false)
             } else {
                 ctx.done(&here, format!("The address was not accepted: {}", r.message()), true)
             }
@@ -1257,7 +1269,7 @@ pub(crate) async fn login_act(
             };
             html_response(
                 StatusCode::OK,
-                super::document(&ctx, "Sign in", Nav::Accounts, None, main),
+                super::document(&ctx, "Sign in", Nav::Accounts, super::activity::badge(&ctx).await, main),
             )
         }
         _ => StatusCode::NOT_FOUND.into_response(),

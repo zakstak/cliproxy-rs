@@ -1,21 +1,20 @@
 // Progressive enhancement for the cliproxy dashboard. Every screen works without this
 // file; with it:
-//   - regions marked data-poll refresh from data-src every N ms, one read at a time,
-//     paused while the tab is hidden, while text in the region is selected, while focus
-//     is in one of its controls, or while the user pressed Pause;
+//   - regions marked data-poll refresh from data-src every N ms, one read at a time. A
+//     refresh waits while the tab is hidden, while text in the region is selected, while
+//     anything in it has focus or a checkbox in it is checked, and while Pause is on. An
+//     unchanged answer is not swapped in; open details stay open; an alert that says the
+//     same thing is kept, so screen readers do not announce it again;
+//   - Escape closes an open detail, and focus lands in a detail when it opens;
 //   - the theme choice applies at once;
 //   - Copy buttons copy the text of their target;
-//   - typed, unsubmitted edits in a data-draft form ask before the page is left;
+//   - typed, unsubmitted edits in a data-draft form ask before the page is left, and keep
+//     the session alive while they are being typed;
 //   - success toasts fade after four seconds; failures stay until dismissed;
 //   - filter forms marked data-autosubmit submit when a select or checkbox changes.
 "use strict";
 (() => {
   const doc = document;
-
-  // Controls that exist only for script (Pause, Copy) are hidden in the markup.
-  for (const el of doc.querySelectorAll("[data-pause], [data-copy]")) el.hidden = false;
-  // Buttons that only matter without script (Apply) go.
-  for (const el of doc.querySelectorAll("[data-js-hide]")) el.hidden = true;
 
   let paused = false;
   for (const button of doc.querySelectorAll("[data-pause]")) {
@@ -36,7 +35,37 @@
     const sel = doc.getSelection();
     if (sel && !sel.isCollapsed && sel.anchorNode && region.contains(sel.anchorNode)) return true;
     const active = doc.activeElement;
-    return !!active && region.contains(active) && active.matches("input, select, textarea, details > summary");
+    if (active && active !== doc.body && region.contains(active)) return true;
+    return !!region.querySelector('input[type="checkbox"]:checked');
+  };
+
+  // What a swap carries over: which details are open, by position.
+  const openDetails = (region) => Array.from(region.querySelectorAll("details"), (d) => d.open);
+
+  const swap = (current, html) => {
+    const template = doc.createElement("template");
+    template.innerHTML = html.trim();
+    const next = template.content.firstElementChild;
+    if (!next) return null;
+    // Details stay as the user left them.
+    const open = openDetails(current);
+    next.querySelectorAll("details").forEach((d, i) => {
+      if (i < open.length) d.open = open[i];
+    });
+    // An alert saying the same thing as before is the same node, not a new announcement.
+    const old = new Map();
+    for (const a of current.querySelectorAll('[role="alert"]')) old.set(a.textContent, a);
+    for (const a of next.querySelectorAll('[role="alert"]')) {
+      const same = old.get(a.textContent);
+      if (same) a.replaceWith(same);
+    }
+    const scroller = current.querySelector(".scroll");
+    const top = scroller ? scroller.scrollTop : 0;
+    current.replaceWith(next);
+    const s = next.querySelector(".scroll");
+    if (s) s.scrollTop = top;
+    enhance(next);
+    return next;
   };
 
   // One loop per region: the next read is scheduled only after the last one ended.
@@ -44,24 +73,25 @@
     const region = doc.getElementById(id);
     if (!region || !region.dataset.poll || !region.dataset.src) return;
     const every = Math.max(1000, Number(region.dataset.poll) || 3000);
+    let last = "";
     const tick = async () => {
       const current = doc.getElementById(id);
       if (!current || !current.dataset.poll) return;
       if (!holding(current)) {
         try {
-          const r = await fetch(current.dataset.src, { credentials: "same-origin", cache: "no-store", redirect: "error" });
+          const r = await fetch(current.dataset.src, {
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "error",
+            headers: { "X-Dashboard-Fetch": "1" },
+          });
           if (r.status === 401) return location.reload();
           if (r.ok) {
             const html = await r.text();
-            const next = doc.getElementById(id);
-            if (next && !holding(next)) {
-              const scroller = next.querySelector(".scroll");
-              const top = scroller ? scroller.scrollTop : 0;
-              next.outerHTML = html;
-              const fresh = doc.getElementById(id);
-              const s = fresh && fresh.querySelector(".scroll");
-              if (s) s.scrollTop = top;
-              if (fresh) enhance(fresh);
+            const now = doc.getElementById(id);
+            if (html !== last && now && !holding(now)) {
+              last = html;
+              swap(now, html);
             }
           }
         } catch {
@@ -87,7 +117,9 @@
   };
 
   function enhance(root) {
-    for (const el of root.querySelectorAll("[data-copy]")) el.hidden = false;
+    // Controls that exist only for script (Pause, Copy, Dismiss) are hidden in the markup;
+    // buttons that only matter without script (Apply) go.
+    for (const el of root.querySelectorAll("[data-pause], [data-copy], [data-dismiss]")) el.hidden = false;
     for (const el of root.querySelectorAll("[data-js-hide]")) el.hidden = true;
     for (const b of root.querySelectorAll("[data-copy]")) b.addEventListener("click", () => copy(b));
     for (const form of root.querySelectorAll("form[data-autosubmit]")) {
@@ -99,6 +131,18 @@
   enhance(doc);
   for (const region of doc.querySelectorAll("[data-poll]")) if (region.id) poll(region.id);
 
+  // A detail opened by a link takes focus; Escape closes it.
+  const detail = doc.getElementById("detail");
+  if (detail && location.hash === "#detail") detail.focus();
+  doc.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.defaultPrevented) return;
+    const close = doc.querySelector("#detail [data-close]");
+    if (close) {
+      e.preventDefault();
+      location.href = close.href;
+    }
+  });
+
   // Theme: apply on choice, then the form saves it.
   for (const form of doc.querySelectorAll("form[data-theme-form]")) {
     form.addEventListener("change", (e) => {
@@ -109,7 +153,8 @@
     });
   }
 
-  // Unsubmitted edits ask before the page is left.
+  // Unsubmitted edits ask before the page is left, and keep the session from ending
+  // while they are typed (it ends after 30 idle minutes).
   let dirty = false;
   for (const form of doc.querySelectorAll("form[data-draft]")) {
     form.addEventListener("input", () => (dirty = true));
@@ -118,6 +163,12 @@
   addEventListener("beforeunload", (e) => {
     if (dirty) e.preventDefault();
   });
+  const ping = doc.body.dataset.ping;
+  if (ping) {
+    setInterval(() => {
+      if (dirty) fetch(ping, { credentials: "same-origin", cache: "no-store", headers: { "X-Dashboard-Fetch": "1" } }).catch(() => {});
+    }, 5 * 60_000);
+  }
 
   // Toasts.
   for (const toast of doc.querySelectorAll("[data-toast]")) {
@@ -127,8 +178,12 @@
   }
 
   // A disabled-looking control keeps focus but does nothing.
-  doc.addEventListener("click", (e) => {
-    const t = e.target instanceof Element && e.target.closest('[aria-disabled="true"]');
-    if (t) e.preventDefault();
-  }, true);
+  doc.addEventListener(
+    "click",
+    (e) => {
+      const t = e.target instanceof Element && e.target.closest('[aria-disabled="true"]');
+      if (t) e.preventDefault();
+    },
+    true,
+  );
 })();
