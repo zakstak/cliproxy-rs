@@ -425,7 +425,9 @@ impl Tls {
             (true, false) => builder.dangerous().with_custom_certificate_verifier(
                 crate::net::tls::VerifyChainOnly::new(roots).map_err(|e| anyhow!("{e}"))?,
             ),
-            (true, true) => builder.with_root_certificates(roots),
+            (true, true) => builder
+                .dangerous()
+                .with_custom_certificate_verifier(LibpqNames::new(roots).map_err(|e| anyhow!("{e}"))?),
         };
         let config = match (&cert, &key) {
             (Some(cert), Some(key)) => {
@@ -449,6 +451,120 @@ impl Tls {
             verify,
             verify_hostname: verify && verify_hostname,
         })
+    }
+}
+
+/// `verify-full`: the chain as webpki verifies it, and libpq's name rule
+/// (https://www.postgresql.org/docs/current/libpq-ssl.html): a DNS host matches the
+/// certificate's dNSName SANs (a leading `*` covers one label), or its Common Name when
+/// it has none; an IP host matches iPAddress SANs, or, without any, a dNSName SAN or the
+/// Common Name written as that address. webpki checks SANs only, so its verdict stands
+/// unless it rejected just the name.
+#[derive(Debug)]
+struct LibpqNames(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl LibpqNames {
+    fn new(roots: Arc<rustls::RootCertStore>) -> Result<Arc<Self>, rustls::Error> {
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, crate::net::tls::provider())
+            .build()
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        Ok(Arc::new(Self(inner)))
+    }
+}
+
+/// libpq `wildcard_certificate_match` and plain names, ASCII case-insensitively.
+fn libpq_name_matches(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix('*') {
+        Some(suffix) => {
+            host.len() >= suffix.len()
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                && !host[..host.len() - suffix.len()].contains('.')
+        }
+        None => pattern.eq_ignore_ascii_case(host),
+    }
+}
+
+/// Whether libpq would accept `cert` for `host` after webpki found no matching SAN.
+fn libpq_fallback_matches(cert: &[u8], host: &rustls::pki_types::ServerName<'_>) -> bool {
+    use x509_parser::extensions::GeneralName;
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert) else {
+        return false;
+    };
+    let (mut dns, mut ips) = (Vec::new(), 0usize);
+    if let Ok(Some(san)) = parsed.subject_alternative_name() {
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::DNSName(name) => dns.push(*name),
+                GeneralName::IPAddress(_) => ips += 1,
+                _ => {}
+            }
+        }
+    }
+    let common_names = || {
+        parsed
+            .subject()
+            .iter_common_name()
+            .filter_map(|cn| cn.as_str().ok())
+            .collect::<Vec<_>>()
+    };
+    match host {
+        rustls::pki_types::ServerName::DnsName(name) => {
+            // A certificate with dNSName SANs is judged by them alone (webpki did).
+            dns.is_empty() && common_names().iter().any(|cn| libpq_name_matches(cn, name.as_ref()))
+        }
+        rustls::pki_types::ServerName::IpAddress(ip) => {
+            let text = std::net::IpAddr::from(*ip).to_string();
+            ips == 0
+                && (dns.iter().any(|name| name.eq_ignore_ascii_case(&text))
+                    || common_names().iter().any(|cn| cn.eq_ignore_ascii_case(&text)))
+        }
+        _ => false,
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for LibpqNames {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+        {
+            // webpki checks the chain before the name: only the name failed.
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName | rustls::CertificateError::NotValidForNameContext { .. },
+            )) if libpq_fallback_matches(end_entity, server_name) => {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
     }
 }
 
@@ -592,6 +708,95 @@ impl Pg {
 mod tests {
     use super::*;
     use tokio_postgres::config::Host;
+
+    /// A CA (written to a file) and a server for one leaf it issued, with these SANs
+    /// (DNS names or addresses) and this Common Name: (CA path, server address).
+    async fn named_server(dir: &std::path::Path, sans: &[&str], cn: &str) -> (PathBuf, std::net::SocketAddr) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.distinguished_name.push(DnType::CommonName, "pg test CA");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap();
+        leaf.distinguished_name = rcgen::DistinguishedName::new();
+        leaf.distinguished_name.push(DnType::CommonName, cn);
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        let ca_path = dir.join(format!("ca-{cn}-{}.pem", sans.join("-")).replace('*', "star"));
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(crate::net::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut buf = [0u8; 16];
+                        let _ = tokio::io::AsyncReadExt::read(&mut tls, &mut buf).await;
+                    }
+                });
+            }
+        });
+        (ca_path, addr)
+    }
+
+    /// Whether a `verify-full` connection to `addr` as `host` completes its handshake.
+    async fn verify_full(ca: &std::path::Path, addr: std::net::SocketAddr, host: &str) -> bool {
+        let tls = Tls::new(true, true, Some(ca.to_owned()), None, None).unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio_rustls::TlsConnector::from(tls.config.clone())
+            .connect(crate::net::tls::server_name(host).unwrap(), tcp)
+            .await
+            .is_ok()
+    }
+
+    /// `verify-full` follows libpq's name rule over a trusted chain: a certificate
+    /// without dNSName SANs is matched by its Common Name (a leading `*` covering one
+    /// label), one with dNSName SANs by them alone; an address host matches iPAddress
+    /// SANs, or the Common Name without any. An untrusted chain fails whatever the name.
+    #[tokio::test]
+    async fn verify_full_follows_libpq_names() {
+        let dir = std::env::temp_dir().join(format!("cpa-pg-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca, addr) = named_server(&dir, &[], "db.test").await;
+        assert!(verify_full(&ca, addr, "db.test").await, "CN-only certificate");
+        assert!(verify_full(&ca, addr, "DB.Test").await, "case-insensitive");
+        assert!(!verify_full(&ca, addr, "other.test").await, "CN mismatch");
+
+        let (ca, addr) = named_server(&dir, &["san.test"], "db.test").await;
+        assert!(verify_full(&ca, addr, "san.test").await, "SAN");
+        assert!(!verify_full(&ca, addr, "db.test").await, "a SAN hides the CN");
+
+        let (ca, addr) = named_server(&dir, &[], "*.pg.test").await;
+        assert!(verify_full(&ca, addr, "db.pg.test").await, "wildcard CN");
+        assert!(!verify_full(&ca, addr, "a.db.pg.test").await, "one label only");
+
+        let (ca, addr) = named_server(&dir, &[], "127.0.0.1").await;
+        assert!(verify_full(&ca, addr, "127.0.0.1").await, "address in the CN");
+        let (ca, addr) = named_server(&dir, &["127.0.0.2"], "127.0.0.1").await;
+        assert!(
+            !verify_full(&ca, addr, "127.0.0.1").await,
+            "an iPAddress SAN hides the CN"
+        );
+
+        // A CN-only certificate from a CA the client does not trust.
+        let (_, addr) = named_server(&dir, &[], "db.test").await;
+        let (other_ca, _) = named_server(&dir, &[], "unused.test").await;
+        assert!(!verify_full(&other_ca, addr, "db.test").await, "untrusted chain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `sslcert`/`sslkey` with an ECDSA P-521 key (which ring cannot sign with)
     /// authenticate the TLS handshake to a server that requires and checks them.

@@ -827,3 +827,22 @@ async fn the_client_cert_resolver_signs_with_p521() {
         Err(rustls::Error::InconsistentKeys(_))
     ));
 }
+
+/// A `CONNECT` goes out in authority form, `host:port` (RFC 9112 section 3.2.3), with
+/// no path or query.
+#[tokio::test]
+async fn connect_requests_use_the_authority_form() {
+    let (addr, mut seen, _) = recording_peer().await;
+    let client = Client::new();
+    for (url, want) in [
+        (format!("http://{addr}/ignored?x=1"), format!("CONNECT {addr} HTTP/1.1")),
+        (
+            format!("http://127.0.0.1:{}", addr.port()),
+            format!("CONNECT 127.0.0.1:{} HTTP/1.1", addr.port()),
+        ),
+    ] {
+        let response = client.request(Method::CONNECT, &url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(seen.recv().await.unwrap()[0], want);
+    }
+}

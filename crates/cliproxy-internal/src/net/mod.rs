@@ -225,7 +225,11 @@ impl Client {
                         spellings.push(request.names.clone());
                         match sender.try_send_request(prepared).await {
                             // An upgraded connection never returns to the pool.
-                            Ok(response) if request.upgrade => return Ok(response.map(Body::wrap)),
+                            // An upgraded connection, or one a CONNECT turned into a
+                            // tunnel, never returns to the pool.
+                            Ok(response) if request.upgrade || request.method == Method::CONNECT => {
+                                return Ok(response.map(Body::wrap));
+                            }
                             Ok(response) => return Ok(self.inner.pool.release_h1(key, sender, spellings, response)),
                             Err(mut error) => (
                                 error.take_message().map(http::Request::into_body),
@@ -362,7 +366,23 @@ fn prepare_h1(request: &Request, body: Body, forward: Option<&Option<HeaderValue
     }
     let length = body.exact_len().filter(|len| *len > 0);
     let headers = ordered(headers, request.order.as_deref(), host, length);
-    let target = if forward.is_some() {
+    let target = if request.method == Method::CONNECT {
+        // Authority form, `host:port` (RFC 9112 section 3.2.3), as hyper-util sent it;
+        // a URL without a port names its scheme's.
+        let host = request
+            .uri
+            .host()
+            .ok_or_else(|| Error::builder("CONNECT URL has no host"))?;
+        let default = if request.uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        };
+        let port = request.uri.port_u16().unwrap_or(default);
+        let mut parts = http::uri::Parts::default();
+        parts.authority = Some(format!("{host}:{port}").parse().map_err(Error::builder)?);
+        Uri::from_parts(parts).map_err(Error::builder)?
+    } else if forward.is_some() {
         request.uri.clone()
     } else {
         let path = request
