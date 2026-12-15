@@ -53,7 +53,7 @@ observability:
 |---|---|
 | `secret-key` | The dashboard and Management API password. A plaintext value is replaced by its bcrypt hash on first start. The `MANAGEMENT_PASSWORD` environment variable works too. When neither is set, the management API is off. |
 | `allow-remote` | `false` (the default) accepts management requests from this computer only. Whatever its value, a browser request from another website is refused with `403` before the key is checked, and management answers carry no CORS headers. The dashboard served from the proxy's own address, scripts and the TUI keep working. Five wrong keys from one address block it for 30 minutes; a request with no key does not count. |
-| `disable-control-panel` | `true` stops serving the dashboard at `/management.html`; the Management API keeps working. |
+| `disable-control-panel` | `true` stops serving the dashboard at `/dashboard/` and `/management.html`; the Management API keeps working. |
 
 ## oauth
 

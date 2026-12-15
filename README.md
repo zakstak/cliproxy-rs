@@ -9,7 +9,7 @@ This is [zakstak/cliproxy-rs](https://github.com/zakstak/cliproxy-rs), a fork of
 1. [Build the binary](docs/INSTALL.md#from-source) or [build the container](docs/INSTALL.md#docker).
 2. [Create `config.yaml`](docs/INSTALL.md#first-run) with separate client and management keys, a private credential directory, and a loopback listen address.
 3. Start `cliproxy --config config.yaml` and check `http://127.0.0.1:8317/healthz`.
-4. Open `http://127.0.0.1:8317/management.html` and sign in with the management key. Add a provider API key or connect your own account.
+4. Open `http://127.0.0.1:8317/dashboard/` and sign in with the management key. Add a provider API key or connect your own account. The former address, `/management.html`, still leads there.
 5. Open **Use with tools** in the dashboard, or follow [Client settings](docs/CLIENTS.md). Your tools use the client key.
 
 For agent-assisted installation, follow [AI-SETUP.md](docs/AI-SETUP.md). [INSTALL.md](docs/INSTALL.md) also covers containers on Windows and macOS, systemd services, and [safe access](docs/INSTALL.md#running-it-safely).
@@ -45,7 +45,7 @@ Use your own accounts on your own machines. Keep the proxy, its keys, and creden
 
 ## CLIProxyAPI compatibility
 
-The proxy reads CLIProxyAPI's `config.yaml` and credential files and serves its client routes and v8 Management API for the four retained providers. The dashboard is embedded in the binary.
+The proxy reads CLIProxyAPI's `config.yaml` and credential files and serves its client routes and v8 Management API for the four retained providers. The dashboard is rendered by the server itself, in Rust; it needs no Node or browser build.
 
 Kimi, Devin, Gemini, Vertex AI, AI Studio, Antigravity, generic OpenAI-compatible upstreams, and native plugins were removed. Configs that enable them fail with migration guidance. Their saved logins stay on disk unread. See [Moving from Go](docs/MIGRATING-FROM-GO.md) and [Differences from Go](docs/DIFFERENCES-FROM-GO.md).
 
@@ -59,7 +59,7 @@ Provider documentation, first-party clients, and verified wire behaviour decide 
 
 ## Documentation and development
 
-[Documentation index](docs/README.md) links setup, configuration, client settings, routing, telemetry, and the Codex contract. [CONTRIBUTING.md](CONTRIBUTING.md) covers local checks, [ui/README.md](ui/README.md) covers the dashboard, and [FORK.md](docs/FORK.md) covers branches and upstream integration.
+[Documentation index](docs/README.md) links setup, configuration, client settings, routing, telemetry, and the Codex contract. [CONTRIBUTING.md](CONTRIBUTING.md) covers local checks, [Architecture](docs/ARCHITECTURE.md#dashboard) covers the dashboard, and [FORK.md](docs/FORK.md) covers branches and upstream integration.
 
 The Rust workspace is under `crates/`. Tests use loopback mock upstreams and private credential directories. Run checks locally; this fork has no GitHub Actions workflows.
 

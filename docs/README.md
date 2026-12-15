@@ -19,4 +19,4 @@
 - [Codex identity and transport](codex/IDENTITY.md): headers, credential isolation, and TLS policy.
 - [Go parity test migration](GO-PARITY-REMOVAL.md) and [original inventory](GO-PARITY-TEST-INVENTORY.md): independent behavior coverage, dispositions and replacement difficulty.
 - [Features not adopted](NOT-ADOPTED.md): current omissions and the reasons for them.
-- [Dashboard development](../ui/README.md) and [design system](../ui/DESIGN.md).
+- [Dashboard](ARCHITECTURE.md#dashboard): routes, sessions and visual system.

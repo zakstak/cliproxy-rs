@@ -27,7 +27,7 @@ Write tests from supported API contracts, explicit Rust input tables, and indepe
 
 Tests check behaviour. Do not add benchmark scores, wall-clock speed bounds, allocation counts or memory limits as test assertions or CI gates ([#45](https://github.com/zakstak/cliproxy-rs/issues/45)). Tests of a configured timeout, a cancellation or a resource limit that protects the server are behaviour and are welcome.
 
-The dashboard lives in `ui/` (Svelte 5). `npm ci`, `npm run check`, `npm test` and `npm run build` there. See [ui/README.md](ui/README.md).
+The dashboard is server-rendered Rust in `crates/cliproxy-internal/src/gateway/dashboard`; its tests run with the rest (`cargo test -p cliproxy-internal --test gateway_dashboard`). No Node or npm is needed. See [Architecture](docs/ARCHITECTURE.md#dashboard).
 
 ## Code layout
 

@@ -79,13 +79,13 @@ If the user sits at this computer and it has a desktop:
 
 ```sh
 . ~/.cliproxy-rs/keys.env
-URL="http://127.0.0.1:$CLIPROXY_PORT/management.html"
+URL="http://127.0.0.1:$CLIPROXY_PORT/dashboard/"
 xdg-open "$URL" >/dev/null 2>&1 || echo "Open $URL in a browser"
 ```
 
 If no browser can open here (a server over SSH, a container, a remote sandbox), print the address and tell the user how to reach it from their own computer without exposing it to the internet:
 
-- an SSH tunnel, run on their computer: `ssh -L 8317:127.0.0.1:8317 user@host` (use the port from `keys.env` on both sides), then open `http://127.0.0.1:8317/management.html` there;
+- an SSH tunnel, run on their computer: `ssh -L 8317:127.0.0.1:8317 user@host` (use the port from `keys.env` on both sides), then open `http://127.0.0.1:8317/dashboard/` there;
 - or [Tailscale](MULTI-ACCOUNT.md#reach-the-proxy-from-other-machines) on both machines.
 
 Keep `server.host` on `127.0.0.1` for the tunnel. Never set it to `0.0.0.0` or `""` while `access.api-keys` is empty, and never set `access.allow-open-access: true`.

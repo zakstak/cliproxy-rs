@@ -29,7 +29,7 @@ independent build target or an actual external consumer requires one.
 - `crates/cliproxy-internal/src/persistence`: the history store contract (`history`, with its conformance suite) and cooldown records. `storage` implements the history store in SQLite and PostgreSQL; `home` implements the Home control-plane protocol.
 - `crates/cliproxy-internal/src/{config,credential,execution,format,catalog}`: shared data contracts and model catalogs. These modules perform no provider networking.
 - `crates/cliproxy`: flags, startup, integration assembly and TUI. Go-style single-dash flags are accepted.
-- `ui/`: the dashboard, with separate browser build targets.
+- `crates/cliproxy-internal/src/gateway/dashboard`: the server-rendered dashboard (maud templates, sessions, CSS, fonts and one small script as embedded assets). It runs the Management API's handlers in process. There is no Node, npm or browser build.
 
 Keep traits beside their consumers or in the relevant shared-contract module. Implement
 them on the owning types directly. Do not add facade modules or compatibility crates
