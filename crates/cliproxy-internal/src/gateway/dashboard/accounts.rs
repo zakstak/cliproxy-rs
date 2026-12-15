@@ -985,6 +985,7 @@ pub(crate) async fn add_start(State(state): State<Arc<Management>>, req: Request
         return ctx.done("add-account", "The server returned an unsafe sign-in address.", true);
     }
     let login = Login {
+        state: sid.clone(),
         provider: p,
         target,
         url,
@@ -997,8 +998,9 @@ pub(crate) async fn add_start(State(state): State<Arc<Management>>, req: Request
         before: list.iter().map(|a| s(a, "name").to_owned()).collect(),
         done: None,
     };
-    ctx.session().state().logins.insert(sid.clone(), login);
-    super::see_other(&ctx.to(&format!("add-account/{}", url_component(&sid))))
+    let id = super::session::random_token()[..32].to_owned();
+    ctx.session().state().logins.insert(id.clone(), login);
+    super::see_other(&ctx.to(&format!("add-account/{id}")))
 }
 
 async fn cancel(state: &Arc<Management>, sid: &str) -> data::Answer {
@@ -1057,21 +1059,17 @@ fn sentence(text: &str) -> String {
 
 /// One sign-in's page: waiting for approval, done or failed. While waiting it asks the
 /// server how the sign-in ended; the script refreshes it every 2 seconds.
-pub(crate) async fn login_page(
-    State(state): State<Arc<Management>>,
-    Path(sid): Path<String>,
-    req: Request,
-) -> Response {
+pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): Path<String>, req: Request) -> Response {
     let (ctx, _) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let Some(mut login) = ctx.session().state().logins.get(&sid).cloned() else {
+    let Some(mut login) = ctx.session().state().logins.get(&id).cloned() else {
         return ctx.done("accounts", "That sign-in is no longer open.", true);
     };
     let mut polling_error = String::new();
     if login.done.is_none() {
-        let v = status(&state, &sid).await;
+        let v = status(&state, &login.state).await;
         match s(&v, "status") {
             "wait" => {}
             "unreachable" => polling_error = s(&v, "error").to_owned(),
@@ -1086,7 +1084,7 @@ pub(crate) async fn login_page(
             }
         }
         if login.done.is_some()
-            && let Some(l) = ctx.session().state().logins.get_mut(&sid)
+            && let Some(l) = ctx.session().state().logins.get_mut(&id)
         {
             l.done = login.done.clone();
         }
@@ -1103,7 +1101,7 @@ pub(crate) async fn login_page(
                 .find(|a| s(a, "name") == name && (index.is_empty() || s(a, "auth_index") == index))
         })
         .map(model::account_name);
-    let base = format!("{}add-account/{}", ctx.root, url_component(&sid));
+    let base = format!("{}add-account/{id}", ctx.root);
     let title = match &target_name {
         Some(n) => format!("Sign in again: {n}"),
         None => format!("Add a {label} account"),
@@ -1182,17 +1180,17 @@ pub(crate) async fn login_page(
 /// Sign-in actions: paste the callback address, cancel, restart or close.
 pub(crate) async fn login_act(
     State(state): State<Arc<Management>>,
-    Path((sid, action)): Path<(String, String)>,
+    Path((id, action)): Path<(String, String)>,
     req: Request,
 ) -> Response {
     let (ctx, form) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let Some(login) = ctx.session().state().logins.get(&sid).cloned() else {
+    let Some(login) = ctx.session().state().logins.get(&id).cloned() else {
         return ctx.done("accounts", "That sign-in is no longer open.", true);
     };
-    let here = format!("add-account/{}", url_component(&sid));
+    let here = format!("add-account/{id}");
     match action.as_str() {
         "callback" => {
             let body = json!({"provider": login.provider, "redirect_url": form.get("redirect_url").trim()});
@@ -1215,7 +1213,7 @@ pub(crate) async fn login_act(
             }
         }
         "cancel" => {
-            let r = cancel(&state, &sid).await;
+            let r = cancel(&state, &login.state).await;
             if r.ok() && r.json().get("cancelled").and_then(Value::as_bool) == Some(false) {
                 // It ended meanwhile: show how.
                 return super::see_other(&ctx.to(&here));
@@ -1223,23 +1221,23 @@ pub(crate) async fn login_act(
             if !r.ok() {
                 return ctx.done(&here, format!("Sign-in was not cancelled: {}", r.message()), true);
             }
-            ctx.session().state().logins.remove(&sid);
+            ctx.session().state().logins.remove(&id);
             ctx.done("accounts", "Sign-in cancelled.", false)
         }
         "close" => {
             let opened = match login.done {
                 Some(LoginEnd::Saved(Some(k))) => format!("accounts/{}", url_component(&k)),
                 None => {
-                    cancel(&state, &sid).await;
+                    cancel(&state, &login.state).await;
                     "accounts".into()
                 }
                 _ => "accounts".into(),
             };
-            ctx.session().state().logins.remove(&sid);
+            ctx.session().state().logins.remove(&id);
             super::see_other(&ctx.to(&opened))
         }
         "restart" => {
-            ctx.session().state().logins.remove(&sid);
+            ctx.session().state().logins.remove(&id);
             let mut fields: Vec<(&str, String)> = vec![("provider", login.provider.clone())];
             if let Some((name, index)) = &login.target {
                 fields = vec![("target", name.clone()), ("target_index", index.clone())];

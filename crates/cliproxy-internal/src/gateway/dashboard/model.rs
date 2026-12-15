@@ -1243,8 +1243,19 @@ fn account_href(a: &Value) -> String {
     format!("accounts/{}", url_component(&key(a)))
 }
 
+/// `s` percent-encoded for a URL path segment or query value: every byte but the RFC
+/// 3986 unreserved ones (`A-Z a-z 0-9 - . _ ~`) becomes `%XX`, so a space is `%20`, never
+/// the form encoding's `+`, which a path does not decode.
 pub(crate) fn url_component(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// What is wrong now that stops, or will soon stop, requests from being served.
@@ -1502,6 +1513,12 @@ mod tests {
         .unwrap();
         assert_eq!(r.input, 8);
         assert!(r.raw.get("api_key").is_none() && r.raw.get("client_ip").is_none());
+    }
+
+    #[test]
+    fn components_encode_for_paths_not_forms() {
+        assert_eq!(url_component("team a+b/c.json"), "team%20a%2Bb%2Fc.json");
+        assert_eq!(url_component("é~_-."), "%C3%A9~_-.");
     }
 
     #[test]

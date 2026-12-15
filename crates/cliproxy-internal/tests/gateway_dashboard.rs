@@ -71,6 +71,12 @@ async fn serve(name: &str, extra: &str, secret: bool, options: management::Optio
         r#"{"type":"claude","access_token":"fake-disabled-token","email":"operator@example.invalid","disabled":true}"#,
     )
     .unwrap();
+    // An account whose file name needs percent-encoding in a path.
+    std::fs::write(
+        dir.join("auth/team a+b.json"),
+        r#"{"type":"codex","access_token":"fake-team-token","email":"team@example.invalid","disabled":true}"#,
+    )
+    .unwrap();
     let path = dir.join("config.yaml");
     let secret = if secret {
         format!("management:\n  secret-key: '{}'\n", bcrypt::hash(KEY, 4).unwrap())
@@ -901,37 +907,60 @@ fn login_options(base: &str) -> management::Options {
     }
 }
 
-/// Starts a sign-in from the add-account form; returns its state.
-async fn start_login(d: &Dash, fields: &[(&str, &str)]) -> String {
+/// A sign-in the dashboard started: its page id, and the OAuth state of a browser flow
+/// (read from the provider link, the only place a page carries it).
+struct Login {
+    id: String,
+    state: String,
+}
+
+/// Every dashboard URL in `body`: links, form actions and refresh sources.
+fn dashboard_urls(body: &str) -> Vec<&str> {
+    ["href=\"", "action=\"", "data-src=\""]
+        .iter()
+        .flat_map(|attr| body.match_indices(attr).map(move |(i, _)| &body[i + attr.len()..]))
+        .map(|rest| &rest[..rest.find('"').unwrap()])
+        .filter(|url| !url.starts_with("http"))
+        .collect()
+}
+
+/// Starts a sign-in from the add-account form.
+async fn start_login(d: &Dash, fields: &[(&str, &str)]) -> Login {
     let p = d.post("/dashboard/add-account", fields).await;
     assert_eq!(p.status, 303, "{}", p.body);
     let location = p.location();
-    let state = location
+    let id = location
         .strip_prefix("add-account/")
-        .unwrap_or_else(|| panic!("{location}"));
-    let state: String = url::form_urlencoded::parse(format!("s={state}").as_bytes())
-        .next()
-        .unwrap()
-        .1
-        .into_owned();
-    let waiting = d.get(&format!("/dashboard/add-account/{}", url_part(&state))).await;
+        .unwrap_or_else(|| panic!("{location}"))
+        .to_owned();
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    let waiting = d.get(&format!("/dashboard/add-account/{id}")).await;
     assert!(waiting.body.contains("Waiting for you to approve"), "{}", waiting.body);
-    assert!(
-        waiting.body.contains("Open sign-in page") && waiting.body.contains("href=\"https://"),
-        "a real provider link"
-    );
-    state
-}
-
-fn url_part(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    let at = waiting.body.find("href=\"https://").expect("a real provider link") + "href=\"".len();
+    let link = &waiting.body[at..];
+    let link = link[..link.find('"').unwrap()].replace("&amp;", "&");
+    let state = url::Url::parse(&link)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    if !state.is_empty() {
+        // The state never reaches a dashboard URL, where access logs would keep it.
+        assert!(!location.contains(&state));
+        for url in dashboard_urls(&waiting.body) {
+            assert!(!url.contains(&state), "{url}");
+        }
+    }
+    Login { id, state }
 }
 
 /// Pastes the address the provider's page ended on.
-async fn paste(d: &Dash, state: &str, callback: &str) {
+async fn paste(d: &Dash, login: &Login, callback: &str) {
+    let state = &login.state;
     let p = d
         .post(
-            &format!("/dashboard/add-account/{}/callback", url_part(state)),
+            &format!("/dashboard/add-account/{}/callback", login.id),
             &[("redirect_url", &format!("{callback}?code=fake-code&state={state}"))],
         )
         .await;
@@ -939,9 +968,9 @@ async fn paste(d: &Dash, state: &str, callback: &str) {
 }
 
 /// Refreshes the sign-in page, as the page's script does, until it says `text`.
-async fn until(d: &Dash, state: &str, text: &str) -> String {
+async fn until(d: &Dash, login: &Login, text: &str) -> String {
     for _ in 0..150 {
-        let p = d.get(&format!("/dashboard/add-account/{}", url_part(state))).await;
+        let p = d.get(&format!("/dashboard/add-account/{}", login.id)).await;
         if p.body.contains(text) {
             return p.body;
         }
@@ -978,9 +1007,7 @@ async fn add_account_signs_in_through_local_fake_providers() {
         paste(&d, &state, callback).await;
         let done = until(&d, &state, connected).await;
         assert!(done.contains("-login@example.invalid"), "{done}");
-        let close = d
-            .post(&format!("/dashboard/add-account/{}/close", url_part(&state)), &[])
-            .await;
+        let close = d.post(&format!("/dashboard/add-account/{}/close", state.id), &[]).await;
         assert!(
             close.location().starts_with("../../accounts/"),
             "opens the new account: {}",
@@ -993,7 +1020,7 @@ async fn add_account_signs_in_through_local_fake_providers() {
         ("xai", "XAI-FAKE", "xAI account connected"),
     ] {
         let state = start_login(&d, &[("provider", provider), ("method", "signin")]).await;
-        let waiting = d.get(&format!("/dashboard/add-account/{}", url_part(&state))).await;
+        let waiting = d.get(&format!("/dashboard/add-account/{}", state.id)).await;
         assert!(
             waiting.body.contains(code) || waiting.body.contains(connected),
             "{}",
@@ -1092,19 +1119,93 @@ async fn a_failed_exchange_starts_again_and_cancels() {
     assert!(failed.to_lowercase().contains("exchange"), "{failed}");
     assert!(failed.contains("Start again"));
     let restart = d
-        .post(&format!("/dashboard/add-account/{}/restart", url_part(&state)), &[])
+        .post(&format!("/dashboard/add-account/{}/restart", state.id), &[])
         .await;
     assert_eq!(restart.status, 200);
     assert!(restart.body.contains("Start the sign-in again"));
     let fresh = start_login(&d, &[("provider", "codex"), ("method", "signin")]).await;
-    assert_ne!(fresh, state, "a new server session");
+    assert_ne!(fresh.id, state.id, "a new sign-in");
+    assert_ne!(fresh.state, state.state, "a new server session");
     let cancel = d
-        .post(&format!("/dashboard/add-account/{}/cancel", url_part(&fresh)), &[])
+        .post(&format!("/dashboard/add-account/{}/cancel", fresh.id), &[])
         .await;
     assert_eq!(cancel.location(), "../../accounts");
     let accounts = d.get("/dashboard/accounts").await.body;
     assert!(accounts.contains("Sign-in cancelled."), "{accounts}");
-    let gone = d.get(&format!("/dashboard/add-account/{}", url_part(&fresh))).await;
+    let gone = d.get(&format!("/dashboard/add-account/{}", fresh.id)).await;
     assert_eq!(gone.status, 303, "the sign-in is closed");
     assert_eq!(auth_files(&d), before);
+}
+
+// ---- review follow-ups -------------------------------------------------------------------
+
+/// An account named by its file name (spaces, `+`) opens and acts through paths encoded
+/// as path segments, not as form values.
+#[tokio::test]
+async fn accounts_named_by_unusual_file_names_open_and_act() {
+    let d = serve("filenames", "", true, Default::default()).await;
+    d.sign_in().await;
+    let page = d.get("/dashboard/accounts/team%20a%2Bb.json").await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("<h2>team@example.invalid</h2>"), "{}", page.body);
+    let p = d.post("/dashboard/accounts/team%20a%2Bb.json/enable", &[]).await;
+    assert_eq!(p.status, 303);
+    assert_eq!(p.location(), "../../accounts/team%20a%2Bb.json");
+    let saved = std::fs::read_to_string(d.dir.join("auth/team a+b.json")).unwrap();
+    assert!(saved.contains("\"disabled\":false"), "{saved}");
+    // A form-encoded `+` is a literal plus in a path: no such account.
+    let wrong = d.get("/dashboard/accounts/team+a%2Bb.json").await;
+    assert!(!wrong.body.contains("<h2>team@example.invalid</h2>"));
+}
+
+async fn https_sign_in(d: &Dash) -> Page {
+    let headers = [("origin", d.base.as_str()), ("x-forwarded-proto", "https")];
+    d.post_with("/dashboard/sign-in", &[("key", KEY), ("_csrf", "")], &headers)
+        .await
+}
+
+/// The session cookie is `Secure` when TLS ended at a trusted proxy that says so, and
+/// never because an untrusted peer claims it.
+#[tokio::test]
+async fn the_cookie_is_secure_behind_a_trusted_https_proxy() {
+    let trusted = serve(
+        "secure-trusted",
+        "server:\n  trusted-proxies: ['127.0.0.1']\n",
+        true,
+        Default::default(),
+    )
+    .await;
+    let p = https_sign_in(&trusted).await;
+    assert_eq!(p.status, 303);
+    assert!(
+        p.header("set-cookie").ends_with("; Secure"),
+        "{}",
+        p.header("set-cookie")
+    );
+    let untrusted = serve("secure-untrusted", "", true, Default::default()).await;
+    let p = https_sign_in(&untrusted).await;
+    assert_eq!(p.status, 303);
+    assert!(!p.header("set-cookie").contains("Secure"), "{}", p.header("set-cookie"));
+}
+
+/// While template client keys are configured the proxy refuses clients, so the setup
+/// test and the Tools check say so instead of reporting success.
+#[tokio::test]
+async fn template_client_keys_fail_the_setup_and_tools_checks() {
+    let d = serve("template", "", true, Default::default()).await;
+    d.sign_in().await;
+    assert_eq!(
+        d.management_put("config/access/api-keys", "[\"your-api-key-1\"]").await,
+        200
+    );
+    let p = d.post("/dashboard/activity/setup", &[]).await;
+    assert_eq!(p.status, 303);
+    let page = d.get("/dashboard/activity").await.body;
+    assert!(
+        page.contains("refuses clients while access.api-keys holds template values"),
+        "{page}"
+    );
+    assert!(!page.contains("Setup verified"));
+    let tools = d.get("/dashboard/tools").await.body;
+    assert!(tools.contains("Check failed: The proxy refuses clients"), "{tools}");
 }

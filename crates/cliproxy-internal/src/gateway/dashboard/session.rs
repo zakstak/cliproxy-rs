@@ -1,10 +1,11 @@
 //! Dashboard sessions. Signing in checks the management key with the Management API's own
-//! rules ([`crate::gateway::management::Management::authenticate_key`]: availability,
-//! remote policy, secret, lockout). A success creates a random 256-bit session id kept
-//! only in this process's memory, with an idle and an absolute expiry, and a per-session
-//! CSRF token. The cookie is `HttpOnly`, `SameSite=Strict`, `Secure` over TLS, and carries
-//! no `Path`, so browsers scope it to the directory of the sign-in URL: the dashboard,
-//! under whatever prefix a reverse proxy adds. Changing the management key revokes every
+//! rules ([`crate::gateway::management::Management::authenticate_key_against`]:
+//! availability, remote policy, secret, lockout). A success creates a random 256-bit
+//! session id kept only in this process's memory, bound to the key that was checked, with
+//! an idle and an absolute expiry and a per-session CSRF token. The cookie is `HttpOnly`,
+//! `SameSite=Strict`, `Secure` over TLS (here or at a trusted proxy), and carries no
+//! `Path`, so browsers scope it to the directory of the sign-in URL: the dashboard, under
+//! whatever prefix a reverse proxy adds. Changing the management key revokes every
 //! session. Neither the key nor the session id is logged, put in a URL or rendered.
 
 use std::collections::{BTreeMap, HashMap};
@@ -28,7 +29,7 @@ pub(crate) const COOKIE: &str = "cliproxy_dashboard";
 pub(crate) const THEME_COOKIE: &str = "cliproxy_theme";
 
 /// 32 random bytes as hex.
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the operating system provides randomness");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -50,9 +51,14 @@ pub(crate) struct Flash {
     pub bad: bool,
 }
 
-/// A sign-in this session started (`/oauth/auth-url`), until it is closed.
+/// A sign-in this session started (`/oauth/auth-url`), until it is closed. Kept under a
+/// random id of its own: the OAuth `state` lets anyone holding it end the sign-in
+/// through the keyless callback, so it never appears in a dashboard URL, where access
+/// logs would record it.
 #[derive(Clone, Debug)]
 pub(crate) struct Login {
+    /// The server's OAuth session state.
+    pub state: String,
     pub provider: String,
     /// `(file name, auth index)` of the account signed in again.
     pub target: Option<(String, String)>,
@@ -149,9 +155,21 @@ impl Sessions {
         *current = Some(fingerprint);
     }
 
-    /// A new session under `fingerprint`; returns its id for the cookie.
-    pub(crate) fn create(&self, fingerprint: [u8; 32]) -> (String, Arc<Session>) {
-        self.key_is(fingerprint);
+    /// A new session for a key checked against the config whose secret has fingerprint
+    /// `authenticated`; `current` is the secret's fingerprint now. Returns its id for the
+    /// cookie, or `None` when the key changed since the check: a sign-in that raced a
+    /// rotation must not outlive it. The comparison and the insertion hold the lock
+    /// [`Self::key_is`] revokes under, so a rotation lands either before (refused) or
+    /// after (revoked).
+    pub(crate) fn create(&self, authenticated: [u8; 32], current: [u8; 32]) -> Option<(String, Arc<Session>)> {
+        let mut stored = self.fingerprint.lock().unwrap_or_else(PoisonError::into_inner);
+        if stored.is_some_and(|f| f != current) {
+            self.map().clear();
+        }
+        *stored = Some(current);
+        if authenticated != current {
+            return None;
+        }
         let now = Instant::now();
         let id = random_token();
         let session = Arc::new(Session {
@@ -173,7 +191,9 @@ impl Sessions {
             map.remove(&oldest);
         }
         map.insert(digest(&id), session.clone());
-        (id, session)
+        drop(map);
+        drop(stored);
+        Some((id, session))
     }
 
     /// The live session `id` names, touched; an expired one is removed.
@@ -240,18 +260,37 @@ mod tests {
     #[test]
     fn sessions_expire_and_follow_the_key() {
         let sessions = Sessions::default();
-        let (id, s) = sessions.create(key_fingerprint("a"));
+        let a = key_fingerprint("a");
+        let (id, s) = sessions.create(a, a).unwrap();
         assert_eq!(id.len(), 64);
         assert_eq!(s.csrf.len(), 64);
         assert!(sessions.get(&id).is_some());
         assert!(s.csrf_ok(&s.csrf.clone()) && !s.csrf_ok("") && !s.csrf_ok("x"));
         *s.last_seen.lock().unwrap() = Instant::now() - IDLE - Duration::from_secs(1);
         assert!(sessions.get(&id).is_none(), "idle expiry");
-        let (id, _) = sessions.create(key_fingerprint("a"));
+        let (id, _) = sessions.create(a, a).unwrap();
         sessions.key_is(key_fingerprint("a"));
         assert!(sessions.get(&id).is_some(), "the same key keeps sessions");
         sessions.key_is(key_fingerprint("b"));
         assert!(sessions.get(&id).is_none(), "a new key revokes them");
+        assert_eq!(sessions.len(), 0);
+    }
+
+    /// A sign-in whose key check ran against the old key while the key rotated gets no
+    /// session, and does not disturb sessions of the new key.
+    #[test]
+    fn a_sign_in_that_raced_a_key_rotation_gets_no_session() {
+        let sessions = Sessions::default();
+        let (old, new) = (key_fingerprint("old"), key_fingerprint("new"));
+        sessions.key_is(old);
+        sessions.key_is(new);
+        let (fresh, _) = sessions.create(new, new).unwrap();
+        assert!(sessions.create(old, new).is_none(), "checked against the old key");
+        assert!(sessions.get(&fresh).is_some(), "the new key's session stays");
+        // The rotation published while the check ran: the stale check still loses.
+        let sessions = Sessions::default();
+        sessions.key_is(old);
+        assert!(sessions.create(old, new).is_none());
         assert_eq!(sessions.len(), 0);
     }
 

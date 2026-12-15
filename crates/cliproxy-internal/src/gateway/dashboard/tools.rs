@@ -48,7 +48,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     } else {
         host
     };
-    let scheme = if super::secure(req.extensions())
+    let scheme = if super::secure(&state, &req)
         || super::header_str(req.headers(), "x-forwarded-proto").eq_ignore_ascii_case("https")
     {
         "https"

@@ -79,7 +79,7 @@ management router, so it shares its listener, body limits and CORS policy (none)
 | `/dashboard/activity`, `/dashboard/activity/server` | Live requests and request detail; the server log and log files |
 | `/dashboard/usage` | History totals per hour or day, and the twenty ten-minute buckets per account |
 | `/dashboard/accounts`, `/dashboard/accounts/{key}` | Accounts, limits, routing fields, batch actions |
-| `/dashboard/add-account`, `/dashboard/add-account/{state}` | Sign-in flows, API keys and uploads |
+| `/dashboard/add-account`, `/dashboard/add-account/{login}` | Sign-in flows, API keys and uploads |
 | `/dashboard/tools` | Client keys and tool configuration |
 | `/dashboard/settings`, `/dashboard/settings/{section}` | General, provider keys, models, payload rules, config drafts, system |
 | `/dashboard/static/{file}` | `dashboard.css`, `dashboard.js`, `legacy.js`, the font, its licence and the favicon |
