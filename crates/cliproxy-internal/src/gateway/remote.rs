@@ -576,7 +576,9 @@ pub async fn gate(
     let exempt = ["/v0/management", "/v8/management"]
         .iter()
         .any(|base| path == *base || path.strip_prefix(base).is_some_and(|rest| rest.starts_with('/')))
-        || path == "/management.html";
+        || path == "/management.html"
+        || path == "/dashboard"
+        || path.starts_with("/dashboard/");
     if !exempt
         && let Some(remote) = rt.remote_dispatch()
         && !remote.available()

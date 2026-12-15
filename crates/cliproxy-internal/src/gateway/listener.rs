@@ -314,15 +314,15 @@ async fn accept(
                     }
                     return;
                 }
-                return serve_connection(stream, peer, app, false, limit, drain).await;
+                return serve_connection(stream, peer, app, false, false, limit, drain).await;
             };
             let handshake = handshake(&acceptor, stream, peer, deadline);
             let Some(Some(mut tls)) = drain.draining.run_until_draining(handshake).await else {
                 return;
             };
             match tls.ssl().selected_alpn_protocol() {
-                Some(b"h2") => return serve_connection(tls, peer, app, true, limit, drain).await,
-                Some(b"http/1.1") => return serve_connection(tls, peer, app, false, limit, drain).await,
+                Some(b"h2") => return serve_connection(tls, peer, app, true, true, limit, drain).await,
+                Some(b"http/1.1") => return serve_connection(tls, peer, app, false, true, limit, drain).await,
                 _ => {}
             }
             let read = tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls));
@@ -340,7 +340,7 @@ async fn accept(
                 }
                 return;
             }
-            serve_connection(io, peer, app, false, limit, drain).await;
+            serve_connection(io, peer, app, false, true, limit, drain).await;
         };
         drain
             .tasks
@@ -410,6 +410,11 @@ fn go_socket_defaults(stream: &TcpStream) {
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
+/// Marks a request that arrived over TLS on this listener (the dashboard's cookies
+/// carry `Secure` then).
+#[derive(Clone, Copy, Debug)]
+pub struct Tls;
+
 /// The TLS handshake within Go's sniff deadline; failures close the connection.
 async fn handshake(
     acceptor: &SslAcceptor,
@@ -454,6 +459,7 @@ async fn serve_connection<I>(
     peer: SocketAddr,
     app: Router,
     h2: bool,
+    secure: bool,
     head_limit: std::time::Duration,
     drain: Drain,
 ) where
@@ -472,6 +478,9 @@ async fn serve_connection<I>(
             let refused = !h2 && drain.is_draining();
             req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
             req.extensions_mut().insert(drain.clone());
+            if secure {
+                req.extensions_mut().insert(Tls);
+            }
             let mut app = app.clone();
             async move {
                 if refused {
@@ -882,6 +891,7 @@ mod tests {
             peer,
             app,
             false,
+            false,
             HANDSHAKE_DEADLINE,
             drain.clone(),
         ));
@@ -950,6 +960,7 @@ mod tests {
             server,
             peer,
             app,
+            false,
             false,
             HANDSHAKE_DEADLINE,
             drain.clone(),

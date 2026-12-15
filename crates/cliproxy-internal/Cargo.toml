@@ -10,7 +10,7 @@ rust-version.workspace = true
 [features]
 media-relay = ["dep:webrtc", "dep:rtc", "dep:async-trait"]
 pprof = ["dep:pprof", "dep:backtrace"]
-# Local protocol peers and fixtures for integration tests and the login harness.
+# Local protocol peers and fixtures for integration tests.
 test-support = []
 
 [dependencies]
@@ -33,6 +33,7 @@ httpdate = { version = "1" }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = { workspace = true }
+maud = { version = "0.28" }
 memchr = { version = "2" }
 pprof = { version = "0.15", default-features = false, features = ["protobuf-codec"], optional = true }
 rand = { version = "0.9" }
