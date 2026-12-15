@@ -3,6 +3,7 @@
 //! Start with `gateway` for HTTP routes, `runtime` for credential selection and request
 //! lifecycle, `providers` for upstream I/O, and `translation` for format conversion.
 //! Shared data contracts live in `config`, `credential`, `execution` and `format`.
+//! `net` is the rustls HTTP and WebSocket client every upstream exchange uses.
 //! `protocol` owns byte-preserving JSON and request/response rules. `persistence`
 //! defines storage contracts; `storage` and `home` implement the remote integrations.
 
@@ -27,6 +28,7 @@ mod text_tables;
 
 pub mod gateway;
 pub mod home;
+pub mod net;
 pub mod persistence;
 pub mod protocol;
 pub mod providers;
