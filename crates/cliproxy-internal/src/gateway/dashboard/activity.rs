@@ -815,7 +815,7 @@ fn requests_live(
                         }
                     }
                     div.status-line {
-                        span role="status" {
+                        span role="status" data-status tabindex="-1" {
                             @if first_run { (if accounts.is_empty() { "No accounts, so nothing is sent through the proxy." } else { "Finish setup to verify your tool can reach the proxy." }) }
                             @else if !watch.on { (if watch.since > 0 { format!("Stopped watching at {}. Requests finishing now are not captured.", time(if watch.stopped_at > 0 { watch.stopped_at } else { now }, false)) } else { "Not watching.".into() }) }
                             @else if watch.resumed_at > 0 { "Watching again since " (time(watch.resumed_at, false)) "; first started at " (time(watch.since + HOUR, false)) "." }
@@ -886,6 +886,11 @@ fn rate_text(count: i64, watched: i64) -> String {
     }
 }
 
+/// An issue's stable key, from what it is about rather than its place in the list.
+fn issue_key(kind: &str, href: &str) -> String {
+    data::digest_hex(&format!("{kind}\u{0}{href}"))[..12].to_owned()
+}
+
 fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) -> Html {
     let serving = accounts
         .iter()
@@ -910,14 +915,14 @@ fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) 
                 details.issue-box open[issues.len() <= 3] {
                     summary { h2 #issues-title { (plural_s(issues.len() as i64, "issue")) " in the last 15 minutes" } }
                     ul {
-                        @for (n, i) in issues.iter().enumerate() {
+                        @for i in issues {
                             li class=(if i.bad { "bad" } else { "warn" }) {
                                 (dot(if i.bad { "bad" } else { "warn" }))
                                 div.what {
                                     strong { (i.title) }
                                     span.small.muted { (i.detail) " " span.meta { "· " (i.kind) @if i.last > 0 { ", last " (time(i.last, true)) } } }
                                 }
-                                @if let Some((label, href)) = &i.action { a.btn.small #{ "issue-" (n) } href={ (ctx.root) (href) } { (label) } }
+                                @if let Some((label, href)) = &i.action { a.btn.small #{ "issue-" (issue_key(i.kind, href)) } href={ (ctx.root) (href) } { (label) } }
                             }
                         }
                     }
@@ -961,7 +966,7 @@ fn charts_section(
         }
     });
     let output = steps(&|r| (if r.usage_reported { r.output } else { 0 }, 0));
-    let ttft = steps(&|r| (if !r.failed && r.ttft > 0 { r.ttft } else { 0 }, 0));
+    let ttft = step_medians(shown, first, size, ((to - first) / size + 1) as usize);
     let lanes = lanes(accounts, shown, &f.account, to, |r| {
         format!("{}#detail", f.link(&ctx.to("activity"), &[("open", &r.n.to_string())]))
     });
@@ -971,11 +976,36 @@ fn charts_section(
                 (charts::trend("Requests", &num(total.requests), &format!("{}, {} failed", rate_text(total.requests, watched), total.failed), &requests, "bad"))
                 (charts::trend("Input tokens", &(if total.reported > 0 { compact(total.input) } else { "—".into() }), &(if total.reported > 0 { format!("{} read from cache", percent(total.cached, total.input)) } else { "no reported usage".into() }), &input, "light"))
                 (charts::trend("Output tokens", &(if total.reported > 0 { compact(total.output) } else { "—".into() }), &(if total.reasoning > 0 { format!("{} reasoning", compact(total.reasoning)) } else { "no reasoning tokens".into() }), &output, "light"))
-                (charts::trend("Time to first token", &total.ttft.map_or("—".into(), duration), &(if total.ttft.is_some() { format!("median; slowest {}", duration(total.slowest)) } else { "no successful timing".into() }), &ttft, "light"))
+                (charts::medians("Time to first token, median", &total.ttft.map_or("—".into(), duration), &(if total.ttft.is_some() { format!("median per step; slowest {}; a gap has no timing", duration(total.slowest)) } else { "no successful timing".into() }), &ttft))
             }
             @if !lanes.is_empty() { (charts::timeline(&lanes, from, to)) }
         }
     }
+}
+
+/// The median time to first token of the successful requests in each step; `None` for a
+/// step without one. Durations are never summed.
+fn step_medians(shown: &[&Req], first: i64, size: i64, n: usize) -> Vec<Option<i64>> {
+    let mut steps: Vec<Vec<i64>> = vec![Vec::new(); n];
+    for r in shown.iter().filter(|r| !r.failed && r.ttft > 0) {
+        if let Some(s) = usize::try_from((r.ended() - first) / size)
+            .ok()
+            .and_then(|i| steps.get_mut(i))
+        {
+            s.push(r.ttft);
+        }
+    }
+    steps
+        .into_iter()
+        .map(|mut v| {
+            v.sort_unstable();
+            match v.len() {
+                0 => None,
+                n if n % 2 == 1 => Some(v[n / 2]),
+                n => Some((v[n / 2 - 1] + v[n / 2]) / 2),
+            }
+        })
+        .collect()
 }
 
 /// The timeline's lanes: one per account that can take requests, in the server's
@@ -1122,7 +1152,7 @@ pub(crate) fn detail_panel(close: &str, label: &str, head: Html, body: Html) -> 
 fn log_body(l: &LogLine) -> Html {
     html! {
         @if let Some(a) = &l.access {
-            span.msg { span class={ "code-status" (if a.status >= 400 { " bad" } else { "" }) } { (a.status) } " " (a.method) " " (a.path) "  " span.faint { (a.duration) } }
+            span.msg { span class={ "code-status" (if a.status >= 400 { " bad" } else { "" }) } { (a.status) } " " (a.method) " " (a.path) "  " span.faint { (fmt::go_duration(&a.duration)) } }
         } @else {
             span.msg { (l.message) }
         }
@@ -1239,7 +1269,8 @@ fn log_time(l: &LogLine) -> String {
 }
 
 pub(crate) fn copy_button(target: &str, label: &str) -> Html {
-    html! { button.btn.small type="button" data-copy=(target) hidden { (label) } }
+    // A stable id, so focus on it survives a refresh of its region.
+    html! { button.btn.small #{ "copy-" (target.trim_start_matches('#')) } type="button" data-copy=(target) hidden { (label) } }
 }
 
 /// The full request log for one request ID: read only when asked for (it holds prompts).
@@ -1446,7 +1477,7 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                             }
                         }
                     } @else {
-                        div.scroll.loglines role="log" aria-label="Server log, newest first" tabindex="0" {
+                        div.scroll.loglines #log-lines role="log" aria-label="Server log, newest first" tabindex="0" {
                             @for (i, l) in shown.iter().enumerate() {
                                 @if i > 0 && !l.timestamp.is_empty() && !shown[i - 1].timestamp.is_empty() && l.timestamp.get(..10) != shown[i - 1].timestamp.get(..10) {
                                     div.logday { (l.timestamp.get(..10).unwrap_or_default()) }
@@ -1458,7 +1489,7 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                         }
                     }
                     div.status-line {
-                        span role="status" { "Newest first. New lines join as the server writes them." }
+                        span role="status" data-status tabindex="-1" { "Newest first. New lines join as the server writes them." }
                         @if log.state == LogState::Ok { span.wide-only { (num(shown.len() as i64)) " of " (num(log.lines.len() as i64)) " loaded lines; this session keeps the newest " (num(KEEP as i64)) } }
                     }
                 }
@@ -1520,11 +1551,7 @@ fn line_detail(ctx: &Ctx, l: &LogLine, log: &LogBuffer, watch: &Watch, accounts:
         @if let Some(a) = &l.access {
             section { dl.facts {
                 dt { "Status" } dd { span class={ "code-status" (if a.status >= 400 { " bad" } else { "" }) } { (a.status) } }
-                dt { "Server handled in" } dd { (match fmt::go_duration_ms(&a.duration) {
-                    Some(ms) if ms > 0.0 && ms < 1.0 => "under 1 ms".to_string(),
-                    Some(ms) => fmt::duration(ms.round() as i64),
-                    None => a.duration.clone(),
-                }) }
+                dt { "Server handled in" } dd { (fmt::go_duration(&a.duration)) }
                 dt { "Request" } dd.mono { (a.method) " " (a.path) }
                 dt { "From" } dd.mono { (a.client) }
             } }
@@ -1675,6 +1702,26 @@ mod tests {
         let marks: Vec<(&str, usize)> = lanes.iter().map(|l| (l.key.as_str(), l.marks.len())).collect();
         assert_eq!(marks, [("a1", 1), ("b2", 2), ("gone", 1)]);
         assert_eq!(lanes[0].name, lanes[1].name, "the same display name");
+    }
+
+    /// W8: each step shows the median first-token time of its successful requests, and
+    /// a step without one stays empty rather than zero.
+    #[test]
+    fn first_token_steps_are_medians_not_sums() {
+        let row = |id: i64, at: i64, ttft: i64, status: i64| {
+            model::parse_history_row(&serde_json::json!({"id": id, "at": at, "latency_ms": 0, "ttft_ms": ttft, "status": status, "failed": status >= 400}))
+                .unwrap()
+        };
+        let rs = [
+            row(1, 10, 100, 200),
+            row(2, 20, 300, 200),
+            row(3, 30, 900, 200),
+            row(4, 40, 5_000, 529),
+            row(5, 250, 40, 200),
+            row(6, 260, 60, 200),
+        ];
+        let shown: Vec<&Req> = rs.iter().collect();
+        assert_eq!(step_medians(&shown, 0, 100, 4), [Some(300), None, Some(50), None]);
     }
 
     #[test]

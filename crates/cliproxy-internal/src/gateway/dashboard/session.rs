@@ -92,6 +92,8 @@ pub(crate) struct Editor {
     pub draft: Draft,
     pub phase: Phase,
     pub invalid: String,
+    /// Text a stale tab sent after the draft had changed: shown back, never saved.
+    pub recovered: Option<String>,
 }
 
 /// Everything a session keeps besides its secrets. Short critical sections only: never
@@ -113,6 +115,8 @@ pub(crate) struct SessionState {
     /// First-run setup was shown in this session (no accounts were configured), so it
     /// stays until verified or skipped.
     pub setup_started: bool,
+    /// Usage's last good period totals, kept through a passing history error.
+    pub usage: Option<super::usage::UsageRead>,
 }
 
 pub(crate) struct Session {

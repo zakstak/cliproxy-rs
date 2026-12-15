@@ -140,6 +140,16 @@ pub(crate) fn elapsed(ms: i64) -> String {
     }
 }
 
+/// A Go duration from the access log in the dashboard's words ("2 ms", "1.25 s"); the
+/// text as it is when it does not parse.
+pub(crate) fn go_duration(text: &str) -> String {
+    match go_duration_ms(text) {
+        Some(ms) if ms > 0.0 && ms < 1.0 => "under 1 ms".into(),
+        Some(ms) => duration(ms.round() as i64),
+        None => text.to_owned(),
+    }
+}
+
 /// A Go duration as the access log prints it (`512µs`, `6ms`, `1.25s`, `2m3s`), in
 /// milliseconds; `None` when it does not parse.
 pub(crate) fn go_duration_ms(text: &str) -> Option<f64> {
@@ -240,6 +250,9 @@ mod tests {
         assert_eq!(go_duration_ms("512µs"), Some(0.512));
         assert_eq!(go_duration_ms("0s"), Some(0.0));
         assert_eq!(go_duration_ms("fast"), None);
+        assert_eq!(go_duration("2.1ms"), "2 ms");
+        assert_eq!(go_duration("512µs"), "under 1 ms");
+        assert_eq!(go_duration("fast"), "fast");
         assert_eq!(mask("short"), "••••");
         assert_eq!(nice_max(37), 50);
         assert_eq!(plural_s(1, "request"), "1 request");

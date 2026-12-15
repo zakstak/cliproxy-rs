@@ -1973,7 +1973,7 @@ form.card.pad,
 .lim-under {
   display: none;
 }
-@container (max-width: 600px) {
+@container (max-width: 860px) {
   .acct-table .lim-under {
     display: block;
   }
@@ -1998,5 +1998,36 @@ form.card.pad,
   .timeline {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 2px;
+  }
+}
+
+/* ---- Round 4 -------------------------------------------------------------------- */
+
+/* A linked target clears the sticky header; a confirmation's question stays in view
+   above its Keep control; a detail's sticky header does the same inside the panel. */
+html {
+  scroll-padding-top: calc(var(--top) + 12px);
+}
+#keep {
+  scroll-margin-top: 30vh;
+}
+.panel {
+  scroll-padding-top: 88px;
+}
+
+/* A key's remove confirmation takes the row below the key, not a sliver beside it. */
+.remove-confirm {
+  flex-basis: 100%;
+}
+
+/* The row a detail returns to. */
+tbody tr:has(:target) {
+  background: var(--sunk);
+}
+
+/* Touch widths: the Finished link sits at the top of its cell, level with the model. */
+@media (max-width: 860px), (pointer: coarse) {
+  .requests td:first-child {
+    vertical-align: top;
   }
 }
