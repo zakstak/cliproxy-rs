@@ -191,22 +191,28 @@ async fn an_existing_pkcs8_key_is_reused_and_non_rsa_keys_are_refused() {
     let dir = TempDir::new("pkcs8");
     let paths = dir.paths();
     std::fs::create_dir_all(&paths.dir).unwrap();
-    let rsa = btls::rsa::Rsa::generate(2048).unwrap();
-    let key = btls::pkey::PKey::from_rsa(rsa).unwrap();
-    std::fs::write(&paths.client_key, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
+    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+    let pem = key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+    std::fs::write(&paths.client_key, pem.as_bytes()).unwrap();
     config_from_jwt_in(&jwt(&colon_fingerprint(&ca_pem), home.addr.port()), &paths)
         .await
         .unwrap();
-    let cert = btls::x509::X509::from_pem(&std::fs::read(&paths.client_cert).unwrap()).unwrap();
-    assert!(cert.public_key().unwrap().public_eq(&key));
+    let cert = crate::net::tls::pem_certificates(&std::fs::read(&paths.client_cert).unwrap()).unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(&cert[0]).unwrap();
+    let public = key.to_public_key().to_public_key_der().unwrap();
+    assert_eq!(
+        cert.public_key().raw,
+        public.as_bytes(),
+        "the issued certificate holds the reused key"
+    );
     assert_eq!(mode(&paths.client_key), 0o600);
 
     let ec_dir = TempDir::new("ec");
     let ec_paths = ec_dir.paths();
     std::fs::create_dir_all(&ec_paths.dir).unwrap();
-    let group = btls::ec::EcGroup::from_curve_name(btls::nid::Nid::X9_62_PRIME256V1).unwrap();
-    let ec = btls::pkey::PKey::from_ec_key(btls::ec::EcKey::generate(&group).unwrap()).unwrap();
-    std::fs::write(&ec_paths.client_key, ec.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    let ec = rcgen::KeyPair::generate().unwrap();
+    std::fs::write(&ec_paths.client_key, ec.serialize_pem()).unwrap();
     let error = config_from_jwt_in(&jwt("ab", home.addr.port()), &ec_paths)
         .await
         .unwrap_err();

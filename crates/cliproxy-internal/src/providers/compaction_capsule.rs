@@ -7,7 +7,7 @@
 //! unpadded URL-safe base64 of nonce, ciphertext and tag.
 
 use crate::protocol::json as gj;
-use btls::symm::{Cipher, decrypt_aead, encrypt_aead};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "cpa-ag-compact-v1:";
@@ -137,8 +137,9 @@ pub(crate) fn summary_payload(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn key() -> [u8; 32] {
-    Sha256::digest(KEY_SECRET).into()
+fn key() -> LessSafeKey {
+    let key: [u8; 32] = Sha256::digest(KEY_SECRET).into();
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).expect("a 32-byte AES-256 key"))
 }
 
 /// `SealAntigravityCompaction`.
@@ -150,10 +151,17 @@ pub(crate) fn seal(summary: &str, model: &str) -> Result<String, String> {
     plaintext.extend_from_slice(format!(",\"created_at\":{}}}", chrono::Utc::now().timestamp()).as_bytes());
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|e| format!("generate nonce: {e}"))?;
-    let mut tag = [0u8; TAG_LEN];
-    let ciphertext = encrypt_aead(Cipher::aes_256_gcm(), &key(), Some(&nonce), &[], &plaintext, &mut tag)
+    // nonce || ciphertext || tag, as Go's `gcm.Seal(nonce, nonce, plaintext, nil)`.
+    let mut sealed = nonce.to_vec();
+    sealed.extend_from_slice(&plaintext);
+    let tag = key()
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            &mut sealed[NONCE_LEN..],
+        )
         .map_err(|e| format!("create gcm: {e}"))?;
-    let sealed = [&nonce[..], &ciphertext, &tag].concat();
+    sealed.extend_from_slice(tag.as_ref());
     use base64::Engine;
     Ok(format!(
         "{PREFIX}{}",
@@ -172,15 +180,17 @@ pub(crate) fn unseal(capsule: &str) -> Result<String, String> {
         return Err("compaction capsule ciphertext too short".into());
     }
     let (nonce, rest) = sealed.split_at(NONCE_LEN);
-    let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
-    let plaintext = decrypt_aead(Cipher::aes_256_gcm(), &key(), Some(nonce), &[], ciphertext, tag)
+    let nonce = Nonce::try_assume_unique_for_key(nonce).expect("a 12-byte nonce");
+    let mut opened = rest.to_vec();
+    let plaintext: &[u8] = key()
+        .open_in_place(nonce, Aad::empty(), &mut opened)
         .map_err(|_| "invalid or corrupted compaction capsule: cipher: message authentication failed".to_owned())?;
     // ponytail: json.Unmarshal's error text for a forged capsule (one that decrypts but
     // is not the capsule JSON) is not reproduced; Go and Rust capsules always parse.
-    if !gj::std_valid(&plaintext) || !gj::parse(&plaintext).is_object() {
+    if !gj::std_valid(plaintext) || !gj::parse(plaintext).is_object() {
         return Err("unmarshal compaction capsule: invalid capsule data".into());
     }
-    Ok(gj::get(&plaintext, "summary").str().into_owned())
+    Ok(gj::get(plaintext, "summary").str().into_owned())
 }
 
 /// `ExpandAntigravityCompactionCapsules`: each compaction item becomes a developer

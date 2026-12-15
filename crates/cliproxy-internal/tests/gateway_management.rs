@@ -2687,42 +2687,18 @@ async fn latest_version_uses_configured_and_environment_proxies() {
 /// CONNECT proxy. Disabling certificate checks would turn this response into a 200.
 #[tokio::test]
 async fn latest_version_keeps_tls_verification_through_proxy() {
-    use btls::asn1::Asn1Time;
-    use btls::bn::BigNum;
-    use btls::ec::{EcGroup, EcKey};
-    use btls::hash::MessageDigest;
-    use btls::nid::Nid;
-    use btls::pkey::PKey;
-    use btls::ssl::{SslAcceptor, SslMethod};
-    use btls::x509::extension::SubjectAlternativeName;
-    use btls::x509::{X509, X509NameBuilder};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let key =
-        PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap()).unwrap();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "127.0.0.1").unwrap();
-    let name = name.build();
-    let mut cert = X509::builder().unwrap();
-    cert.set_version(2).unwrap();
-    cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+    let (cert, key) = cliproxy_internal::net::tls::testing::self_signed(&["127.0.0.1"]);
+    let tls = rustls::ServerConfig::builder_with_provider(cliproxy_internal::net::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            cliproxy_internal::net::tls::pem_certificates(cert.as_bytes()).unwrap(),
+            cliproxy_internal::net::tls::pem_private_key(key.as_bytes()).unwrap(),
+        )
         .unwrap();
-    cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
-    cert.append_extension(
-        &SubjectAlternativeName::new()
-            .ip("127.0.0.1")
-            .build(&cert.x509v3_context(None, None))
-            .unwrap(),
-    )
-    .unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-    let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    tls.set_certificate(&cert.build()).unwrap();
-    tls.set_private_key(&key).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = listener.local_addr().unwrap();
     let tls_server = tokio::spawn(cliproxy_internal::gateway::listener::serve(
@@ -2736,7 +2712,7 @@ async fn latest_version_keeps_tls_verification_through_proxy() {
                 )],
             )
         }),
-        Some(Arc::new(tls.build())),
+        Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))),
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();

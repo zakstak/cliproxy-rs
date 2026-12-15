@@ -9,8 +9,8 @@
 
 use std::net::SocketAddr;
 
-use btls::ssl::{SslConnector, SslMethod, SslVersion};
-use btls::x509::verify::X509CheckFlags;
+use std::sync::Arc;
+
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,7 +31,7 @@ type User = (Vec<u8>, Option<Vec<u8>>);
 enum Kind {
     Socks5,
     /// `CONNECT`, over TLS to the proxy for `https`.
-    Connect(Option<SslConnector>),
+    Connect(Option<tokio_rustls::TlsConnector>),
 }
 
 /// The dialer for one `http`, `https`, `socks5` or `socks5h` proxy.
@@ -58,12 +58,7 @@ pub(super) fn build(raw: &str) -> Result<Option<ProxyDialer>, String> {
     let (kind, default_port) = match url.scheme.as_str() {
         "socks5" | "socks5h" => (Kind::Socks5, "1080"),
         "http" => (Kind::Connect(None), "80"),
-        "https" => (
-            Kind::Connect(Some(
-                connector().map_err(|e| format!("HTTPS proxy TLS setup failed: {e}"))?,
-            )),
-            "443",
-        ),
+        "https" => (Kind::Connect(Some(connector(crate::net::tls::system_roots()))), "443"),
         other => return Err(format!("unsupported proxy scheme: {other}")),
     };
     Ok(Some(ProxyDialer {
@@ -113,12 +108,11 @@ impl ProxyDialer {
 
     /// Trusts `root` besides the system roots (tests serve a self-signed proxy).
     #[cfg(test)]
-    pub fn trusting(mut self, root: btls::x509::X509) -> Self {
+    pub fn trusting(mut self, root: rustls::pki_types::CertificateDer<'static>) -> Self {
         if let Kind::Connect(Some(_)) = self.kind {
-            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            builder.cert_store_mut().add_cert(root).unwrap();
-            builder.set_alpn_protos(b"\x08http/1.1").unwrap();
-            self.kind = Kind::Connect(Some(builder.build()));
+            let mut roots = (*crate::net::tls::system_roots()).clone();
+            roots.add(root).unwrap();
+            self.kind = Kind::Connect(Some(connector(Arc::new(roots))));
         }
         self
     }
@@ -467,31 +461,21 @@ fn socks_reply(code: u8) -> String {
     }
 }
 
-/// The client TLS settings Go's `httpConnectDialer` uses for an `https` proxy: system
-/// roots, TLS 1.2 or later, ALPN http/1.1.
-fn connector() -> Result<SslConnector, btls::error::ErrorStack> {
-    let mut builder = SslConnector::builder(SslMethod::tls())?;
-    builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    builder.set_alpn_protos(b"\x08http/1.1")?;
-    Ok(builder.build())
+/// The client TLS settings Go's `httpConnectDialer` uses for an `https` proxy: `roots`
+/// (the system's), TLS 1.2 or later, ALPN http/1.1.
+fn connector(roots: Arc<rustls::RootCertStore>) -> tokio_rustls::TlsConnector {
+    tokio_rustls::TlsConnector::from(Arc::new(crate::net::tls::client_config(roots, &[b"http/1.1"])))
 }
 
 async fn handshake(
-    connector: &SslConnector,
+    connector: &tokio_rustls::TlsConnector,
     host: &str,
     tcp: TcpStream,
-) -> Result<tokio_btls::SslStream<TcpStream>, String> {
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let fail = |e: &dyn std::fmt::Display| format!("HTTPS proxy TLS handshake failed: {e}");
-    let mut ssl = connector
-        .configure()
-        .and_then(|c| c.into_ssl(host))
-        .map_err(|e| fail(&e))?;
-    // Go matches names against SANs only (BoringSSL would also try the subject CN).
-    ssl.param_mut()
-        .set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS | X509CheckFlags::NEVER_CHECK_SUBJECT);
-    let mut stream = tokio_btls::SslStream::new(ssl, tcp).map_err(|e| fail(&e))?;
-    std::pin::Pin::new(&mut stream).connect().await.map_err(|e| fail(&e))?;
-    Ok(stream)
+    // Go matches names against SANs only, as webpki does (never the subject CN).
+    let name = crate::net::tls::server_name(host).map_err(|e| fail(&e))?;
+    connector.connect(name, tcp).await.map_err(|e| fail(&e))
 }
 
 /// `httpConnectDialer.DialContext` after the proxy connection is up: the request as Go's

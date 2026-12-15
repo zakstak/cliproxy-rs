@@ -507,57 +507,18 @@ async fn proxy_dialers_obey_socks5_and_connect_contracts() {
 /// An `https` proxy: TLS to the proxy (verified, ALPN http/1.1), then `CONNECT` inside.
 #[tokio::test]
 async fn https_proxy_wraps_connect_in_tls() {
-    use btls::asn1::Asn1Time;
-    use btls::bn::BigNum;
-    use btls::ec::{EcGroup, EcKey};
-    use btls::hash::MessageDigest;
-    use btls::nid::Nid;
-    use btls::pkey::PKey;
-    use btls::ssl::{AlpnError, SslAcceptor, SslMethod};
-    use btls::x509::extension::SubjectAlternativeName;
-    use btls::x509::{X509, X509NameBuilder};
-
-    let key =
-        PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap()).unwrap();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "proxy.test").unwrap();
-    let name = name.build();
-    let mut cert = X509::builder().unwrap();
-    cert.set_version(2).unwrap();
-    cert.set_serial_number(&BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap())
-        .unwrap();
-    cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
-    let san = SubjectAlternativeName::new()
-        .ip("127.0.0.1")
-        .build(&cert.x509v3_context(None, None))
-        .unwrap();
-    cert.append_extension(&san).unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-    let cert = cert.build();
-
-    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    acceptor.set_private_key(&key).unwrap();
-    acceptor.set_certificate(&cert).unwrap();
+    let tls = crate::net::tls::testing::Server::new(&["127.0.0.1".to_owned()], &[b"http/1.1"]);
+    let cert = tls.issued().ca_der.clone();
     let (alpn_tx, mut alpn_rx) = mpsc::unbounded_channel();
-    acceptor.set_alpn_select_callback(move |_, offered| {
-        let _ = alpn_tx.send(offered.to_vec());
-        btls::ssl::select_next_proto(b"\x08http/1.1", offered).ok_or(AlpnError::NOACK)
-    });
-    let acceptor = acceptor.build();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(async move {
         // The first client does not trust the certificate and aborts its handshake.
         let mut tls = loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
-            let mut tls = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-            if std::pin::Pin::new(&mut tls).accept().await.is_ok() {
-                break tls;
+            if let Ok(accepted) = tls.accept(tcp).await {
+                let _ = alpn_tx.send(accepted.offered.clone().unwrap_or_default());
+                break accepted.stream;
             }
         };
         let mut request = Vec::new();
@@ -602,7 +563,7 @@ async fn https_proxy_wraps_connect_in_tls() {
     while let Ok(alpn) = alpn_rx.try_recv() {
         offered = Some(alpn);
     }
-    assert_eq!(offered.as_deref(), Some(&b"\x08http/1.1"[..]));
+    assert_eq!(offered, Some(vec![b"http/1.1".to_vec()]));
 }
 
 #[tokio::test]

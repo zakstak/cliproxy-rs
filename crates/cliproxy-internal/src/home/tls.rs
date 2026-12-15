@@ -3,9 +3,8 @@
 
 use std::time::Duration;
 
-use btls::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode, SslVersion};
-use btls::x509::X509;
-use btls::x509::verify::X509CheckFlags;
+use std::sync::Arc;
+
 use tokio::net::TcpStream;
 
 use crate::home::config::HomeTlsConfig;
@@ -13,9 +12,8 @@ use crate::home::error::{Error, Result};
 use crate::home::resp::Conn;
 
 struct Tls {
-    connector: SslConnector,
+    connector: tokio_rustls::TlsConnector,
     server_name: String,
-    verify: bool,
 }
 
 /// Everything needed to open a connection to one Home address.
@@ -44,7 +42,6 @@ impl Dialer {
                     "" => server_name.trim().to_owned(),
                     explicit => explicit.to_owned(),
                 },
-                verify: !cfg.insecure_skip_verify,
             }),
         })
     }
@@ -80,21 +77,13 @@ impl Dialer {
         let Some(tls) = &self.tls else {
             return Ok(Conn::new(Box::new(tcp)));
         };
-        let mut ssl = tls
+        // Go matches names against SANs only, as webpki does: never the subject CN, and
+        // no partial wildcards.
+        let name =
+            crate::net::tls::server_name(&tls.server_name).map_err(|e| Error::Transport(format!("home tls: {e}")))?;
+        let stream = tls
             .connector
-            .configure()
-            .and_then(|c| c.verify_hostname(tls.verify).into_ssl(&tls.server_name))
-            .map_err(|e| Error::Transport(format!("home tls: {e}")))?;
-        if tls.verify {
-            // Go matches names against SANs only; BoringSSL would fall back to the
-            // subject CN. Set after `into_ssl`, which overwrites the flags.
-            ssl.param_mut()
-                .set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS | X509CheckFlags::NEVER_CHECK_SUBJECT);
-        }
-        let mut stream =
-            tokio_btls::SslStream::new(ssl, tcp).map_err(|e| Error::Transport(format!("home tls: {e}")))?;
-        std::pin::Pin::new(&mut stream)
-            .connect()
+            .connect(name, tcp)
             .await
             .map_err(|e| Error::Transport(format!("home tls handshake: {e}")))?;
         Ok(Conn::new(Box::new(stream)))
@@ -110,44 +99,55 @@ pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Go `newHomeTLSConfig`; `None` when TLS is off.
-fn connector(cfg: &HomeTlsConfig) -> Result<Option<SslConnector>> {
+/// Go `newHomeTLSConfig`; `None` when TLS is off. TLS 1.2 or later, the system roots
+/// plus `ca-cert`, and the client certificate when one is set.
+fn connector(cfg: &HomeTlsConfig) -> Result<Option<tokio_rustls::TlsConnector>> {
     if !cfg.enable {
         return Ok(None);
     }
-    let tls_error = |e: btls::error::ErrorStack| Error::Other(format!("home tls: {e}"));
-    // `builder` loads the system roots, like Go's SystemCertPool.
-    let mut builder = SslConnector::builder(SslMethod::tls()).map_err(tls_error)?;
-    builder
-        .set_min_proto_version(Some(SslVersion::TLS1_2))
-        .map_err(tls_error)?;
-    if cfg.insecure_skip_verify {
-        builder.set_verify(SslVerifyMode::NONE);
+    let tls_error = |e: rustls::Error| Error::Other(format!("home tls: {e}"));
+    // Go's SystemCertPool, then the configured CA.
+    let mut roots = (*crate::net::tls::system_roots()).clone();
+    if let Some(ca) = &cfg.ca_cert {
+        let pem = std::fs::read(ca).map_err(|e| Error::Other(format!("home tls: read ca-cert: {e}")))?;
+        let certs = crate::net::tls::pem_certificates(&pem).unwrap_or_default();
+        if certs.is_empty() {
+            return Err(Error::Other("home tls: ca-cert contains no PEM certificates".into()));
+        }
+        for cert in certs {
+            roots.add(cert).map_err(tls_error)?;
+        }
     }
-    match (&cfg.client_cert, &cfg.client_key) {
-        (None, None) => {}
+    let builder = rustls::ClientConfig::builder_with_provider(crate::net::tls::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(tls_error)?;
+    let builder = if cfg.insecure_skip_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(crate::net::tls::AcceptAnyCertificate::new())
+    } else {
+        builder.with_root_certificates(roots)
+    };
+    let config = match (&cfg.client_cert, &cfg.client_key) {
+        (None, None) => builder.with_no_client_auth(),
         (Some(cert), Some(key)) => {
-            let load = |e: btls::error::ErrorStack| Error::Other(format!("home tls: load client certificate: {e}"));
-            builder.set_certificate_chain_file(cert).map_err(load)?;
-            builder.set_private_key_file(key, SslFiletype::PEM).map_err(load)?;
-            builder.check_private_key().map_err(load)?;
+            let load = |e: &dyn std::fmt::Display| Error::Other(format!("home tls: load client certificate: {e}"));
+            let chain = std::fs::read(cert)
+                .map_err(|e| load(&e))
+                .and_then(|pem| crate::net::tls::pem_certificates(&pem).map_err(|e| load(&e)))?;
+            if chain.is_empty() {
+                return Err(load(&"no certificate"));
+            }
+            let key = std::fs::read(key)
+                .map_err(|e| load(&e))
+                .and_then(|pem| crate::net::tls::pem_private_key(&pem).map_err(|e| load(&e)))?;
+            builder.with_client_auth_cert(chain, key).map_err(|e| load(&e))?
         }
         _ => {
             return Err(Error::Other(
                 "home tls: client certificate and key must be set together".into(),
             ));
         }
-    }
-    if let Some(ca) = &cfg.ca_cert {
-        let pem = std::fs::read(ca).map_err(|e| Error::Other(format!("home tls: read ca-cert: {e}")))?;
-        let certs = X509::stack_from_pem(&pem).unwrap_or_default();
-        if certs.is_empty() {
-            return Err(Error::Other("home tls: ca-cert contains no PEM certificates".into()));
-        }
-        let store = builder.cert_store_mut();
-        for cert in certs {
-            store.add_cert(cert).map_err(tls_error)?;
-        }
-    }
-    Ok(Some(builder.build()))
+    };
+    Ok(Some(tokio_rustls::TlsConnector::from(Arc::new(config))))
 }

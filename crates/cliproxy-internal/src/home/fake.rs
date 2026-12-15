@@ -11,14 +11,9 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use btls::asn1::Asn1Time;
-use btls::bn::BigNum;
-use btls::hash::MessageDigest;
-use btls::pkey::{PKey, Private};
-use btls::rsa::Rsa;
-use btls::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
-use btls::x509::extension::{BasicConstraints, SubjectAlternativeName};
-use btls::x509::{X509, X509NameBuilder, X509Req};
+use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, SanType};
+use rustls::pki_types::CertificateDer;
+use tokio_rustls::TlsAcceptor;
 
 use crate::home::client::Client;
 use crate::home::config::HomeConfig;
@@ -87,14 +82,14 @@ impl FakeHome {
 
     /// An mTLS fake: clients must present a certificate issued by `acceptor`'s CA.
     pub async fn start_tls(
-        acceptor: SslAcceptor,
+        acceptor: TlsAcceptor,
         handler: impl Fn(&[String]) -> Reply + Send + Sync + 'static,
     ) -> Self {
         Self::start_with(Some(acceptor), handler).await
     }
 
     async fn start_with(
-        tls: Option<SslAcceptor>,
+        tls: Option<TlsAcceptor>,
         handler: impl Fn(&[String]) -> Reply + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake home");
@@ -118,15 +113,9 @@ impl FakeHome {
                         let io: Box<dyn resp::Io> = match tls {
                             None => Box::new(socket),
                             Some(acceptor) => {
-                                let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else {
+                                let Ok(stream) = acceptor.accept(socket).await else {
                                     return;
                                 };
-                                let Ok(mut stream) = tokio_btls::SslStream::new(ssl, socket) else {
-                                    return;
-                                };
-                                if std::pin::Pin::new(&mut stream).accept().await.is_err() {
-                                    return;
-                                }
                                 Box::new(stream)
                             }
                         };
@@ -237,121 +226,120 @@ enum San<'a> {
     Dns(&'a str),
 }
 
-/// A throwaway CA with a `127.0.0.1` server certificate.
+/// A certificate as PEM.
+fn pem(der: &CertificateDer<'_>) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).expect("base64"));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// A throwaway CA with a `127.0.0.1` server certificate. Keys are ECDSA P-256; the
+/// client key Home enrolls stays RSA.
 pub struct Pki {
-    pub ca: X509,
-    ca_key: PKey<Private>,
-    server: X509,
-    server_key: PKey<Private>,
+    ca: CertificateDer<'static>,
+    issuer: Issuer<'static, KeyPair>,
+    server: CertificateDer<'static>,
+    server_key: KeyPair,
 }
 
-fn key() -> PKey<Private> {
-    PKey::from_rsa(Rsa::generate(2048).expect("rsa")).expect("pkey")
-}
-
-fn name(cn: &str) -> btls::x509::X509Name {
-    let mut name = X509NameBuilder::new().expect("name");
-    name.append_entry_by_text("CN", cn).expect("cn");
-    name.build()
+fn name(cn: &str) -> DistinguishedName {
+    let mut name = DistinguishedName::new();
+    name.push(DnType::CommonName, cn);
+    name
 }
 
 impl Pki {
     pub fn new(ca_name: &str) -> Self {
-        let ca_key = key();
-        let mut ca = X509::builder().expect("x509");
-        ca.set_version(2).unwrap();
-        ca.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        ca.set_subject_name(&name(ca_name)).unwrap();
-        ca.set_issuer_name(&name(ca_name)).unwrap();
-        ca.set_pubkey(&ca_key).unwrap();
-        ca.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-        ca.set_not_after(&Asn1Time::days_from_now(30).unwrap()).unwrap();
-        ca.append_extension(&BasicConstraints::new().critical().ca().build().unwrap())
-            .unwrap();
-        ca.sign(&ca_key, MessageDigest::sha256()).unwrap();
-        let ca = ca.build();
-        let server_key = key();
-        let server = Self::issue(&ca, &ca_key, &name("home"), &server_key, 2, San::Ip("127.0.0.1"));
+        let ca_key = KeyPair::generate().expect("CA key");
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        params.distinguished_name = name(ca_name);
+        params.serial_number = Some(1.into());
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&ca_key).expect("CA certificate").der().clone();
+        let issuer = Issuer::new(params, ca_key);
+        let server_key = KeyPair::generate().expect("server key");
+        let server = Self::issue(&issuer, name("home"), &server_key, 2, San::Ip("127.0.0.1"));
         Self {
             ca,
-            ca_key,
+            issuer,
             server,
             server_key,
         }
     }
 
-    fn issue<T: btls::pkey::HasPublic>(
-        ca: &X509,
-        ca_key: &PKey<Private>,
-        subject: &btls::x509::X509NameRef,
-        public: &PKey<T>,
-        serial: u32,
+    fn issue(
+        issuer: &Issuer<'static, KeyPair>,
+        subject: DistinguishedName,
+        public: &impl rcgen::PublicKeyData,
+        serial: u64,
         san: San,
-    ) -> X509 {
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        cert.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(subject).unwrap();
-        cert.set_issuer_name(ca.subject_name()).unwrap();
-        cert.set_pubkey(public).unwrap();
-        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-        cert.set_not_after(&Asn1Time::days_from_now(30).unwrap()).unwrap();
-        let mut names = SubjectAlternativeName::new();
-        let names = match san {
-            San::None => None,
-            San::Ip(ip) => Some(names.ip(ip)),
-            San::Dns(dns) => Some(names.dns(dns)),
+    ) -> CertificateDer<'static> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = subject;
+        params.serial_number = Some(serial.into());
+        params.subject_alt_names = match san {
+            San::None => Vec::new(),
+            San::Ip(ip) => vec![SanType::IpAddress(ip.parse().unwrap())],
+            San::Dns(dns) => vec![SanType::DnsName(dns.try_into().unwrap())],
         };
-        if let Some(names) = names {
-            let extension = names.build(&cert.x509v3_context(Some(ca), None)).unwrap();
-            cert.append_extension(&extension).unwrap();
-        }
-        cert.sign(ca_key, MessageDigest::sha256()).unwrap();
-        cert.build()
+        params.signed_by(public, issuer).unwrap().der().clone()
     }
 
     pub fn ca_pem(&self) -> String {
-        String::from_utf8(self.ca.to_pem().unwrap()).unwrap()
+        pem(&self.ca)
     }
 
     /// Signs a client CSR after checking its self-signature; returns the CN and PEM.
     pub fn sign_csr(&self, csr_pem: &[u8]) -> Result<(String, String), String> {
-        let csr = X509Req::from_pem(csr_pem).map_err(|e| e.to_string())?;
-        let public = csr.public_key().map_err(|e| e.to_string())?;
-        if !csr.verify(&public).map_err(|e| e.to_string())? {
-            return Err("csr signature".into());
-        }
-        let cn = csr
-            .subject_name()
-            .entries()
-            .next()
-            .and_then(|e| e.data().as_utf8().ok())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let cert = Self::issue(&self.ca, &self.ca_key, csr.subject_name(), &public, 3, San::None);
-        Ok((cn, String::from_utf8(cert.to_pem().unwrap()).unwrap()))
+        let text = std::str::from_utf8(csr_pem).map_err(|e| e.to_string())?;
+        let csr = rcgen::CertificateSigningRequestParams::from_pem(text).map_err(|e| e.to_string())?;
+        let cn = match csr.params.distinguished_name.get(&DnType::CommonName) {
+            Some(rcgen::DnValue::Utf8String(text)) => text.clone(),
+            Some(rcgen::DnValue::PrintableString(text)) => text.as_str().to_owned(),
+            _ => String::new(),
+        };
+        let cert = Self::issue(
+            &self.issuer,
+            csr.params.distinguished_name.clone(),
+            &csr.public_key,
+            3,
+            San::None,
+        );
+        Ok((cn, pem(&cert)))
     }
 
     /// A server that requires client certificates issued by this CA.
-    pub fn acceptor(&self) -> SslAcceptor {
-        self.acceptor_with(&self.server)
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.acceptor_with(self.server.clone())
     }
 
     /// The same server under a certificate named `cn`, with an optional DNS SAN.
-    pub fn named_acceptor(&self, cn: &str, dns_san: Option<&str>) -> SslAcceptor {
+    pub fn named_acceptor(&self, cn: &str, dns_san: Option<&str>) -> TlsAcceptor {
         let san = dns_san.map_or(San::None, San::Dns);
-        let cert = Self::issue(&self.ca, &self.ca_key, &name(cn), &self.server_key, 4, san);
-        self.acceptor_with(&cert)
+        let cert = Self::issue(&self.issuer, name(cn), &self.server_key, 4, san);
+        self.acceptor_with(cert)
     }
 
-    fn acceptor_with(&self, cert: &X509) -> SslAcceptor {
-        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        builder.set_certificate(cert).unwrap();
-        builder.set_private_key(&self.server_key).unwrap();
-        builder.cert_store_mut().add_cert(self.ca.clone()).unwrap();
-        builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
-        builder.build()
+    fn acceptor_with(&self, cert: CertificateDer<'static>) -> TlsAcceptor {
+        let provider = crate::net::tls::provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.ca.clone()).expect("CA");
+        let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .expect("client verifier");
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(self.server_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_client_cert_verifier(clients)
+            .with_single_cert(vec![cert], key)
+            .expect("server certificate");
+        TlsAcceptor::from(Arc::new(config))
     }
 }

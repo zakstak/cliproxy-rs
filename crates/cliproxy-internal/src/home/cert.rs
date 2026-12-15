@@ -11,10 +11,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use btls::hash::MessageDigest;
-use btls::pkey::{PKey, Private};
-use btls::rsa::Rsa;
-use btls::x509::{X509, X509NameBuilder, X509ReqBuilder};
+use rsa::RsaPrivateKey;
+use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -216,9 +215,9 @@ pub fn certificate_fingerprint(pem: &[u8]) -> Result<String> {
     let Some((_, der)) = first_pem_block(pem).filter(|(label, _)| label == "CERTIFICATE") else {
         return Err(other("home ca certificate pem is invalid"));
     };
-    let cert = X509::from_der(&der).map_err(|e| other(format!("x509: {e}")))?;
+    let (rest, _) = x509_parser::parse_x509_certificate(&der).map_err(|e| other(format!("x509: {e}")))?;
     // Go `x509.ParseCertificate` rejects bytes after the certificate.
-    if cert.to_der().map_err(|e| other(format!("x509: {e}")))? != der {
+    if !rest.is_empty() {
         return Err(other("x509: trailing data"));
     }
     Ok(Sha256::digest(&der).iter().map(|b| format!("{b:02x}")).collect())
@@ -236,56 +235,55 @@ fn write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Go `loadOrCreateClientKey`: PKCS#1 or PKCS#8 RSA, else a new 2048-bit key in PKCS#1.
-fn load_or_create_key(path: &Path) -> Result<PKey<Private>> {
+fn load_or_create_key(path: &Path) -> Result<RsaPrivateKey> {
     if is_file(path) {
         let pem = std::fs::read(path).map_err(|e| other(e.to_string()))?;
         let key = parse_rsa_key(&pem)?;
         chmod_0600(path)?;
         return Ok(key);
     }
-    let rsa = Rsa::generate(2048).map_err(|e| other(e.to_string()))?;
-    let pem = rsa.private_key_to_pem().map_err(|e| other(e.to_string()))?;
-    write_0600(path, &pem)?;
-    PKey::from_rsa(rsa).map_err(|e| other(e.to_string()))
+    let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).map_err(|e| other(e.to_string()))?;
+    let pem = key
+        .to_pkcs1_pem(rsa::pkcs8::LineEnding::LF)
+        .map_err(|e| other(e.to_string()))?;
+    write_0600(path, pem.as_bytes())?;
+    Ok(key)
 }
 
 /// Go `parseRSAPrivateKeyPEM`.
-fn parse_rsa_key(pem: &[u8]) -> Result<PKey<Private>> {
+fn parse_rsa_key(pem: &[u8]) -> Result<RsaPrivateKey> {
     let Some((label, der)) = first_pem_block(pem) else {
         return Err(other("client key pem is invalid"));
     };
     match label.as_str() {
-        "RSA PRIVATE KEY" => Rsa::private_key_from_der(&der)
-            .and_then(PKey::from_rsa)
-            .map_err(|e| other(e.to_string())),
+        "RSA PRIVATE KEY" => RsaPrivateKey::from_pkcs1_der(&der).map_err(|e| other(e.to_string())),
         "PRIVATE KEY" => {
-            let key = PKey::private_key_from_der(&der).map_err(|e| other(e.to_string()))?;
-            if key.rsa().is_err() {
+            let info = rsa::pkcs8::PrivateKeyInfo::try_from(der.as_slice()).map_err(|e| other(e.to_string()))?;
+            if info.algorithm.oid != rsa::pkcs1::ALGORITHM_OID {
                 return Err(other("client key is not rsa"));
             }
-            Ok(key)
+            RsaPrivateKey::from_pkcs8_der(&der).map_err(|e| other(e.to_string()))
         }
         other_type => Err(other(format!("client key pem type {other_type:?} is unsupported"))),
     }
 }
 
-/// Go `createClientCSR`: subject CN is the certificate ID, SHA-256 with RSA.
-pub fn create_csr(certificate_id: &str, key: &PKey<Private>) -> Result<Vec<u8>> {
+/// Go `createClientCSR`: subject CN is the certificate ID, SHA-256 with RSA, PEM.
+pub fn create_csr(certificate_id: &str, key: &RsaPrivateKey) -> Result<Vec<u8>> {
     let id = certificate_id.trim();
     if id.is_empty() {
         return Err(other("certificate id is required"));
     }
-    let build = || -> std::result::Result<Vec<u8>, btls::error::ErrorStack> {
-        let mut name = X509NameBuilder::new()?;
-        name.append_entry_by_text("CN", id)?;
-        let name = name.build();
-        let mut req = X509ReqBuilder::new()?;
-        req.set_subject_name(&name)?;
-        req.set_pubkey(key)?;
-        req.sign(key, MessageDigest::sha256())?;
-        req.build().to_pem()
-    };
-    build().map_err(|e| other(e.to_string()))
+    let pkcs8 = key.to_pkcs8_der().map_err(|e| other(e.to_string()))?;
+    let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
+    let signer = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &rcgen::PKCS_RSA_SHA256)
+        .map_err(|e| other(e.to_string()))?;
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(|e| other(e.to_string()))?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, id);
+    let csr = params.serialize_request(&signer).map_err(|e| other(e.to_string()))?;
+    let pem = csr.pem().map_err(|e| other(e.to_string()))?;
+    Ok(pem.into_bytes())
 }
 
 #[derive(Debug, Default, Deserialize)]

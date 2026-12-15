@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use axum::Router;
-use btls::ssl::{AlpnError, Ssl, SslAcceptor, SslFiletype, SslMethod, select_next_proto};
 use socket2::{Domain, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -52,9 +51,12 @@ fn listen(domain: Domain, addr: SocketAddr, dual_stack: bool) -> io::Result<std:
     Ok(socket.into())
 }
 
-/// ALPN offer in wire form, in Go's order (`NextProtos: {"h2", "http/1.1"}`); the
-/// server's preference wins, as in Go's `negotiateALPN`.
-const ALPN: &[u8] = b"\x02h2\x08http/1.1";
+/// ALPN protocols in Go's order (`NextProtos: {"h2", "http/1.1"}`); the server's
+/// preference wins, as in Go's `negotiateALPN` and rustls.
+const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// The listener's TLS server: rustls on ring, TLS 1.2 and 1.3.
+pub type TlsAcceptor = tokio_rustls::TlsAcceptor;
 
 /// Go `muxSniffDeadline`: a connection must finish its handshake and send its first
 /// byte within this. Go v8.0.67 (477605dc) also uses it as the HTTP server's
@@ -202,9 +204,11 @@ where
 
 /// Go's TLS setup in `Server.Start`: `None` when `server.tls.enable` is off; an error,
 /// worded as Go's, when the certificate or key path is empty or the pair does not load.
-// ponytail: load failures carry BoringSSL's reason, not Go's `tls.LoadX509KeyPair`
+/// The key is PEM PKCS#8, PKCS#1 RSA or SEC1 EC, of a type ring signs with: RSA, ECDSA
+/// P-256 or P-384, or Ed25519.
+// ponytail: load failures carry rustls's reason, not Go's `tls.LoadX509KeyPair`
 // text; the "failed to start HTTPS server: " prefix and the startup abort match.
-pub fn tls_acceptor(cfg: &Config) -> anyhow::Result<Option<Arc<SslAcceptor>>> {
+pub fn tls_acceptor(cfg: &Config) -> anyhow::Result<Option<TlsAcceptor>> {
     let (enable, cert, key) = tls_settings(cfg);
     if !enable {
         return Ok(None);
@@ -215,27 +219,31 @@ pub fn tls_acceptor(cfg: &Config) -> anyhow::Result<Option<Arc<SslAcceptor>>> {
     let fail = |e: &dyn std::fmt::Display| anyhow::anyhow!("failed to start HTTPS server: {e}");
     let read = |path: &str| std::fs::read(path).map_err(|e| fail(&format!("open {path}: {e}")));
     // Read first so a missing file reports the path, as Go's os.ReadFile error does.
-    read(&cert)?;
-    read(&key)?;
-    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(|e| fail(&e))?;
-    builder.set_certificate_chain_file(&cert).map_err(|e| fail(&e))?;
-    builder
-        .set_private_key_file(&key, SslFiletype::PEM)
-        .map_err(|e| fail(&e))?;
-    builder
-        .check_private_key()
-        .map_err(|_| fail(&"tls: private key does not match public key"))?;
+    let chain = crate::net::tls::pem_certificates(&read(&cert)?).map_err(|e| fail(&e))?;
+    if chain.is_empty() {
+        return Err(fail(&"tls: failed to find any PEM data in certificate input"));
+    }
+    let key = crate::net::tls::pem_private_key(&read(&key)?).map_err(|e| fail(&e))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::net::tls::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| fail(&e))?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|e| match e {
+            rustls::Error::InconsistentKeys(_) => fail(&"tls: private key does not match public key"),
+            other => fail(&other),
+        })?;
     // Go `negotiateALPN`: a client offering ALPN without a common protocol fails the
     // handshake with no_application_protocol; one offering none gets no protocol.
-    builder.set_alpn_select_callback(|_, client| select_next_proto(ALPN, client).ok_or(AlpnError::ALERT_FATAL));
-    Ok(Some(Arc::new(builder.build())))
+    config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
+    Ok(Some(TlsAcceptor::from(Arc::new(config))))
 }
 
 /// Serves `app` on `listener` with the peer address as connect info, over TLS when
 /// `tls` is set. Returns only if accepting fails for good; drop the future to stop.
 /// RESP connections are closed, as Go does while management is disabled; see
 /// [`serve_with_resp`].
-pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<SslAcceptor>>) -> std::io::Result<()> {
+pub async fn serve(listener: TcpListener, app: Router, tls: Option<TlsAcceptor>) -> std::io::Result<()> {
     serve_with_resp(listener, app, tls, None, Drain::default()).await
 }
 
@@ -259,7 +267,7 @@ pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<SslAccept
 pub async fn serve_with_resp(
     listener: TcpListener,
     app: Router,
-    tls: Option<Arc<SslAcceptor>>,
+    tls: Option<TlsAcceptor>,
     management: Option<Arc<crate::gateway::management::Management>>,
     drain: Drain,
 ) -> std::io::Result<()> {
@@ -271,7 +279,7 @@ pub async fn serve_with_resp(
 async fn accept(
     listener: TcpListener,
     app: Router,
-    tls: Option<Arc<SslAcceptor>>,
+    tls: Option<TlsAcceptor>,
     management: Option<Arc<crate::gateway::management::Management>>,
     limit: std::time::Duration,
     drain: Drain,
@@ -320,7 +328,7 @@ async fn accept(
             let Some(Some(mut tls)) = drain.draining.run_until_draining(handshake).await else {
                 return;
             };
-            match tls.ssl().selected_alpn_protocol() {
+            match tls.get_ref().1.alpn_protocol() {
                 Some(b"h2") => return serve_connection(tls, peer, app, true, limit, drain).await,
                 Some(b"http/1.1") => return serve_connection(tls, peer, app, false, limit, drain).await,
                 _ => {}
@@ -412,15 +420,13 @@ fn go_socket_defaults(stream: &TcpStream) {
 
 /// The TLS handshake within Go's sniff deadline; failures close the connection.
 async fn handshake(
-    acceptor: &SslAcceptor,
+    acceptor: &TlsAcceptor,
     stream: TcpStream,
     peer: SocketAddr,
     deadline: tokio::time::Instant,
-) -> Option<tokio_btls::SslStream<TcpStream>> {
-    let ssl = Ssl::new(acceptor.context()).ok()?;
-    let mut tls = tokio_btls::SslStream::new(ssl, stream).ok()?;
-    match tokio::time::timeout_at(deadline, std::pin::Pin::new(&mut tls).accept()).await {
-        Ok(Ok(())) => Some(tls),
+) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+    match tokio::time::timeout_at(deadline, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => Some(tls),
         Ok(Err(e)) => {
             tracing::debug!(%peer, "TLS handshake error: {e}");
             None
@@ -549,15 +555,6 @@ mod bounds_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use btls::asn1::Asn1Time;
-    use btls::bn::BigNum;
-    use btls::ec::{EcGroup, EcKey};
-    use btls::hash::MessageDigest;
-    use btls::nid::Nid;
-    use btls::pkey::PKey;
-    use btls::ssl::{SslConnector, SslVerifyMode};
-    use btls::x509::extension::SubjectAlternativeName;
-    use btls::x509::{X509, X509NameBuilder};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -581,31 +578,23 @@ mod tests {
 
     /// A throwaway self-signed P-256 certificate for 127.0.0.1, written as PEM files.
     fn self_signed(dir: &std::path::Path) -> (String, String) {
-        let key =
-            PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap())
-                .unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_nid(Nid::COMMONNAME, "127.0.0.1").unwrap();
-        let name = name.build();
-        let mut x509 = X509::builder().unwrap();
-        x509.set_version(2).unwrap();
-        x509.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        x509.set_subject_name(&name).unwrap();
-        x509.set_issuer_name(&name).unwrap();
-        x509.set_pubkey(&key).unwrap();
-        x509.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-        x509.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
-        let san = SubjectAlternativeName::new()
-            .ip("127.0.0.1")
-            .build(&x509.x509v3_context(None, None))
-            .unwrap();
-        x509.append_extension(&san).unwrap();
-        x509.sign(&key, MessageDigest::sha256()).unwrap();
+        let (cert_pem, key_pem) = crate::net::tls::testing::self_signed(&["127.0.0.1"]);
         let (cert, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
-        std::fs::write(&cert, x509.build().to_pem().unwrap()).unwrap();
-        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        std::fs::write(&cert, cert_pem).unwrap();
+        std::fs::write(&key_path, key_pem).unwrap();
         (cert.display().to_string(), key_path.display().to_string())
+    }
+
+    /// A TLS client handshake to `addr` that trusts any certificate and offers `alpn`.
+    async fn insecure_handshake(
+        addr: SocketAddr,
+        alpn: &[&[u8]],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let connector = crate::net::tls::testing::insecure_connector(alpn);
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        connector
+            .connect(crate::net::tls::server_name("127.0.0.1").unwrap(), tcp)
+            .await
     }
 
     #[test]
@@ -681,36 +670,28 @@ mod tests {
         let addr = tcp.local_addr().unwrap();
         tokio::spawn(serve(tcp, app(), Some(acceptor)));
 
-        let handshake = |alpn: Option<&'static [u8]>| async move {
-            let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
-            connector.set_verify(SslVerifyMode::NONE);
-            if let Some(alpn) = alpn {
-                connector.set_alpn_protos(alpn).unwrap();
-            }
-            let ssl = connector.build().configure().unwrap().into_ssl("127.0.0.1").unwrap();
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-            std::pin::Pin::new(&mut tls).connect().await.map(|()| tls)
-        };
-        let selected = |tls: &tokio_btls::SslStream<TcpStream>| tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+        let handshake = |alpn: Option<&'static [&'static [u8]]>| insecure_handshake(addr, alpn.unwrap_or_default());
+        let selected =
+            |tls: &tokio_rustls::client::TlsStream<TcpStream>| tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
         // Server preference, whatever the client's order.
-        let both = handshake(Some(b"\x08http/1.1\x02h2")).await.unwrap();
+        let both = handshake(Some(&[b"http/1.1", b"h2"])).await.unwrap();
         assert_eq!(selected(&both), Some(b"h2".to_vec()));
         // No common protocol: Go sends no_application_protocol and fails the handshake.
-        assert!(handshake(Some(b"\x06spdy/3")).await.is_err());
+        assert!(handshake(Some(&[b"spdy/3"])).await.is_err());
 
         // A real HTTP/2 request.
-        let client = wreq::Client::builder()
+        let client = crate::net::Client::builder()
             .tls_cert_verification(false)
             .http2_only()
             .build()
             .unwrap();
         let res = client.get(format!("https://{addr}/peer")).send().await.unwrap();
-        assert_eq!(res.version(), wreq::Version::HTTP_2);
+        assert_eq!(res.version(), crate::net::Version::HTTP_2);
         assert_eq!(res.text().await.unwrap(), "HTTP/2.0 127.0.0.1");
 
         // http/1.1, and no ALPN at all, are served as HTTP/1.1.
-        for alpn in [Some(&b"\x08http/1.1"[..]), None] {
+        const HTTP1: &[&[u8]] = &[b"http/1.1"];
+        for alpn in [Some(HTTP1), None] {
             let mut http1 = handshake(alpn).await.unwrap();
             let want = alpn.map(|_| b"http/1.1".to_vec());
             assert_eq!(selected(&http1), want);
@@ -1053,13 +1034,8 @@ mod tests {
             None,
             drain.clone(),
         ));
-        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
-        connector.set_verify(SslVerifyMode::NONE);
-        connector.set_alpn_protos(b"\x02h2").unwrap();
-        let ssl = connector.build().configure().unwrap().into_ssl("127.0.0.1").unwrap();
-        let mut silent = tokio_btls::SslStream::new(ssl, TcpStream::connect(addr).await.unwrap()).unwrap();
-        std::pin::Pin::new(&mut silent).connect().await.unwrap();
-        assert_eq!(silent.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        let mut silent = insecure_handshake(addr, &[b"h2"]).await.unwrap();
+        assert_eq!(silent.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
         // The server's SETTINGS shows the connection is being served.
         let mut settings = [0u8; 9];
         tokio::time::timeout(PATIENCE, silent.read_exact(&mut settings))
@@ -1068,14 +1044,14 @@ mod tests {
             .unwrap();
         assert!(is_h2_settings(&settings));
 
-        let client = wreq::Client::builder()
+        let client = crate::net::Client::builder()
             .tls_cert_verification(false)
             .http2_only()
             .build()
             .unwrap();
         let request = tokio::spawn(async move {
             let res = client.get(format!("https://{addr}/slow")).send().await.unwrap();
-            assert_eq!(res.version(), wreq::Version::HTTP_2);
+            assert_eq!(res.version(), crate::net::Version::HTTP_2);
             res.text().await.unwrap()
         });
         tokio::time::timeout(PATIENCE, started.notified()).await.unwrap();
@@ -1097,12 +1073,12 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         tokio::spawn(serve(tcp, app(), None));
-        let res = wreq::Client::new()
+        let res = crate::net::Client::new()
             .get(format!("http://{addr}/peer"))
             .send()
             .await
             .unwrap();
-        assert_eq!(res.version(), wreq::Version::HTTP_11);
+        assert_eq!(res.version(), crate::net::Version::HTTP_11);
         assert_eq!(res.text().await.unwrap(), "HTTP/1.1 127.0.0.1");
         let reply = h2_preface(TcpStream::connect(addr).await.unwrap()).await;
         assert!(!is_h2_settings(&reply), "{reply:?}");
@@ -1157,7 +1133,7 @@ mod tests {
             let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
             tokio::spawn(serve(tcp, echo.clone(), tls));
-            let client = wreq::Client::builder()
+            let client = crate::net::Client::builder()
                 .tls_cert_verification(false)
                 .http1_only()
                 .build()
@@ -1170,7 +1146,10 @@ mod tests {
                 .into_websocket()
                 .await
                 .unwrap();
-            socket.send(wreq::ws::message::Message::text("ping")).await.unwrap();
+            socket
+                .send(crate::net::ws::message::Message::text("ping"))
+                .await
+                .unwrap();
             let reply = socket.recv().await.unwrap().unwrap().into_text().unwrap();
             assert_eq!(reply.as_str(), "ping", "{scheme}");
         }

@@ -1,5 +1,5 @@
 //! The Postgres connection behind `storage.postgres-dsn`: libpq/pgx DSN rules on top of
-//! tokio-postgres, TLS through BoringSSL, and one worker thread that owns the
+//! tokio-postgres, TLS through rustls, and one worker thread that owns the
 //! connection. Callers queue jobs to it, so none depends on the caller's runtime flavour.
 
 use std::future::Future;
@@ -10,7 +10,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use btls::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::config::SslMode;
@@ -387,10 +386,11 @@ pub(crate) fn error_text(error: &tokio_postgres::Error) -> String {
     }
 }
 
-/// BoringSSL for tokio-postgres (pgx's `tls.Config` per `sslmode`).
+/// rustls for tokio-postgres (pgx's `tls.Config` per `sslmode`): the system roots plus
+/// `sslrootcert`; `verify` checks the chain, `verify_hostname` the server's name too.
 #[derive(Clone)]
 struct Tls {
-    connector: SslConnector,
+    config: Arc<rustls::ClientConfig>,
     verify: bool,
     verify_hostname: bool,
 }
@@ -403,25 +403,48 @@ impl Tls {
         cert: Option<PathBuf>,
         key: Option<PathBuf>,
     ) -> Result<Self> {
-        let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|e| anyhow!("{e}"))?;
+        let mut roots = (*crate::net::tls::system_roots()).clone();
         if let Some(root) = &root_cert {
-            builder
-                .set_ca_file(root)
-                .map_err(|e| anyhow!("unable to read CA file: {e}"))?;
+            let pem = std::fs::read(root).map_err(|e| anyhow!("unable to read CA file: {e}"))?;
+            let certs = crate::net::tls::pem_certificates(&pem).map_err(|e| anyhow!("unable to read CA file: {e}"))?;
+            if certs.is_empty() {
+                bail!("unable to read CA file: no certificates");
+            }
+            for cert in certs {
+                roots.add(cert).map_err(|e| anyhow!("unable to read CA file: {e}"))?;
+            }
         }
-        if let (Some(cert), Some(key)) = (&cert, &key) {
-            builder
-                .set_certificate_chain_file(cert)
-                .map_err(|e| anyhow!("unable to read cert: {e}"))?;
-            builder
-                .set_private_key_file(key, SslFiletype::PEM)
-                .map_err(|e| anyhow!("unable to read key: {e}"))?;
-        }
-        if !verify {
-            builder.set_verify(SslVerifyMode::NONE);
-        }
+        let roots = Arc::new(roots);
+        let builder = rustls::ClientConfig::builder_with_provider(crate::net::tls::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("{e}"))?;
+        let builder = match (verify, verify_hostname) {
+            (false, _) => builder
+                .dangerous()
+                .with_custom_certificate_verifier(crate::net::tls::AcceptAnyCertificate::new()),
+            (true, false) => builder.dangerous().with_custom_certificate_verifier(
+                crate::net::tls::VerifyChainOnly::new(roots).map_err(|e| anyhow!("{e}"))?,
+            ),
+            (true, true) => builder.with_root_certificates(roots),
+        };
+        let config = match (&cert, &key) {
+            (Some(cert), Some(key)) => {
+                let chain = std::fs::read(cert)
+                    .map_err(|e| e.to_string())
+                    .and_then(|pem| crate::net::tls::pem_certificates(&pem))
+                    .map_err(|e| anyhow!("unable to read cert: {e}"))?;
+                let key = std::fs::read(key)
+                    .map_err(|e| e.to_string())
+                    .and_then(|pem| crate::net::tls::pem_private_key(&pem))
+                    .map_err(|e| anyhow!("unable to read key: {e}"))?;
+                builder
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| anyhow!("unable to read key: {e}"))?
+            }
+            _ => builder.with_no_client_auth(),
+        };
         Ok(Self {
-            connector: builder.build(),
+            config: Arc::new(config),
             verify,
             verify_hostname: verify && verify_hostname,
         })
@@ -431,19 +454,19 @@ impl Tls {
 impl MakeTlsConnect<Socket> for Tls {
     type Stream = TlsStream;
     type TlsConnect = TlsConnector;
-    type Error = btls::error::ErrorStack;
+    type Error = rustls::Error;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<TlsConnector, Self::Error> {
-        let mut config = self.connector.configure()?;
-        config.set_verify_hostname(self.verify_hostname);
         Ok(TlsConnector {
-            ssl: config.into_ssl(domain)?,
+            connector: tokio_rustls::TlsConnector::from(self.config.clone()),
+            name: crate::net::tls::server_name(domain)?,
         })
     }
 }
 
 struct TlsConnector {
-    ssl: btls::ssl::Ssl,
+    connector: tokio_rustls::TlsConnector,
+    name: rustls::pki_types::ServerName<'static>,
 }
 
 impl TlsConnect<Socket> for TlsConnector {
@@ -453,14 +476,13 @@ impl TlsConnect<Socket> for TlsConnector {
 
     fn connect(self, socket: Socket) -> Self::Future {
         Box::pin(async move {
-            let mut stream = tokio_btls::SslStream::new(self.ssl, socket)?;
-            Pin::new(&mut stream).connect().await?;
+            let stream = self.connector.connect(self.name, socket).await?;
             Ok(TlsStream(stream))
         })
     }
 }
 
-struct TlsStream(tokio_btls::SslStream<Socket>);
+struct TlsStream(tokio_rustls::client::TlsStream<Socket>);
 
 impl AsyncRead for TlsStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {

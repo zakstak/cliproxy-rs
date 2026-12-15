@@ -30,7 +30,6 @@ socket2 = "0.6"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wreq = { version = "6.0.0-rc.31", features = ["stream", "json"] }
 
 # Test builds only, two leaf crates: unoptimized, memchr's SIMD search (the Gemini schema
 # goldens) and bcrypt's Blowfish rounds (every management key hash) took most of the
@@ -40,6 +39,13 @@ wreq = { version = "6.0.0-rc.31", features = ["stream", "json"] }
 opt-level = 3
 
 [profile.test.package.blowfish]
+opt-level = 3
+
+# RSA key generation for Home client certificates (the bootstrap tests each create one).
+[profile.test.package.num-bigint-dig]
+opt-level = 3
+
+[profile.test.package.rsa]
 opt-level = 3
 
 [profile.release]
