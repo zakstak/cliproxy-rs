@@ -540,6 +540,10 @@ async fn every_screen_and_fragment_renders_with_fixture_data() {
         ("/dashboard/accounts".into(), "operator@example.invalid"),
         (format!("/dashboard/accounts/{account}"), "Routing, file and removal"),
         (
+            format!("/dashboard/accounts/{account}?provider=claude"),
+            "<h3>Models</h3>",
+        ),
+        (
             format!("/dashboard/accounts/{account}?confirm=delete"),
             "Delete operator@example.invalid",
         ),

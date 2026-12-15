@@ -256,6 +256,25 @@ mod tests {
     }
 
     #[test]
+    fn sessions_end_at_their_absolute_expiry_however_active() {
+        let now = Instant::now();
+        let session = |created: Instant| Session {
+            csrf: random_token(),
+            created,
+            last_seen: Mutex::new(now),
+            state: Mutex::default(),
+            watch: tokio::sync::Mutex::default(),
+            log: tokio::sync::Mutex::default(),
+        };
+        assert!(live(&session(now - ABSOLUTE + Duration::from_secs(60)), now));
+        assert!(
+            !live(&session(now - ABSOLUTE), now),
+            "active, but signed in 12 hours ago"
+        );
+        assert!(!live(&session(now), now + IDLE), "idle for 30 minutes");
+    }
+
+    #[test]
     fn cookies_carry_the_expected_flags() {
         let c = session_cookie("abc", true);
         assert_eq!(c, "cliproxy_dashboard=abc; HttpOnly; SameSite=Strict; Secure");

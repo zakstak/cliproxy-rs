@@ -73,8 +73,11 @@ pub(crate) fn diff_lines(a: &[String], b: &[String]) -> Vec<Line> {
     out
 }
 
+/// Edits a review computes in full; past it the changed region shows as one replacement.
+const MAX_EDITS: isize = 2000;
+
 /// Myers' O((N+M)D) search over `a[a0..a1]` and `b[b0..b1]`, keeping each round to walk
-/// back. Memory grows with D times (N+M); a config file is small enough for that.
+/// back.
 fn middle(a: &[String], b: &[String], a0: usize, a1: usize, b0: usize, b1: usize) -> Vec<Line> {
     let (n, m) = (a1 - a0, b1 - b0);
     if n == 0 {
@@ -97,11 +100,14 @@ fn middle(a: &[String], b: &[String], a0: usize, a1: usize, b0: usize, b1: usize
     let offset = max as isize + 1;
     let at = |k: isize| (offset + k) as usize;
     let mut v = vec![0isize; 2 * max + 3];
+    // Each round keeps only the diagonals the walk back reads (`-d-1..=d+1`), so memory
+    // grows with D squared, not D times the text.
     let mut trace: Vec<Vec<isize>> = Vec::new();
     let mut found = None;
-    'search: for d in 0..=max as isize {
-        trace.push(v.clone());
-        let mut next = v.clone();
+    'search: for d in 0..=(max as isize).min(MAX_EDITS) {
+        trace.push(v[at(-d - 1)..=at(d + 1)].to_vec());
+        // Round d writes only diagonals of d's parity and reads the other parity, so one
+        // array serves every round.
         let mut k = -d;
         while k <= d {
             let mut x = if k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]) {
@@ -114,24 +120,38 @@ fn middle(a: &[String], b: &[String], a0: usize, a1: usize, b0: usize, b1: usize
                 x += 1;
                 y += 1;
             }
-            next[at(k)] = x;
+            v[at(k)] = x;
             if x as usize >= n && y as usize >= m {
                 found = Some(d);
                 break 'search;
             }
             k += 2;
         }
-        v = next;
     }
-    let found = found.unwrap_or(0);
+    // ponytail: past MAX_EDITS changed lines the review shows the region as replaced
+    // whole; use a linear-space Myers (divide and conquer) if huge reviews need detail.
+    let Some(found) = found else {
+        let mut out: Vec<Line> = (a0..a1)
+            .map(|i| Line::Removed {
+                text: a[i].clone(),
+                a: i,
+            })
+            .collect();
+        out.extend((b0..b1).map(|j| Line::Added {
+            text: b[j].clone(),
+            b: j,
+        }));
+        return out;
+    };
     let mut rev = Vec::new();
     let (mut x, mut y) = (n as isize, m as isize);
     for d in (1..=found).rev() {
         let before = &trace[d as usize];
+        let get = |k: isize| before[(k + d + 1) as usize];
         let k = x - y;
-        let down = k == -d || (k != d && before[at(k - 1)] < before[at(k + 1)]);
+        let down = k == -d || (k != d && get(k - 1) < get(k + 1));
         let pk = if down { k + 1 } else { k - 1 };
-        let px = before[at(pk)];
+        let px = get(pk);
         let py = px - pk;
         while x > px + if down { 0 } else { 1 } && y > py + if down { 1 } else { 0 } {
             x -= 1;
@@ -477,6 +497,20 @@ mod tests {
         assert_eq!((h[1].from_line, h[1].to_line), (5, 5));
         assert!(lines("").is_empty());
         assert_eq!(describe(&diff_lines(&a, &a)), "No lines changed");
+    }
+
+    #[test]
+    fn a_huge_rewrite_is_shown_as_one_replacement() {
+        let a: Vec<String> = (0..3000).map(|i| format!("a{i}")).collect();
+        let b: Vec<String> = (0..3000).map(|i| format!("b{i}")).collect();
+        let d = diff_lines(&a, &b);
+        assert_eq!(d.len(), 6000);
+        assert!(d[..3000].iter().all(|l| matches!(l, Line::Removed { .. })));
+        assert!(d[3000..].iter().all(|l| matches!(l, Line::Added { .. })));
+        // Small edits in a long file still get the shortest script.
+        let mut c = a.clone();
+        c[1500] = "changed".into();
+        assert_eq!(diff_lines(&a, &c).iter().filter(|l| !l.same()).count(), 2);
     }
 
     #[test]

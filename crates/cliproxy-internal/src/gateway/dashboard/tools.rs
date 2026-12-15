@@ -270,7 +270,22 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
             }
         }
     };
-    respond(&ctx, "Use with tools", Nav::Tools, None, main, |m| m)
+    let issues = model::issues(
+        &snap.list,
+        &state.dashboard.limits.readings(),
+        &[],
+        None,
+        "",
+        super::fmt::now_ms(),
+    );
+    respond(
+        &ctx,
+        "Use with tools",
+        Nav::Tools,
+        super::activity::issue_badge(&issues),
+        main,
+        |m| m,
+    )
 }
 
 /// A random client key: `sk-` and 48 hex characters.

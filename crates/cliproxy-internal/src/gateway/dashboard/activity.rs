@@ -1225,9 +1225,10 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
     };
     let session = ctx.session().clone();
     let snap = data::accounts(&state).await;
+    // Always the watch before the log, as the requests view takes them.
+    let watch = session.watch.lock().await;
     let mut log = session.log.lock().await;
     log.read(&state).await;
-    let watch = session.watch.lock().await;
     let now = fmt::now_ms();
     let issues = model::issues(
         &snap.list,

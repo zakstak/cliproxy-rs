@@ -214,29 +214,37 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     };
     let recent = recent_section(&ctx, &snap.list, &scope);
     let live = html! { div #live .live { (history) (recent) } };
-    respond(&ctx, "Usage", Nav::Usage, None, live, |live| {
-        html! {
-            div.page {
-                div.head {
-                    h1 { "Usage" }
-                    form.row method="get" action={ (ctx.root) "usage" } data-autosubmit {
-                        label { span.sr { "Period" }
-                            select name="period" { @for (id, label) in [("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days")] { option value=(id) selected[period == id] { (label) } } }
-                        }
-                        label.min-w-0 { span.sr { "Accounts to count" }
-                            select name="account" {
-                                option value="" { "All accounts" }
-                                @for a in &snap.list { @let k = s(a, "auth_index"); option value=(k) selected[k == scope] { (model::label(&model::provider(a))) ": " (model::account_name(a)) } }
+    let issues = model::issues(&snap.list, &state.dashboard.limits.readings(), &[], None, "", now);
+    respond(
+        &ctx,
+        "Usage",
+        Nav::Usage,
+        super::activity::issue_badge(&issues),
+        live,
+        |live| {
+            html! {
+                div.page {
+                    div.head {
+                        h1 { "Usage" }
+                        form.row method="get" action={ (ctx.root) "usage" } data-autosubmit {
+                            label { span.sr { "Period" }
+                                select name="period" { @for (id, label) in [("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days")] { option value=(id) selected[period == id] { (label) } } }
                             }
+                            label.min-w-0 { span.sr { "Accounts to count" }
+                                select name="account" {
+                                    option value="" { "All accounts" }
+                                    @for a in &snap.list { @let k = s(a, "auth_index"); option value=(k) selected[k == scope] { (model::label(&model::provider(a))) ": " (model::account_name(a)) } }
+                                }
+                            }
+                            @if group != "account" { input type="hidden" name="group" value=(group); }
+                            button.btn type="submit" data-js-hide { "Apply" }
                         }
-                        @if group != "account" { input type="hidden" name="group" value=(group); }
-                        button.btn type="submit" data-js-hide { "Apply" }
                     }
+                    (live)
                 }
-                (live)
             }
-        }
-    })
+        },
+    )
 }
 
 use chrono::TimeZone;

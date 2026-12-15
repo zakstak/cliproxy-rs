@@ -236,7 +236,29 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
         "?",
         if q.is_empty() { String::new() } else { format!("{q}&") }
     );
-    let detail = opened.map(|i| detail(ctx, i, &view));
+    // The models an account offers, for its detail (`/credentials/models`).
+    let models = match opened.filter(|i| !model::is_api_key(&i.a)) {
+        Some(i) => {
+            let uri = format!(
+                "/v8/management/credentials/models?name={}",
+                url_component(s(&i.a, "name"))
+            );
+            let r = data::get(state, management::auth_files::models, &uri).await;
+            Some(if r.ok() {
+                Ok(r.json()
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<Vec<_>>())
+            } else {
+                Err(r.message())
+            })
+        }
+        None => None,
+    };
+    let detail = opened.map(|i| detail(ctx, i, &view, models.as_ref()));
     let live = html! {
         div #live .live data-poll=[opened.is_none().then_some("10000")] data-src=(poll) {
             @if let Some(e) = &snap.error {
@@ -390,7 +412,7 @@ fn regex_lite_strip_http(text: &str) -> String {
     }
 }
 
-fn detail(ctx: &Ctx, it: &Item, view: &View) -> Html {
+fn detail(ctx: &Ctx, it: &Item, view: &View, models: Option<&Result<Vec<String>, String>>) -> Html {
     let a = &it.a;
     let now = fmt::now_ms();
     let q = view.query(&view.provider);
@@ -480,6 +502,16 @@ fn detail(ctx: &Ctx, it: &Item, view: &View) -> Html {
                             }
                             @if blocked && ctx.state.dashboard.limits.pending(&it.key).is_none() { span.small.muted { "One check per account every 2 minutes, so the provider is not asked too often." } }
                         }
+                    }
+                }
+                section {
+                    h3 { "Models" }
+                    @match models {
+                        _ if model::is_api_key(a) => p.small.muted { "Model routing for this key is configured under " a href={ (ctx.root) "settings/keys?provider=" (model::provider(a)) } { "Provider keys" } ". The server does not expose a per-key model list here." },
+                        Some(Ok(list)) if !list.is_empty() => ul.chips { @for m in list { li.chip.mono { (m) } } },
+                        Some(Ok(_)) => p.small.muted { "The server reports no models for this account." },
+                        Some(Err(e)) => (notice("bad", html! { "Could not read models: " (e) })),
+                        None => p.small.muted { "Models are not known for this account." },
                     }
                 }
                 section {

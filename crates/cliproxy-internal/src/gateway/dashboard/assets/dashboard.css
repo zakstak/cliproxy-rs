@@ -1189,6 +1189,17 @@ pre.code.tall {
 }
 
 /* Accounts */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  padding: 2px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--sunk);
+}
 .summary {
   margin-bottom: 8px;
 }
