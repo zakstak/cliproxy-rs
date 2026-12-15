@@ -139,6 +139,26 @@ impl Management {
         self.access.authenticate(&self.rt.config(), ip, local, provided).await
     }
 
+    /// [`Self::authenticate_key`], answering with the config the key was checked against,
+    /// so a caller can bind what it grants to that config's secret (the dashboard's
+    /// sessions) rather than to a later one.
+    pub(crate) async fn authenticate_key_against(
+        &self,
+        ip: &str,
+        local: bool,
+        provided: &[u8],
+    ) -> Result<Arc<Config>, (StatusCode, String)> {
+        let cfg = self.rt.config();
+        self.access.authenticate(&cfg, ip, local, provided).await?;
+        Ok(cfg)
+    }
+
+    /// Whether the request reached a trusted proxy over HTTPS: the peer is one of
+    /// `server.trusted-proxies` and its `X-Forwarded-Proto` says `https`.
+    pub(crate) fn forwarded_https(&self, peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> bool {
+        self.access.forwarded_https(peer, headers)
+    }
+
     pub fn new(rt: Arc<Runtime>, path: PathBuf) -> Arc<Self> {
         Self::with_options(rt, path, Options::default())
     }

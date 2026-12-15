@@ -154,6 +154,21 @@ impl Access {
         ip
     }
 
+    /// `X-Forwarded-Proto: https` (its first value, ASCII case-insensitive) from a peer
+    /// in `server.trusted-proxies`. The header of any other peer is ignored: a client
+    /// could send it to anyone.
+    pub(crate) fn forwarded_https(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+        let Some(peer) = peer.filter(|p| !matches!(p, SocketAddr::V6(v6) if v6.scope_id() != 0)) else {
+            return false;
+        };
+        self.trusted.contains(peer.ip().to_canonical())
+            && headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    }
+
     fn attempts(&self) -> std::sync::MutexGuard<'_, Attempts> {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }

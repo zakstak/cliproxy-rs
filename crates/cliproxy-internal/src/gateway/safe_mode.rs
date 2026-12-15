@@ -8,6 +8,12 @@ use axum::response::Response;
 
 use crate::runtime::Runtime;
 
+/// The template client keys `cfg` holds. While any is configured, the guard refuses the
+/// proxy API; the dashboard's client-key checks refuse too, as a client would be.
+pub(crate) fn template_keys(cfg: &crate::config::Config) -> Vec<&str> {
+    examples(&cfg.api_keys)
+}
+
 fn examples(keys: &[String]) -> Vec<&str> {
     let mut found = Vec::new();
     for key in keys {
@@ -56,7 +62,7 @@ pub fn router(rt: &Arc<Runtime>, app: axum::Router) -> axum::Router {
 
 async fn guard(State(rt): State<Arc<Runtime>>, request: Request, next: Next) -> Response {
     let config = rt.config();
-    let keys = examples(&config.api_keys);
+    let keys = template_keys(&config);
     if keys.is_empty() {
         return next.run(request).await;
     }

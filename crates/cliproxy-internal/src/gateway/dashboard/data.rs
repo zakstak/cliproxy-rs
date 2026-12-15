@@ -495,6 +495,14 @@ pub(crate) async fn client_models(state: &Arc<Management>, key: &str) -> Result<
             .map_err(|_| "This key cannot be sent in a header.".to_owned())?,
     );
     let cfg = state.rt.config();
+    // The safe-mode guard refuses the proxy API to every client while template keys
+    // are configured; the check must not say otherwise.
+    if !crate::gateway::safe_mode::template_keys(&cfg).is_empty() {
+        return Err(
+            "The proxy refuses clients while access.api-keys holds template values (your-api-key-1 and the like). Remove them first."
+                .into(),
+        );
+    }
     if crate::gateway::access::authenticate(&cfg.api_keys, &headers, "").is_err() {
         return Err("The proxy rejected this key. Check that it is listed under Client keys.".into());
     }

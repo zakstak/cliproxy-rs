@@ -347,10 +347,9 @@ pub(crate) async fn sign_in_page(State(state): State<Arc<Management>>, req: Requ
     );
     // A stale cookie from an ended session goes, under the same default scope.
     if session::cookie(req.headers(), session::COOKIE).is_some() {
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            session::expired_cookie(super::secure(req.extensions())),
-        );
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, session::expired_cookie(super::secure(&state, &req)));
     }
     response
 }
@@ -369,19 +368,33 @@ pub(crate) async fn sign_in(State(state): State<Arc<Management>>, req: Request) 
         return *forbidden(&ctx, "The dashboard refuses a sign-in sent from another website.");
     }
     let (ip, local) = client(&state, &req);
-    let secure = super::secure(req.extensions());
+    let secure = super::secure(&state, &req);
     let body = match axum::body::to_bytes(req.into_body(), MAX_SIGN_IN).await {
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
     let form = Form::parse(&body);
     let key = form.get("key");
-    match state.authenticate_key(&ip, local, key.as_bytes()).await {
-        Ok(()) => {
-            let (id, _) = state
-                .dashboard
-                .sessions
-                .create(session::key_fingerprint(&state.rt.config().management.secret_key));
+    match state.authenticate_key_against(&ip, local, key.as_bytes()).await {
+        Ok(checked) => {
+            // Bound to the key that was checked; refused if it rotated meanwhile.
+            let authenticated = session::key_fingerprint(&checked.management.secret_key);
+            let current = session::key_fingerprint(&state.rt.config().management.secret_key);
+            let Some((id, _)) = state.dashboard.sessions.create(authenticated, current) else {
+                return html_response(
+                    StatusCode::CONFLICT,
+                    document(
+                        &ctx,
+                        "Sign in",
+                        Nav::None,
+                        None,
+                        sign_in_form(
+                            &ctx,
+                            "The management key changed while you signed in. Sign in with the current key.",
+                        ),
+                    ),
+                );
+            };
             let mut response = see_other("activity");
             response
                 .headers_mut()
@@ -443,7 +456,7 @@ pub(crate) async fn sign_out_page(State(state): State<Arc<Management>>, req: Req
 }
 
 pub(crate) async fn sign_out(State(state): State<Arc<Management>>, req: Request) -> Response {
-    let secure = super::secure(req.extensions());
+    let secure = super::secure(&state, &req);
     let id = session::cookie(req.headers(), session::COOKIE).map(str::to_owned);
     let (ctx, form) = match begin(&state, req).await {
         Ok(v) => v,
@@ -454,7 +467,7 @@ pub(crate) async fn sign_out(State(state): State<Arc<Management>>, req: Request)
         return see_other(&ctx.to("sign-out"));
     }
     // Sign-ins this session left waiting are cancelled with it.
-    let logins: Vec<String> = ctx.session().state().logins.keys().cloned().collect();
+    let logins: Vec<String> = ctx.session().state().logins.values().map(|l| l.state.clone()).collect();
     for login in logins {
         let uri = format!(
             "/v8/management/oauth/session?state={}",
@@ -482,7 +495,7 @@ pub(crate) async fn sign_out(State(state): State<Arc<Management>>, req: Request)
 
 /// Appearance: dark (default), light or the system's choice, kept in a cookie.
 pub(crate) async fn theme(State(state): State<Arc<Management>>, req: Request) -> Response {
-    let secure = super::secure(req.extensions());
+    let secure = super::secure(&state, &req);
     let (ctx, form) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,

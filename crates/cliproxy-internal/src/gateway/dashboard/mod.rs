@@ -83,8 +83,8 @@ pub(crate) fn router() -> Router<Arc<Management>> {
         )
         .route("/dashboard/add-account/key", post(accounts::add_key))
         .route("/dashboard/add-account/upload", post(accounts::upload))
-        .route("/dashboard/add-account/{state}", get(accounts::login_page))
-        .route("/dashboard/add-account/{state}/{action}", post(accounts::login_act))
+        .route("/dashboard/add-account/{login}", get(accounts::login_page))
+        .route("/dashboard/add-account/{login}/{action}", post(accounts::login_act))
         .route("/dashboard/tools", get(tools::page))
         .route("/dashboard/tools/keys", post(tools::keys))
         .route("/dashboard/settings", get(settings::page))
@@ -356,9 +356,15 @@ pub(crate) fn action_button(ctx: &Ctx, action: &str, label: Html, class: &str, f
     }
 }
 
-/// Whether the request arrived over TLS on this server's listener.
-pub(crate) fn secure(headers_and_ext: &axum::http::Extensions) -> bool {
-    headers_and_ext.get::<crate::gateway::listener::Tls>().is_some()
+/// Whether the browser reached this server over HTTPS: TLS on this listener, or a
+/// trusted proxy (`server.trusted-proxies`) that says so in `X-Forwarded-Proto`. The
+/// header of an untrusted peer is never believed.
+pub(crate) fn secure(state: &Management, req: &Request) -> bool {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    req.extensions().get::<crate::gateway::listener::Tls>().is_some() || state.forwarded_https(peer, req.headers())
 }
 
 pub(crate) fn is_get(method: &Method) -> bool {
