@@ -125,7 +125,7 @@ pub fn router(management: &Arc<Management>, app: axum::Router) -> axum::Router {
 }
 
 fn eligible(request: &Request, path: &str) -> bool {
-    if ["/v0/management", "/v8/management", "/management"]
+    if ["/v0/management", "/v8/management", "/management", "/dashboard"]
         .iter()
         .any(|p| path.starts_with(p))
     {

@@ -184,13 +184,14 @@ mod tests {
                         },
                         "{method} {path}"
                     );
-                    // Management responses carry no CORS headers (DIFFERENCES-FROM-GO.md).
+                    // Management and dashboard responses carry no CORS headers
+                    // (DIFFERENCES-FROM-GO.md).
                     assert_eq!(
                         response
                             .headers()
                             .get("access-control-allow-origin")
                             .map(|v| v.to_str().unwrap()),
-                        (!path.starts_with("/v8/management")).then_some("*"),
+                        (!path.starts_with("/v8/management") && !path.starts_with("/management.html")).then_some("*"),
                         "{method} {path}"
                     );
                     assert_eq!(response.headers().contains_key("x-cpa-safe-mode"), enabled && blocked);

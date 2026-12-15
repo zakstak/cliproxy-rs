@@ -15,13 +15,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 /// A file field of the form.
-pub(super) struct FilePart {
+pub(crate) struct FilePart {
     /// `filepath.Base` of the part's `filename` parameter; never empty.
     pub filename: String,
     pub data: Vec<u8>,
 }
 
-pub(super) type Files = BTreeMap<String, Vec<FilePart>>;
+pub(crate) type Files = BTreeMap<String, Vec<FilePart>>;
 
 const NOT_MULTIPART: &str = "request Content-Type isn't multipart/form-data";
 const MISSING_BOUNDARY: &str = "no multipart boundary param in Content-Type";
@@ -43,7 +43,7 @@ pub(super) fn form_files(content_type: &str, body: &[u8]) -> Result<Vec<FilePart
 
 /// `Request.ParseMultipartForm`: file parts and value parts by field name, each in body
 /// order.
-pub(super) fn form(content_type: &str, body: &[u8]) -> Result<(Files, HashMap<String, Vec<String>>), String> {
+pub(crate) fn form(content_type: &str, body: &[u8]) -> Result<(Files, HashMap<String, Vec<String>>), String> {
     let mut hit_limit = false;
     read_form(content_type, body, &mut hit_limit, false)
 }

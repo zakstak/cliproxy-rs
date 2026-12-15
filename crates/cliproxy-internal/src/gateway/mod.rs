@@ -5,6 +5,7 @@ pub mod body_limit;
 mod claude;
 mod codex_alpha;
 mod codex_models;
+pub(crate) mod dashboard;
 pub mod dispatch;
 mod errors;
 mod fs_events;

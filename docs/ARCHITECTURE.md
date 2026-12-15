@@ -3,8 +3,8 @@
 The backend workspace has two packages: the `cliproxy` executable and the
 `cliproxy-internal` library. Internal modules share one compilation boundary so
 related code can live together and implement traits without another crate or adapter.
-Neither package is published to Cargo. The dashboard has its own build targets in
-`ui/`.
+Neither package is published to Cargo. The dashboard is part of the library and
+needs no separate build.
 
 ## Follow a request
 
@@ -42,6 +42,7 @@ the client response and settle the lease. Upstream capture goes through
 | Concern | Module |
 | --- | --- |
 | HTTP routes, client auth and management | `gateway` |
+| Server-rendered dashboard, its sessions and assets | `gateway::dashboard` |
 | Credential lifecycle, scheduling and registration | `runtime` |
 | Upstream authentication and I/O | `providers` |
 | HTTP and WebSocket client, TLS configuration | `net` |
@@ -68,14 +69,52 @@ messages. String fields use the shared JSON encoder; raw fields retain their JSO
 spelling and whitespace. Both consumers use the same object builder.
 
 Prefer `pub(crate)` for interfaces used only inside the library. Public items support
-the executable, integration tests and the local login harness; they are not a
-published library API. Add another crate only for a demonstrated independent build
+the executable and integration tests; they are not a published library API. Add another crate only for a demonstrated independent build
 target or external consumer.
 
 Source builds use `cliproxy-internal/media-relay` and `cliproxy-internal/pprof` for
 the optional backend features. Module-scoped `RUST_LOG` filters also follow the new
 paths, for example `cliproxy_internal::providers=debug` replaces `cpa_exec=debug`.
 Level-only filters such as `RUST_LOG=debug` keep the same behavior.
+
+## Dashboard
+
+`gateway/dashboard/` renders the dashboard on the server with
+[maud](https://maud.lambda.xyz/) templates. `dashboard::router` is merged into the
+management router, so it shares its listener, body limits and CORS policy (none).
+
+| Path | Screen or action |
+| --- | --- |
+| `/dashboard/`, `/dashboard/sign-in`, `/dashboard/sign-out`, `/dashboard/theme` | Sign-in, sign-out, appearance |
+| `/dashboard/activity`, `/dashboard/activity/server` | Live requests and request detail; the server log and log files |
+| `/dashboard/usage` | History totals per hour or day, and the twenty ten-minute buckets per account |
+| `/dashboard/accounts`, `/dashboard/accounts/{key}` | Accounts, limits, routing fields, batch actions |
+| `/dashboard/add-account`, `/dashboard/add-account/{state}` | Sign-in flows, API keys and uploads |
+| `/dashboard/tools` | Client keys and tool configuration |
+| `/dashboard/settings`, `/dashboard/settings/{section}` | General, provider keys, models, payload rules, config drafts, system |
+| `/dashboard/static/{file}` | `dashboard.css`, `dashboard.js`, `legacy.js`, the font, its licence and the favicon |
+| `/management.html` | Forwards the former panel's address and hash routes to `dashboard/` |
+
+- `session.rs` and `auth.rs`: sign-in through `Management::authenticate_key`, the
+  in-memory sessions (random 256-bit ids, idle and absolute expiry, revoked when the
+  management key changes), per-session CSRF tokens and the same-origin check.
+- `data.rs`: every read and write runs the Management API's own handler in process
+  (`axum::handler::Handler::call`), so both front ends share their rules. Config writes
+  are compare-and-swap: a digest of the value shown, a reread, then `If-Match`.
+- `model.rs`, `diff.rs`, `fmt.rs`: account states and limits, request records and log
+  lines, issues, line diffs and drafts. Pure functions with unit tests.
+- `activity.rs`, `usage.rs`, `accounts.rs`, `tools.rs`, `settings.rs`, `charts.rs`: the
+  screens and their inline SVG charts.
+- `assets/`: plain CSS (the theme tokens; dark by default), one script that only
+  enhances (live refresh without overlapping reads, theme, copy, unsaved-edit warning)
+  and `legacy.js` for `/management.html`. Pages allow no inline script or style.
+
+Every link is relative, so the dashboard works under a reverse-proxy prefix. The visual
+system: colour means state (green ready, amber limited, red failed, blue live), Host
+Grotesk at 14 px with tabular figures, 44 px touch targets up to tablet width, tabs at the
+bottom on phones, and a detail beside its list from 1100 px or as a sheet below that.
+`tests/gateway_dashboard.rs` covers sign-in, sessions, CSRF, headers, every screen and
+fragment, the 412 conflict page and the sign-in flows against local fake providers.
 
 ## Run the relevant tests
 
@@ -88,6 +127,7 @@ Fixtures live under `tests/<concern>/fixtures`; their original provenance is ret
 cargo test -p cliproxy-internal providers::xai
 cargo test -p cliproxy-internal --test gateway_soonest_reset
 cargo test -p cliproxy-internal --test translation_request_pair_contract
+cargo test -p cliproxy-internal --test gateway_dashboard
 ```
 
 Use private auth directories, local peers and an environment that blocks external

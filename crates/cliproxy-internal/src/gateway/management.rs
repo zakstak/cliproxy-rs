@@ -14,7 +14,7 @@ use axum::extract::{DefaultBodyLimit, OriginalUri, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, any, get};
+use axum::routing::{MethodRouter, any};
 use axum::{Router, middleware};
 use serde_json::{Value, json};
 
@@ -23,19 +23,19 @@ use crate::runtime::scheduler::{ErrorRule, Policy};
 
 mod access;
 mod affinity;
-mod api_call;
-mod auth_files;
+pub(crate) mod api_call;
+pub(crate) mod auth_files;
 mod auth_index;
-mod history;
+pub(crate) mod history;
 pub(crate) mod legacy;
-mod logs;
+pub(crate) mod logs;
 pub(crate) mod multipart;
 mod no_route;
-mod oauth;
+pub(crate) mod oauth;
 pub mod observability;
 mod siwc;
 pub use access::cors;
-pub(crate) use access::{Cors, cors_headers};
+pub(crate) use access::{Cors, VERSION, cors_headers, from_another_website};
 
 pub struct Management {
     pub(crate) rt: Arc<Runtime>,
@@ -75,6 +75,8 @@ pub struct Management {
     /// The zone log line timestamps are parsed in (Go `time.Local` when `None`).
     pub(crate) log_zone: logs::Zone,
     access: access::Access,
+    /// The dashboard's sessions and limit readings.
+    pub(crate) dashboard: crate::gateway::dashboard::Dashboard,
 }
 
 #[derive(Default)]
@@ -91,7 +93,8 @@ pub struct Options {
     pub latest_release_url: Option<String>,
     /// Overrides CLIPROXY_NO_UPDATE_CHECK (tests only).
     pub update_check_disabled: Option<bool>,
-    /// One local base URL for every provider's login endpoints (tests only).
+    /// One local base URL for every provider's login endpoints, and for the usage
+    /// endpoints the dashboard's limit checks call (tests only).
     pub login_base: Option<String>,
     /// Receives the state of every management login once its worker has finished,
     /// saved, failed or cancelled (tests only).
@@ -114,7 +117,19 @@ impl Management {
         self.access.available()
     }
 
-    /// Go `AuthenticateManagementKey` for callers outside HTTP (the RESP protocol).
+    /// The client address management access rules use (after trusted-proxy resolution).
+    pub(crate) fn client_ip(&self, peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> String {
+        self.access.client_ip(peer, headers)
+    }
+
+    /// The remote and secret rules of [`Self::authenticate_key`], for the dashboard's
+    /// signed-in sessions, which stand for a key already checked.
+    pub(crate) fn admits(&self, cfg: &Config, local: bool) -> Result<(), (StatusCode, String)> {
+        self.access.admits(cfg, local)
+    }
+
+    /// Go `AuthenticateManagementKey` for callers outside the management guard (the RESP
+    /// protocol and the dashboard's sign-in).
     pub(crate) async fn authenticate_key(
         &self,
         ip: &str,
@@ -173,7 +188,9 @@ impl Management {
             log_dir,
             auth_dir,
             log_zone,
+            dashboard: crate::gateway::dashboard::Dashboard::default(),
         });
+        state.dashboard.config_published(&cfg);
         oauth::install_callback_sink(&state);
         access::start_purge(&state);
         state
@@ -265,6 +282,7 @@ impl Management {
         }
         all.extend(credentials::from_config(&cfg));
         self.access.config_published(&cfg);
+        self.dashboard.config_published(&cfg);
         crate::gateway::logging::configure(&cfg);
         self.rt.usage_queue().configure(self.access.available(), &cfg);
         // Retention applies live; another backend or path needs a restart.
@@ -712,10 +730,7 @@ pub fn router(state: Arc<Management>) -> Router {
         );
     router
         .fallback(no_route::no_route)
-        .route("/management.html", get(panel))
-        .route("/assets/{*path}", get(panel))
-        .route("/fonts/{*path}", get(panel))
-        .route("/favicon.svg", get(panel))
+        .merge(crate::gateway::dashboard::router())
         // gin reads management bodies without a size limit (uploads, config writes);
         // they are only read after authentication.
         .layer(DefaultBodyLimit::disable())
@@ -1283,20 +1298,4 @@ async fn legacy_yaml(State(state): State<Arc<Management>>) -> Response {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], bytes).into_response(),
         Err(_) => error(404, "not_found"),
     }
-}
-
-include!(concat!(env!("OUT_DIR"), "/dashboard.rs"));
-
-async fn panel(State(state): State<Arc<Management>>, OriginalUri(uri): OriginalUri) -> Response {
-    if state.rt.config().management.disable_control_panel {
-        return error(404, "not_found");
-    }
-    let Some((bytes, mime)) = dashboard_asset(uri.path()) else {
-        return error(404, "not_found");
-    };
-    (
-        [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")],
-        bytes,
-    )
-        .into_response()
 }

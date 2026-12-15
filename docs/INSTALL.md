@@ -44,7 +44,7 @@ install -m 0755 target/release/cliproxy ~/.local/bin/cliproxy
 
 The WebRTC media relay is an optional feature and is disabled in default builds and the Docker image. To include it, build with `cargo build --release -p cliproxy --features cliproxy-internal/media-relay`.
 
-The dashboard in `ui/dist` is committed, so Node is not needed for a normal build. To change the dashboard, see [ui/README.md](../ui/README.md); rebuild the UI before building the binary.
+The dashboard is server-rendered Rust compiled into the binary; no Node or browser build is involved.
 
 ## Docker
 
@@ -140,7 +140,7 @@ A named volume avoids host file ownership differences: the volume starts with th
    docker run -d --name cliproxy --restart unless-stopped -p 127.0.0.1:8317:8317 -p 127.0.0.1:54545:54545 -p 127.0.0.1:1455:1455 -p 127.0.0.1:51121:51121 -v cliproxy-data:/data cliproxy-rs
    ```
 
-5. Check it with `curl http://127.0.0.1:8317/healthz`, then open `http://127.0.0.1:8317/management.html`.
+5. Check it with `curl http://127.0.0.1:8317/healthz`, then open `http://127.0.0.1:8317/dashboard/`.
 
 The volume keeps the config and every signed-in account when you remove and recreate the container, for example to move to a newer image. `--restart unless-stopped` starts the proxy again when the container runtime starts.
 
@@ -171,7 +171,7 @@ After building the binary, set it up by hand:
 
    Keep a copy of the management key: on first start the server replaces it in `config.yaml` with a bcrypt hash. [CONFIGURATION.md](CONFIGURATION.md) describes supported settings. Configs that enable removed providers, native plugins, or refused Codex settings fail with migration guidance; see [Moving from Go](MIGRATING-FROM-GO.md).
 2. Start the server: `cliproxy --config config.yaml`. With no `--config`, it reads `config.yaml` in the current directory. Check it with `curl http://127.0.0.1:8317/healthz`, which answers `{"status":"ok"}`.
-3. Open `/management.html` and sign in with your management key. Add provider API keys or connect accounts. Terminal sign-in flags are `--claude-login`, `--codex-login`, `--codex-device-login`, `--meta-login`, and `--xai-login`. Add `--no-browser` on a machine without a browser. Read [Accounts and provider terms](../README.md#accounts-and-provider-terms) before connecting a subscription.
+3. Open `/dashboard/` and sign in with your management key. Add provider API keys or connect accounts. Terminal sign-in flags are `--claude-login`, `--codex-login`, `--codex-device-login`, `--meta-login`, and `--xai-login`. Add `--no-browser` on a machine without a browser. Read [Accounts and provider terms](../README.md#accounts-and-provider-terms) before connecting a subscription.
 4. Point your tool at the proxy using the separate client key. The dashboard's **Use with tools** page and [CLIENTS.md](CLIENTS.md) have the settings.
 
 Go-style single-dash flags such as `-config config.yaml` work too.

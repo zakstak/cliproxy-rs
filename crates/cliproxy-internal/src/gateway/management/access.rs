@@ -189,6 +189,21 @@ impl Access {
         }
     }
 
+    /// The remote policy, then a configured secret: the checks of [`Self::authenticate`]
+    /// after the ban and before the key. The dashboard applies them to every signed-in
+    /// request, so turning remote management off or removing the secret takes effect at
+    /// once.
+    pub(crate) fn admits(&self, cfg: &Config, local: bool) -> Result<(), (StatusCode, String)> {
+        let allow_remote = cfg.management.allow_remote || !self.env_secret.is_empty();
+        if !local && !allow_remote {
+            return Err((StatusCode::FORBIDDEN, "remote management disabled".into()));
+        }
+        if cfg.management.secret_key.is_empty() && self.env_secret.is_empty() && !(local && self.local_secret) {
+            return Err((StatusCode::FORBIDDEN, "remote management key not set".into()));
+        }
+        Ok(())
+    }
+
     /// Go `AuthenticateManagementKey`. The error is the status and `error` text.
     pub(crate) async fn authenticate(
         &self,
@@ -214,14 +229,8 @@ impl Access {
                 entry.count = 0;
             }
         }
-        let allow_remote = cfg.management.allow_remote || !self.env_secret.is_empty();
-        if !local && !allow_remote {
-            return Err((StatusCode::FORBIDDEN, "remote management disabled".into()));
-        }
+        self.admits(cfg, local)?;
         let secret = cfg.management.secret_key.clone();
-        if secret.is_empty() && self.env_secret.is_empty() && !(local && self.local_secret) {
-            return Err((StatusCode::FORBIDDEN, "remote management key not set".into()));
-        }
         // Go counts a missing key too; here only a wrong key does, so a request any page
         // or RESP client can send without a key cannot lock out the dashboard.
         if provided.is_empty() {
@@ -333,7 +342,7 @@ pub(crate) async fn guard(State(state): State<Arc<Management>>, req: Request, ne
 /// counts towards a ban. The browser's `Sec-Fetch-Site` decides when present, since a
 /// reverse proxy may rewrite `Host`; without it, an `Origin` must name the request's
 /// own host. A request with neither (curl, the TUI, a script) is not a website's.
-fn from_another_website(req: &Request) -> bool {
+pub(crate) fn from_another_website(req: &Request) -> bool {
     let headers = req.headers();
     match headers.get("sec-fetch-site") {
         Some(_) => crate::gateway::access::cross_site(headers),
@@ -348,15 +357,18 @@ fn from_another_website(req: &Request) -> bool {
 pub(crate) struct Cors(Option<HeaderValue>);
 
 impl Cors {
-    /// Go grants every origin (`*`). cliproxy-rs grants none on management routes, and
+    /// Go grants every origin (`*`). cliproxy-rs grants none on management and dashboard
+    /// routes, and
     /// in the keyless local-only mode only a loopback origin the access check admits,
     /// echoed back (docs/DIFFERENCES-FROM-GO.md "CORS").
     fn of(rt: &crate::runtime::Runtime, req: &Request) -> Self {
         let path = super::percent_decode(req.uri().path());
-        let management = ["/v0/management", "/v8/management"].iter().any(|base| {
-            path.strip_prefix(base)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        });
+        let management = ["/v0/management", "/v8/management", "/dashboard", "/management.html"]
+            .iter()
+            .any(|base| {
+                path.strip_prefix(base)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
         Self(if management {
             None
         } else if crate::gateway::access::local_only(rt, &rt.config()) {

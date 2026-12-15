@@ -294,17 +294,13 @@ async fn real_http_config_rejections_comments_publication_and_panel_assets() {
     let html = client.get(format!("{base}/management.html")).send().await.unwrap();
     assert_eq!(html.status(), 200);
     let html = html.text().await.unwrap();
-    for piece in html
-        .split('"')
-        .filter(|p| p.starts_with("./assets/") || p.starts_with("./fonts/"))
-    {
+    // The former dashboard's address forwards to the server-rendered one, whose script
+    // and assets are served beside it.
+    let pieces: Vec<&str> = html.split('"').filter(|p| p.starts_with("dashboard/static/")).collect();
+    assert!(!pieces.is_empty(), "{html}");
+    for piece in pieces {
         assert_eq!(
-            client
-                .get(format!("{base}/{}", piece.trim_start_matches("./")))
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            client.get(format!("{base}/{piece}")).send().await.unwrap().status(),
             200,
             "asset {piece}"
         );

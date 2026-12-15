@@ -9,7 +9,7 @@ cliproxy-rs reads CLIProxyAPI configuration and credential files for Claude, Cod
 - The hashed management key. Go and cliproxy-rs both hash a plaintext `management.secret-key` with bcrypt on start and write the hash back, and each accepts the other's hash.
 - Client keys in `access.api-keys`, provider keys under `api-keys` for Claude, Codex, xAI and Meta, model aliases and exclusions, payload rules, proxies, routing strategy, retries and cooldowns. A config that sets a removed provider's keys or settings (`openai-compatibility`, `gemini-api-key`, `vertex-api-key`, `antigravity`, `ws-auth: true`, ...) does not load until they are removed; the error names each one.
 - The retained OpenAI and Anthropic client routes (`/v1/...`, `/backend-api/codex/...`) and the Responses WebSocket. Gemini routes under `/v1beta/...` return `410 Gone`.
-- The v8 Management API at `/v8/management`, apart from the gaps below, and the dashboard at `/management.html`.
+- The v8 Management API at `/v8/management`, apart from the gaps below. The dashboard is a different, server-rendered one at `/dashboard/`; `/management.html` forwards there.
 
 When a setting is changed through the dashboard or the Management API, cliproxy-rs edits only that key and keeps the rest of the text and its comments. As in Go, that first write also converts a flat legacy config to the v8 layout and moves keys that are not v8 settings into comments instead of deleting them. The dashboard's raw editor saves the text you submit.
 
@@ -21,7 +21,7 @@ The way back works too. In our tests against fake sign-in servers, Go 6fecc6e li
 2. Back up `config.yaml` and the credential directory. They hold OAuth refresh tokens, so keep the backup private.
 3. Check your command line against the flag list below. Removed provider modes exit with a migration error. Remove any `plugins` section from `config.yaml` ([Native plugins](#native-plugins)) and the refused settings listed above.
 4. Start cliproxy-rs with the same config: `cliproxy --config /path/to/config.yaml`.
-5. Open `/management.html` and check that your credentials are listed and healthy, then send a test request with one of your client keys.
+5. Open `/dashboard/` and check that your credentials are listed and healthy, then send a test request with one of your client keys.
 
 For a systemd service, replace the binary and keep your config and credential paths. The default Docker image expects `/data/config.yaml` and runs as UID/GID 10001. Update mounts and permissions, or override `--config` and set an accessible `oauth.auth-dir` to keep existing paths. [INSTALL.md](INSTALL.md#docker) covers volume ownership, listen address and management access.
 
@@ -55,7 +55,7 @@ Operator-visible differences:
 - The plugin, plugin store and plugin quota routes answer `410` ([Native plugins](#native-plugins)).
 - Management routes refuse browser requests from other websites with `403` before checking the key, and send no CORS headers. The dashboard served by the proxy, scripts and the TUI are unaffected. A request with no key no longer counts towards the 30-minute block; only wrong keys do ([details](DIFFERENCES-FROM-GO.md#keyless-proxy-and-browser-requests)).
 
-The bundled dashboard checks which server it is talking to and disables unavailable actions.
+The built-in dashboard at `/dashboard/` is rendered by the server and runs the Management API's own handlers. You sign in once with the management key and the browser keeps a session cookie, not the key ([details](DIFFERENCES-FROM-GO.md#deliberate-differences)).
 
 ## Differences from Go
 

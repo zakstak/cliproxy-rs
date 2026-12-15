@@ -1,0 +1,1108 @@
+//! The server-rendered dashboard over a served gateway with a private auth-dir, a local
+//! history store and no provider traffic: sign-in and its management-key rules, session
+//! lifetime, CSRF and origin checks, security headers, every screen and live fragment,
+//! compare-and-swap config writes and their 412 conflict page, `/management.html` and
+//! the static assets, and that the management key never reaches a page.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use cliproxy_internal::config::Config;
+use cliproxy_internal::gateway::management::{self, Management};
+use cliproxy_internal::persistence::history::{EventEntry, HistoryStore, Level, RequestEntry, UnixMillis};
+use cliproxy_internal::providers::Executors;
+use cliproxy_internal::providers::claude::ClaudeExecutor;
+use cliproxy_internal::runtime::Runtime;
+use cliproxy_internal::runtime::history::Recorder;
+use cliproxy_internal::storage::SqliteHistory;
+
+const KEY: &str = "fake-management-only";
+
+struct Dash {
+    dir: PathBuf,
+    base: String,
+    rt: Arc<Runtime>,
+    client: cliproxy_internal::net::Client,
+    cookie: Mutex<String>,
+    csrf: Mutex<String>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Dash {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Page {
+    status: u16,
+    headers: cliproxy_internal::net::header::HeaderMap,
+    body: String,
+}
+
+impl Page {
+    fn header(&self, name: &str) -> String {
+        self.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    }
+    fn location(&self) -> String {
+        self.header("location")
+    }
+}
+
+fn csrf_of(body: &str) -> Option<String> {
+    let at = body.find("name=\"_csrf\" value=\"")? + "name=\"_csrf\" value=\"".len();
+    Some(body[at..at + 64].to_owned())
+}
+
+/// A disposable server: `extra` is appended to the config, `secret` decides whether a
+/// management key is set, `options` are the management options.
+async fn serve(name: &str, extra: &str, secret: bool, options: management::Options) -> Dash {
+    let dir = std::env::temp_dir().join(format!("dashboard-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("auth")).unwrap();
+    // A disabled fake account, as the former dashboard's sandbox fixture.
+    std::fs::write(
+        dir.join("auth/claude-fixture.json"),
+        r#"{"type":"claude","access_token":"fake-disabled-token","email":"operator@example.invalid","disabled":true}"#,
+    )
+    .unwrap();
+    let path = dir.join("config.yaml");
+    let secret = if secret {
+        format!("management:\n  secret-key: '{}'\n", bcrypt::hash(KEY, 4).unwrap())
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        &path,
+        format!(
+            "config-version: 8\n{secret}oauth:\n  auth-dir: {}\naccess:\n  api-keys: [orb-client-test-only]\nrouting:\n  strategy: round-robin\n  retry:\n    request-retry: 3\napi-keys:\n  claude:\n    - name: Local test gateway\n      base-url: http://127.0.0.1:9\n      keys:\n        - api-key: sk-fake-provider-0001\n{extra}",
+            dir.join("auth").display()
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let credentials = cliproxy_internal::config::credentials::load(&cfg);
+    let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
+        cfg,
+        credentials,
+        Executors {
+            claude: ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    ));
+    let options = management::Options {
+        auth_dir: Some(dir.join("auth")),
+        management_password: Some(String::new()),
+        update_check_disabled: Some(true),
+        ..options
+    };
+    let state = Management::with_options(rt.clone(), path, options);
+    let app = cliproxy_internal::gateway::app(rt.clone(), management::router(state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    Dash {
+        dir,
+        base,
+        rt,
+        // The net client never follows redirects.
+        client: cliproxy_internal::net::Client::new(),
+        cookie: Mutex::default(),
+        csrf: Mutex::default(),
+        server,
+    }
+}
+
+impl Dash {
+    async fn send(&self, req: cliproxy_internal::net::RequestBuilder) -> Page {
+        let cookie = self.cookie.lock().unwrap().clone();
+        let req = if cookie.is_empty() {
+            req
+        } else {
+            req.header("cookie", cookie)
+        };
+        let r = req.send().await.unwrap();
+        let status = r.status().as_u16();
+        let headers = r.headers().clone();
+        let body = r.text().await.unwrap_or_default();
+        if let Some(token) = csrf_of(&body) {
+            *self.csrf.lock().unwrap() = token;
+        }
+        Page { status, headers, body }
+    }
+
+    async fn get(&self, path: &str) -> Page {
+        self.send(self.client.get(format!("{}{path}", self.base))).await
+    }
+
+    /// A form post from this origin, with the session's CSRF token unless the form names one.
+    async fn post(&self, path: &str, form: &[(&str, &str)]) -> Page {
+        self.post_with(path, form, &[("origin", self.base.as_str())]).await
+    }
+
+    async fn post_with(&self, path: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Page {
+        let token = self.csrf.lock().unwrap().clone();
+        let mut fields: Vec<(String, String)> = form.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        if !form.iter().any(|(k, _)| *k == "_csrf") && !token.is_empty() {
+            fields.push(("_csrf".into(), token));
+        }
+        let body: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter())
+            .finish();
+        let mut req = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        self.send(req).await
+    }
+
+    async fn sign_in(&self) -> Page {
+        let p = self
+            .post_with(
+                "/dashboard/sign-in",
+                &[("key", KEY), ("_csrf", "")],
+                &[("origin", self.base.as_str())],
+            )
+            .await;
+        let set = p.header("set-cookie");
+        if let Some(pair) = set.split(';').next().filter(|_| p.status == 303) {
+            *self.cookie.lock().unwrap() = pair.to_owned();
+        }
+        // The first page carries the session's CSRF token.
+        self.get("/dashboard/activity").await;
+        p
+    }
+
+    fn session_id(&self) -> String {
+        self.cookie
+            .lock()
+            .unwrap()
+            .trim_start_matches("cliproxy_dashboard=")
+            .to_owned()
+    }
+
+    async fn management_put(&self, path: &str, body: &str) -> u16 {
+        self.client
+            .put(format!("{}/v8/management/{path}", self.base))
+            .bearer_auth(KEY)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+}
+
+async fn with_history(d: &Dash) {
+    let store = Arc::new(SqliteHistory::open_in_memory().unwrap());
+    let now = chrono::Utc::now().timestamp_millis();
+    let index =
+        d.rt.store()
+            .snapshot()
+            .iter()
+            .find(|c| c.provider == "claude" && c.attributes.contains_key("api_key"))
+            .map(|c| cliproxy_internal::config::credentials::auth_index(c))
+            .unwrap_or_default();
+    let entry = |at: i64, failed: bool| RequestEntry {
+        at: UnixMillis(at),
+        request_id: format!("req-0000{at}"),
+        provider: "claude".into(),
+        model: "claude-sonnet-4-5".into(),
+        endpoint: "POST /v1/messages".into(),
+        auth_index: index.clone(),
+        failed,
+        status: if failed { 529 } else { 200 },
+        fail_body: if failed {
+            r#"{"error":{"message":"overloaded"}}"#.into()
+        } else {
+            String::new()
+        },
+        usage_reported: true,
+        input_tokens: 8,
+        cache_read_tokens: 2,
+        output_tokens: 3,
+        total_tokens: 11,
+        latency_ms: 840,
+        ttft_ms: 300,
+        ..RequestEntry::default()
+    };
+    store
+        .append_requests(vec![entry(now - 120_000, false), entry(now - 60_000, true)])
+        .await
+        .unwrap();
+    store
+        .append_events(vec![EventEntry {
+            at: UnixMillis(now - 60_000),
+            level: Level::Warn,
+            request_id: format!("req-0000{}", now - 60_000),
+            line: "[2026-11-15 14:02:11] [0000abcd] [warn ] upstream answered 529".into(),
+        }])
+        .await
+        .unwrap();
+    d.rt.usage_queue().set_history(Recorder::start(store, 0));
+}
+
+fn assert_strict_headers(p: &Page) {
+    let csp = p.header("content-security-policy");
+    for part in [
+        "default-src 'self'",
+        "script-src 'self'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+    ] {
+        assert!(csp.contains(part), "{csp}");
+    }
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
+    assert_eq!(p.header("x-frame-options"), "DENY");
+    assert_eq!(p.header("referrer-policy"), "no-referrer");
+    assert_eq!(p.header("cache-control"), "no-store");
+    assert_eq!(p.header("x-content-type-options"), "nosniff");
+}
+
+#[tokio::test]
+async fn sign_in_sets_a_strict_session_cookie() {
+    let d = serve("signin", "", true, Default::default()).await;
+    let form = d.get("/dashboard/sign-in").await;
+    assert_eq!(form.status, 200);
+    assert!(form.body.contains("Management key"));
+    let p = d.sign_in().await;
+    assert_eq!(p.status, 303);
+    assert_eq!(p.location(), "activity");
+    let cookie = p.header("set-cookie");
+    let id = d.session_id();
+    assert_eq!(id.len(), 64, "{cookie}");
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(cookie.contains("; HttpOnly"), "{cookie}");
+    assert!(cookie.contains("; SameSite=Strict"), "{cookie}");
+    // Plain HTTP: no Secure. No Path: the browser scopes it to the sign-in URL's
+    // directory, `/dashboard`, whatever prefix a reverse proxy adds.
+    assert!(!cookie.contains("Secure"), "{cookie}");
+    assert!(!cookie.to_ascii_lowercase().contains("path="), "{cookie}");
+    assert!(!cookie.contains("Max-Age"), "a session cookie: {cookie}");
+    let page = d.get("/dashboard/activity").await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("Sign out"));
+    assert!(!page.body.contains(&id), "the session id is never rendered");
+    // Signed in, the sign-in page moves on.
+    assert_eq!(d.get("/dashboard/sign-in").await.location(), "activity");
+    assert_eq!(d.get("/dashboard/").await.location(), "activity");
+}
+
+#[tokio::test]
+async fn a_wrong_key_fails_and_counts_toward_the_lockout() {
+    let d = serve("lockout", "", true, Default::default()).await;
+    for _ in 0..5 {
+        let p = d
+            .post_with(
+                "/dashboard/sign-in",
+                &[("key", "wrong-key"), ("_csrf", "")],
+                &[("origin", &d.base)],
+            )
+            .await;
+        assert_eq!(p.status, 401);
+        assert!(p.body.contains("That key is not right"), "{}", p.body);
+        assert!(p.header("set-cookie").is_empty());
+        assert!(!p.body.contains("wrong-key"), "the typed key is not echoed");
+    }
+    // The fifth wrong key banned this address: even the right key is refused now.
+    let p = d
+        .post_with(
+            "/dashboard/sign-in",
+            &[("key", KEY), ("_csrf", "")],
+            &[("origin", &d.base)],
+        )
+        .await;
+    assert_eq!(p.status, 403);
+    assert!(
+        p.body.contains("IP banned due to too many failed attempts"),
+        "{}",
+        p.body
+    );
+    // The Management API shares the same lockout.
+    let api = d
+        .client
+        .get(format!("{}/v8/management/config", d.base))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api.status().as_u16(), 403);
+    // A cross-site sign-in is refused before it can count.
+    let d = serve("lockout-site", "", true, Default::default()).await;
+    for _ in 0..6 {
+        let p = d
+            .post_with(
+                "/dashboard/sign-in",
+                &[("key", "wrong-key"), ("_csrf", "")],
+                &[("origin", "http://evil.example")],
+            )
+            .await;
+        assert_eq!(p.status, 403);
+    }
+    assert_eq!(
+        d.sign_in().await.status,
+        303,
+        "refused website posts never banned the address"
+    );
+}
+
+#[tokio::test]
+async fn remote_access_is_denied_while_allow_remote_is_off() {
+    // The loopback test client is a trusted proxy, so X-Forwarded-For decides the address.
+    let extra = "server:\n  trusted-proxies: ['127.0.0.1']\n";
+    let d = serve("remote", extra, true, Default::default()).await;
+    let remote = [("origin", d.base.as_str()), ("x-forwarded-for", "203.0.113.9")];
+    let p = d
+        .post_with("/dashboard/sign-in", &[("key", KEY), ("_csrf", "")], &remote)
+        .await;
+    assert_eq!(p.status, 403);
+    assert!(p.body.contains("only from its own machine"), "{}", p.body);
+    // A session from this machine does not carry over to a remote address.
+    assert_eq!(d.sign_in().await.status, 303);
+    let page = d
+        .send(
+            d.client
+                .get(format!("{}/dashboard/accounts", d.base))
+                .header("x-forwarded-for", "203.0.113.9"),
+        )
+        .await;
+    assert_eq!(page.status, 403);
+    assert_eq!(d.get("/dashboard/accounts").await.status, 200);
+}
+
+#[tokio::test]
+async fn management_is_disabled_without_a_secret() {
+    let d = serve("nosecret", "", false, Default::default()).await;
+    let p = d.get("/dashboard/sign-in").await;
+    assert_eq!(p.status, 404);
+    assert!(
+        p.body.contains("The management API is off on this server"),
+        "{}",
+        p.body
+    );
+    let p = d
+        .post_with(
+            "/dashboard/sign-in",
+            &[("key", KEY), ("_csrf", "")],
+            &[("origin", &d.base)],
+        )
+        .await;
+    assert_eq!(p.status, 404);
+    assert!(p.header("set-cookie").is_empty());
+}
+
+#[tokio::test]
+async fn sessions_end_on_sign_out_and_on_a_new_key() {
+    let d = serve("signout", "", true, Default::default()).await;
+    d.sign_in().await;
+    let old = d.cookie.lock().unwrap().clone();
+    let out = d.post("/dashboard/sign-out", &[]).await;
+    assert_eq!(out.status, 303);
+    assert_eq!(out.location(), "sign-in");
+    let cleared = out.header("set-cookie");
+    assert!(
+        cleared.starts_with("cliproxy_dashboard=;") && cleared.contains("Max-Age=0"),
+        "{cleared}"
+    );
+    *d.cookie.lock().unwrap() = old;
+    assert_eq!(
+        d.get("/dashboard/activity").await.location(),
+        "sign-in",
+        "the old cookie is dead"
+    );
+    assert_eq!(d.get("/dashboard/activity?fragment=1").await.status, 401);
+
+    // A new management key ends every session.
+    d.sign_in().await;
+    assert_eq!(d.get("/dashboard/activity").await.status, 200);
+    assert_eq!(
+        d.management_put("config/management/secret-key", "\"another-fake-key\"")
+            .await,
+        200
+    );
+    assert_eq!(d.get("/dashboard/activity").await.location(), "sign-in");
+}
+
+#[tokio::test]
+async fn writes_need_the_csrf_token_and_the_same_origin() {
+    let d = serve("csrf", "", true, Default::default()).await;
+    d.sign_in().await;
+    let watch = [("action", "stop")];
+    let p = d
+        .post("/dashboard/activity/watch", &[("action", "stop"), ("_csrf", "")])
+        .await;
+    assert_eq!(p.status, 403, "no token");
+    let p = d
+        .post(
+            "/dashboard/activity/watch",
+            &[("action", "stop"), ("_csrf", &"0".repeat(64))],
+        )
+        .await;
+    assert_eq!(p.status, 403, "another token");
+    let p = d
+        .post_with(
+            "/dashboard/activity/watch",
+            &watch,
+            &[("origin", "http://evil.example")],
+        )
+        .await;
+    assert_eq!(p.status, 403, "cross-site origin");
+    let p = d
+        .post_with(
+            "/dashboard/activity/watch",
+            &watch,
+            &[("origin", &d.base), ("sec-fetch-site", "cross-site")],
+        )
+        .await;
+    assert_eq!(p.status, 403, "Sec-Fetch-Site decides");
+    let p = d.post_with("/dashboard/activity/watch", &watch, &[]).await;
+    assert_eq!(p.status, 403, "neither header");
+    let p = d
+        .post_with(
+            "/dashboard/activity/watch",
+            &watch,
+            &[("sec-fetch-site", "same-origin")],
+        )
+        .await;
+    assert_eq!(p.status, 303);
+    let p = d.post("/dashboard/activity/watch", &watch).await;
+    assert_eq!(p.status, 303);
+}
+
+#[tokio::test]
+async fn pages_carry_strict_security_headers() {
+    let d = serve("headers", "", true, Default::default()).await;
+    assert_strict_headers(&d.get("/dashboard/sign-in").await);
+    d.sign_in().await;
+    for path in ["/dashboard/activity", "/dashboard/settings", "/management.html"] {
+        let p = d.get(path).await;
+        assert_strict_headers(&p);
+        assert!(!p.headers.contains_key("access-control-allow-origin"), "{path}");
+    }
+    // A page never loads script or style from anywhere else, and carries no inline script.
+    let page = d.get("/dashboard/accounts").await.body;
+    assert!(!page.contains("<script>"), "no inline script");
+    assert!(!page.contains("style=\""), "no inline style");
+    assert!(
+        !page.contains("http://") || !page.contains("<script src=\"http"),
+        "no remote script"
+    );
+}
+
+#[tokio::test]
+async fn every_screen_and_fragment_renders_with_fixture_data() {
+    let d = serve("screens", "", true, Default::default()).await;
+    with_history(&d).await;
+    d.sign_in().await;
+    let account =
+        d.rt.store()
+            .snapshot()
+            .iter()
+            .find(|c| c.provider == "claude" && !c.attributes.contains_key("api_key"))
+            .map(|c| cliproxy_internal::config::credentials::auth_index(c))
+            .unwrap();
+    let screens: Vec<(String, &str)> = vec![
+        (
+            "/dashboard/activity".into(),
+            "Requests that finished in the last 15 minutes",
+        ),
+        ("/dashboard/activity?charts=full&span=60".into(), "Requests per account"),
+        ("/dashboard/activity?failed=1".into(), "overloaded"),
+        ("/dashboard/activity?open=1".into(), "Request ID"),
+        ("/dashboard/activity?open=2&log=1".into(), "Full request log"),
+        ("/dashboard/activity/server".into(), "upstream answered 529"),
+        ("/dashboard/activity/server?open=1".into(), "server local time"),
+        ("/dashboard/activity/server?files=1".into(), "Saved failed requests"),
+        ("/dashboard/usage".into(), "Requests per hour"),
+        ("/dashboard/usage?period=7d&group=model".into(), "claude-sonnet-4-5"),
+        ("/dashboard/accounts".into(), "operator@example.invalid"),
+        (format!("/dashboard/accounts/{account}"), "Routing, file and removal"),
+        (
+            format!("/dashboard/accounts/{account}?provider=claude"),
+            "<h3>Models</h3>",
+        ),
+        (
+            format!("/dashboard/accounts/{account}?confirm=delete"),
+            "Delete operator@example.invalid",
+        ),
+        ("/dashboard/add-account".into(), "Upload credential files instead"),
+        ("/dashboard/add-account?provider=xai&method=key".into(), "xAI API key"),
+        ("/dashboard/tools".into(), "Claude Code configuration"),
+        ("/dashboard/tools?tool=codex&manage=1".into(), "Client keys"),
+        ("/dashboard/settings".into(), "Which account takes the next request"),
+        ("/dashboard/settings/keys".into(), "Local test gateway"),
+        ("/dashboard/settings/models?channel=codex".into(), "Excluded models"),
+        ("/dashboard/settings/payload?kind=filter".into(), "Add a filter rule"),
+        ("/dashboard/settings/config".into(), "config.yaml"),
+        ("/dashboard/settings/system".into(), "Check for a newer version"),
+        ("/dashboard/sign-out".into(), "Sign out and discard"),
+    ];
+    for (path, want) in &screens {
+        let p = d.get(path).await;
+        assert_eq!(p.status, 200, "{path}: {}", p.body);
+        assert!(p.body.contains(want), "{path} lacks {want:?}");
+        assert!(p.body.contains("data-theme") || !p.body.contains("<html lang=\"en\" data-theme=\"light\""));
+        assert!(p.body.starts_with("<!DOCTYPE html>"), "{path}");
+    }
+    // Usage draws the server's twenty ten-minute buckets per account; an account the
+    // server reports none for would read as unknown (model tests), never as zero.
+    let usage = d.get("/dashboard/usage").await.body;
+    assert!(usage.contains("Last 200 minutes, per account"));
+    assert_eq!(usage.matches("min ago: ").count() % 20, 0, "twenty buckets per account");
+    assert!(
+        usage.contains("200 min ago: 0 requests"),
+        "a reported zero is drawn as zero"
+    );
+    // The live regions answer on their own for the refresh script.
+    for (path, poll) in [
+        ("/dashboard/activity?fragment=1", Some("3000")),
+        ("/dashboard/activity/server?fragment=1", Some("3000")),
+        ("/dashboard/accounts?fragment=1", Some("10000")),
+        ("/dashboard/usage?fragment=1", None),
+    ] {
+        let p = d.get(path).await;
+        assert_eq!(p.status, 200, "{path}");
+        let head = &p.body[..p.body.find('>').unwrap()];
+        assert!(
+            head.starts_with("<div") && head.contains("id=\"live\""),
+            "{path}: {head}"
+        );
+        assert!(!p.body.contains("<html"), "{path}");
+        if let Some(every) = poll {
+            assert!(p.body.contains(&format!("data-poll=\"{every}\"")), "{path}");
+        }
+    }
+    // An open detail holds the list still: no refresh.
+    assert!(
+        !d.get("/dashboard/activity?open=1&fragment=1")
+            .await
+            .body
+            .contains("data-poll")
+    );
+    // Dark is the default; a theme choice is a cookie the server renders.
+    assert!(!d.get("/dashboard/settings").await.body.contains("data-theme=\"light\""));
+    let p = d.post("/dashboard/theme", &[("theme", "light")]).await;
+    assert_eq!(p.status, 303);
+    let theme = p.header("set-cookie");
+    assert!(
+        theme.starts_with("cliproxy_theme=light;") && theme.contains("HttpOnly"),
+        "{theme}"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_config_save_shows_the_412_conflict_page() {
+    let d = serve("conflict", "", true, Default::default()).await;
+    d.sign_in().await;
+    d.get("/dashboard/settings/config").await;
+    assert_eq!(
+        d.post("/dashboard/settings/config/open", &[("path", "routing")])
+            .await
+            .status,
+        303
+    );
+    let page = d.get("/dashboard/settings/config").await.body;
+    assert!(page.contains("routing-text"), "the editor is open");
+    // Someone else changes the same section meanwhile.
+    assert_eq!(d.management_put("config/routing/strategy", "\"fill-first\"").await, 200);
+    let mine = "{\n  \"retry\": {\n    \"request-retry\": 5\n  },\n  \"strategy\": \"round-robin\"\n}";
+    let review = d
+        .post(
+            "/dashboard/settings/config/review",
+            &[("path", "routing"), ("text", mine)],
+        )
+        .await;
+    assert_eq!(review.status, 303);
+    let reviewed = d.get("/dashboard/settings/config").await.body;
+    assert!(reviewed.contains("Your changes to routing"), "review shows the diff");
+    let write = d.post("/dashboard/settings/config/write", &[("path", "routing")]).await;
+    assert_eq!(write.status, 412);
+    assert!(
+        write.body.contains("changed on the server since you started editing"),
+        "{}",
+        write.body
+    );
+    assert!(
+        write.body.contains("Continue from the server&#39;s copy")
+            || write.body.contains("Continue from the server's copy")
+    );
+    assert!(write.body.contains("fill-first"), "the server's change is shown");
+    let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
+    assert!(
+        file.contains("fill-first") && !file.contains("request-retry: 5"),
+        "nothing was written"
+    );
+    // Continuing keeps the draft as version 1 and applies the change that does not touch
+    // the server's; writing it then lands.
+    assert_eq!(
+        d.post("/dashboard/settings/config/continue", &[("path", "routing")])
+            .await
+            .status,
+        303
+    );
+    let page = d.get("/dashboard/settings/config").await.body;
+    assert!(page.contains("Version 1, kept at"), "{page}");
+    let text = page
+        .split("id=\"routing-text\"")
+        .nth(1)
+        .and_then(|t| t.split_once('>'))
+        .and_then(|(_, t)| t.split_once("</textarea>"))
+        .map(|(t, _)| t.replace("&quot;", "\""))
+        .unwrap();
+    assert!(
+        text.contains("\"request-retry\": 5") && text.contains("fill-first"),
+        "{text}"
+    );
+    d.post(
+        "/dashboard/settings/config/review",
+        &[("path", "routing"), ("text", &text)],
+    )
+    .await;
+    let write = d.post("/dashboard/settings/config/write", &[("path", "routing")]).await;
+    assert_eq!(write.status, 303, "{}", write.body);
+    let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
+    assert!(
+        file.contains("request-retry: 5") && file.contains("fill-first"),
+        "{file}"
+    );
+}
+
+#[tokio::test]
+async fn guided_writes_compare_and_swap() {
+    let d = serve("guided", "", true, Default::default()).await;
+    d.sign_in().await;
+    let page = d.get("/dashboard/tools").await.body;
+    let version_at = page.find("name=\"version\" value=\"").unwrap() + "name=\"version\" value=\"".len();
+    let version = page[version_at..version_at + 32].to_owned();
+    let p = d
+        .post(
+            "/dashboard/tools/keys",
+            &[("action", "add"), ("version", &version), ("key", "orb-second-test-key")],
+        )
+        .await;
+    assert_eq!(p.status, 303);
+    let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
+    assert!(file.contains("orb-second-test-key"), "{file}");
+    // The same form again: the list it showed is gone, so nothing is written.
+    let p = d
+        .post(
+            "/dashboard/tools/keys",
+            &[("action", "add"), ("version", &version), ("key", "orb-third-test-key")],
+        )
+        .await;
+    assert_eq!(p.status, 303);
+    let after = d.get("/dashboard/tools").await.body;
+    assert!(
+        after.contains("changed on the server since this page showed it"),
+        "{after}"
+    );
+    assert!(
+        !std::fs::read_to_string(d.dir.join("config.yaml"))
+            .unwrap()
+            .contains("orb-third-test-key")
+    );
+    // Account actions run the Management API's handlers: enable the disabled fixture.
+    let account =
+        d.rt.store()
+            .snapshot()
+            .iter()
+            .find(|c| c.provider == "claude" && !c.attributes.contains_key("api_key"))
+            .map(|c| cliproxy_internal::config::credentials::auth_index(c))
+            .unwrap();
+    let p = d.post(&format!("/dashboard/accounts/{account}/enable"), &[]).await;
+    assert_eq!(p.status, 303);
+    let saved = std::fs::read_to_string(d.dir.join("auth/claude-fixture.json")).unwrap();
+    assert!(
+        saved.contains("\"disabled\":false") || saved.contains("\"disabled\": false"),
+        "{saved}"
+    );
+}
+
+#[tokio::test]
+async fn management_html_and_the_static_assets_are_served() {
+    let d = serve("assets", "", true, Default::default()).await;
+    let legacy = d.get("/management.html").await;
+    assert_eq!(legacy.status, 200);
+    assert!(legacy.body.contains("<script src=\"dashboard/static/legacy.js\">"));
+    assert!(legacy.body.contains("url=dashboard/"));
+    assert_eq!(d.get("/dashboard").await.location(), "dashboard/");
+    assert_eq!(d.get("/dashboard/").await.location(), "sign-in");
+    for (file, mime) in [
+        ("dashboard.css", "text/css; charset=utf-8"),
+        ("dashboard.js", "text/javascript; charset=utf-8"),
+        ("legacy.js", "text/javascript; charset=utf-8"),
+        ("favicon.svg", "image/svg+xml"),
+        ("host-grotesk.woff2", "font/woff2"),
+        ("OFL.txt", "text/plain; charset=utf-8"),
+    ] {
+        let p = d.get(&format!("/dashboard/static/{file}")).await;
+        assert_eq!(p.status, 200, "{file}");
+        assert_eq!(p.header("content-type"), mime, "{file}");
+    }
+    assert_eq!(d.get("/dashboard/static/missing.js").await.status, 404);
+    // The legacy script maps every former hash route to a path that cannot collide with
+    // the Management API.
+    let js = d.get("/dashboard/static/legacy.js").await.body;
+    for route in ["activity/server", "settings/", "accounts/", "usage", "tools"] {
+        assert!(js.contains(route), "{route}");
+    }
+    // `management.disable-control-panel` hides all of it.
+    let d = serve("nopanel", "", true, Default::default()).await;
+    assert_eq!(
+        d.management_put("config/management/disable-control-panel", "true")
+            .await,
+        200
+    );
+    assert_eq!(d.get("/management.html").await.status, 404);
+    assert_eq!(d.get("/dashboard/sign-in").await.status, 404);
+    assert_eq!(d.get("/dashboard/static/dashboard.css").await.status, 404);
+}
+
+#[tokio::test]
+async fn the_management_key_never_reaches_a_page() {
+    let d = serve("nokey", "", true, Default::default()).await;
+    with_history(&d).await;
+    let failed = d
+        .post_with(
+            "/dashboard/sign-in",
+            &[("key", KEY), ("_csrf", "")],
+            &[("origin", "http://evil.example")],
+        )
+        .await;
+    assert!(!failed.body.contains(KEY));
+    d.sign_in().await;
+    let id = d.session_id();
+    for path in [
+        "/dashboard/activity",
+        "/dashboard/activity?open=1",
+        "/dashboard/activity/server",
+        "/dashboard/usage",
+        "/dashboard/accounts",
+        "/dashboard/tools?manage=1&reveal=1",
+        "/dashboard/settings",
+        "/dashboard/settings/keys?reveal=1",
+        "/dashboard/settings/config",
+        "/dashboard/settings/system",
+    ] {
+        let p = d.get(path).await;
+        assert_eq!(p.status, 200, "{path}");
+        assert!(!p.body.contains(KEY), "{path} shows the management key");
+        assert!(!p.body.contains(&id), "{path} shows the session id");
+        assert!(!p.location().contains(&id));
+    }
+    // The YAML editor shows the stored hash, never the key.
+    d.post("/dashboard/settings/config/open", &[("path", "config.yaml")])
+        .await;
+    let editor = d.get("/dashboard/settings/config").await.body;
+    assert!(editor.contains("secret-key"));
+    assert!(!editor.contains(KEY));
+}
+
+// ---- adding accounts through local fake providers ----------------------------------------
+// Ported from the former ui/scripts/oauth-check.mjs and fake-logins.mjs: every provider
+// endpoint a sign-in reaches is this local fake (`Options::login_base`), with fake tokens
+// and @example.invalid accounts. Device flows answer `authorization_pending` once.
+
+fn b64(v: &serde_json::Value) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+}
+
+async fn fake_logins() -> (String, tokio::task::JoinHandle<()>) {
+    use serde_json::json;
+    let polls: Arc<Mutex<std::collections::HashMap<&'static str, u32>>> = Arc::default();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+        let polls = polls.clone();
+        async move {
+            let pending = |key: &'static str| {
+                let mut p = polls.lock().unwrap();
+                let n = p.entry(key).or_insert(0);
+                *n += 1;
+                *n < 2
+            };
+            let now = chrono::Utc::now();
+            let id_token = format!(
+                "{}.{}.sig",
+                b64(&json!({"alg": "none"})),
+                b64(&json!({"email": "codex-login@example.invalid",
+                    "https://api.openai.com/auth": {"chatgpt_plan_type": "plus", "chatgpt_account_id": "acct-fake-login"}}))
+            );
+            let xai_id = format!(
+                "{}.{}.sig",
+                b64(&json!({"alg": "none"})),
+                b64(&json!({"email": "xai-login@example.invalid", "sub": "xai-fake-user"}))
+            );
+            let (status, body) = match uri.path() {
+                "/api/oauth/usage" => (200, json!({
+                    "five_hour": {"utilization": 37, "resets_at": (now + chrono::Duration::hours(3)).to_rfc3339()},
+                    "seven_day": {"utilization": 12.5, "resets_at": (now + chrono::Duration::days(4)).to_rfc3339()},
+                    "echo_authorization": headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default(),
+                })),
+                "/oauth/token" => (200, json!({"id_token": id_token, "access_token": "fake-codex-at", "refresh_token": "fake-codex-rt", "expires_in": 3600})),
+                "/v1/oauth/token" => (200, json!({"access_token": "sk-ant-oat-fake-login", "refresh_token": "fake-claude-rt", "expires_in": 3600,
+                    "account": {"uuid": "acct-fake-claude", "email_address": "claude-login@example.invalid"},
+                    "organization": {"uuid": "org-fake", "name": "Fake Org"}})),
+                "/api/oauth/profile" => (200, json!({"account": {"uuid": "acct-fake-claude", "email": "claude-login@example.invalid"},
+                    "organization": {"uuid": "org-fake", "name": "Fake Org"}})),
+                "/api/oauth/claude_cli/roles" => (200, json!({"organization_role": "admin", "workspace_role": null})),
+                "/oidc/device/authorization/" => (200, json!({"device_code": "fake-meta-dc", "user_code": "META-FAKE",
+                    "verification_uri": "https://meta.example.invalid/device", "expires_in": 600, "interval": 1})),
+                "/oidc/device/token/" if pending("meta") => (400, json!({"error": "authorization_pending"})),
+                "/oidc/device/token/" => (200, json!({"access_token": "fake-meta-dca", "token_type": "Bearer", "expires_in": 3600})),
+                "/muse-code/key" => (200, json!({"api_key": "fake-meta-minted-key", "base_url": "http://127.0.0.1:9/v1",
+                    "user_email": "meta-login@example.invalid", "user_full_name": "Fake Meta User"})),
+                "/.well-known/openid-configuration" => (200, json!({"device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
+                    "token_endpoint": "https://auth.x.ai/oauth2/token"})),
+                "/oauth2/device/code" => (200, json!({"device_code": "fake-xai-dc", "user_code": "XAI-FAKE",
+                    "verification_uri": "https://xai.example.invalid/device",
+                    "verification_uri_complete": "https://xai.example.invalid/device?user_code=XAI-FAKE", "expires_in": 600, "interval": 1})),
+                "/oauth2/token" if pending("xai") => (400, json!({"error": "authorization_pending"})),
+                "/oauth2/token" => (200, json!({"access_token": "fake-xai-at", "refresh_token": "fake-xai-rt", "id_token": xai_id,
+                    "token_type": "Bearer", "expires_in": 3600})),
+                _ => (404, json!({"error": "not_found"})),
+            };
+            (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    (
+        base,
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    )
+}
+
+fn login_options(base: &str) -> management::Options {
+    management::Options {
+        login_base: Some(base.to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Starts a sign-in from the add-account form; returns its state.
+async fn start_login(d: &Dash, fields: &[(&str, &str)]) -> String {
+    let p = d.post("/dashboard/add-account", fields).await;
+    assert_eq!(p.status, 303, "{}", p.body);
+    let location = p.location();
+    let state = location
+        .strip_prefix("add-account/")
+        .unwrap_or_else(|| panic!("{location}"));
+    let state: String = url::form_urlencoded::parse(format!("s={state}").as_bytes())
+        .next()
+        .unwrap()
+        .1
+        .into_owned();
+    let waiting = d.get(&format!("/dashboard/add-account/{}", url_part(&state))).await;
+    assert!(waiting.body.contains("Waiting for you to approve"), "{}", waiting.body);
+    assert!(
+        waiting.body.contains("Open sign-in page") && waiting.body.contains("href=\"https://"),
+        "a real provider link"
+    );
+    state
+}
+
+fn url_part(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// Pastes the address the provider's page ended on.
+async fn paste(d: &Dash, state: &str, callback: &str) {
+    let p = d
+        .post(
+            &format!("/dashboard/add-account/{}/callback", url_part(state)),
+            &[("redirect_url", &format!("{callback}?code=fake-code&state={state}"))],
+        )
+        .await;
+    assert_eq!(p.status, 303, "{}", p.body);
+}
+
+/// Refreshes the sign-in page, as the page's script does, until it says `text`.
+async fn until(d: &Dash, state: &str, text: &str) -> String {
+    for _ in 0..150 {
+        let p = d.get(&format!("/dashboard/add-account/{}", url_part(state))).await;
+        if p.body.contains(text) {
+            return p.body;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the sign-in never said {text:?}");
+}
+
+fn auth_files(d: &Dash) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(d.dir.join("auth"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn add_account_signs_in_through_local_fake_providers() {
+    let (fake, fake_server) = fake_logins().await;
+    let d = serve("oauth", "", true, login_options(&fake)).await;
+    d.sign_in().await;
+    // Claude and Codex: the browser ends on a localhost page that does not load, whose
+    // address is pasted; the server exchanges the code and saves the credential.
+    for (provider, callback, connected) in [
+        ("claude", "http://localhost:54545/callback", "Claude account connected"),
+        (
+            "codex",
+            "http://localhost:1455/auth/callback",
+            "Codex account connected",
+        ),
+    ] {
+        let state = start_login(&d, &[("provider", provider), ("method", "signin")]).await;
+        paste(&d, &state, callback).await;
+        let done = until(&d, &state, connected).await;
+        assert!(done.contains("-login@example.invalid"), "{done}");
+        let close = d
+            .post(&format!("/dashboard/add-account/{}/close", url_part(&state)), &[])
+            .await;
+        assert!(
+            close.location().starts_with("../../accounts/"),
+            "opens the new account: {}",
+            close.location()
+        );
+    }
+    // Meta and xAI: device flows show the code and finish on their own.
+    for (provider, code, connected) in [
+        ("meta", "META-FAKE", "Meta account connected"),
+        ("xai", "XAI-FAKE", "xAI account connected"),
+    ] {
+        let state = start_login(&d, &[("provider", provider), ("method", "signin")]).await;
+        let waiting = d.get(&format!("/dashboard/add-account/{}", url_part(&state))).await;
+        assert!(
+            waiting.body.contains(code) || waiting.body.contains(connected),
+            "{}",
+            waiting.body
+        );
+        until(&d, &state, connected).await;
+    }
+    let files = auth_files(&d);
+    for want in ["claude-", "codex-", "meta-", "xai-"] {
+        assert!(
+            files.iter().filter(|f| f.starts_with(want)).count() >= 1,
+            "{want}: {files:?}"
+        );
+    }
+    // A limit check asks the provider once through api-call, with the account's own
+    // token, and keeps the reading; a second check within two minutes is refused.
+    let claude =
+        d.rt.store()
+            .snapshot()
+            .iter()
+            .find(|c| c.str("email") == Some("claude-login@example.invalid"))
+            .map(|c| cliproxy_internal::config::credentials::auth_index(c))
+            .expect("the new Claude account is live");
+    assert_eq!(
+        d.post(&format!("/dashboard/accounts/{claude}/check"), &[]).await.status,
+        303
+    );
+    let detail = d.get(&format!("/dashboard/accounts/{claude}")).await.body;
+    assert!(
+        detail.contains("Limits read for claude-login@example.invalid"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("Current session") && detail.contains("37% used"),
+        "{detail}"
+    );
+    assert!(detail.contains("Read from the provider"), "{detail}");
+    assert_eq!(
+        d.post(&format!("/dashboard/accounts/{claude}/check"), &[]).await.status,
+        303
+    );
+    let again = d.get(&format!("/dashboard/accounts/{claude}")).await.body;
+    assert!(again.contains("One check per account every 2 minutes"), "{again}");
+    assert!(again.contains("37% used"), "the reading stays");
+    fake_server.abort();
+}
+
+#[tokio::test]
+async fn signing_in_again_keeps_the_file_and_refuses_another_account() {
+    let (fake, fake_server) = fake_logins().await;
+    let d = serve("reauth", "", true, login_options(&fake)).await;
+    d.sign_in().await;
+    let state = start_login(&d, &[("provider", "claude"), ("method", "signin")]).await;
+    paste(&d, &state, "http://localhost:54545/callback").await;
+    until(&d, &state, "Claude account connected").await;
+    let before = auth_files(&d);
+    let snapshot = d.rt.store().snapshot();
+    let target = |email: &str| {
+        let c = snapshot.iter().find(|c| c.str("email") == Some(email)).unwrap();
+        let name = match &c.source {
+            cliproxy_internal::credential::Source::File(p) => p.file_name().unwrap().to_string_lossy().into_owned(),
+            _ => panic!("a file credential"),
+        };
+        (name, cliproxy_internal::config::credentials::auth_index(c))
+    };
+    // The same account: its file holds the new sign-in, no second file appears.
+    let (name, index) = target("claude-login@example.invalid");
+    let state = start_login(&d, &[("target", &name), ("target_index", &index)]).await;
+    paste(&d, &state, "http://localhost:54545/callback").await;
+    until(&d, &state, "Signed in again").await;
+    assert_eq!(auth_files(&d), before);
+    // Another account than the one asked for: refused, nothing saved.
+    let (name, index) = target("operator@example.invalid");
+    let state = start_login(&d, &[("target", &name), ("target_index", &index)]).await;
+    paste(&d, &state, "http://localhost:54545/callback").await;
+    let failed = until(&d, &state, "Not signed in.").await;
+    assert!(
+        failed.contains("different account than the one being signed in again"),
+        "{failed}"
+    );
+    assert_eq!(auth_files(&d), before);
+    let operator = std::fs::read_to_string(d.dir.join("auth/claude-fixture.json")).unwrap();
+    assert!(operator.contains("operator@example.invalid") && operator.contains("fake-disabled-token"));
+    fake_server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_exchange_starts_again_and_cancels() {
+    // Nothing listens on the deny port, so the code exchange fails.
+    let d = serve("deadlogin", "", true, login_options("http://127.0.0.1:9")).await;
+    d.sign_in().await;
+    let before = auth_files(&d);
+    let state = start_login(&d, &[("provider", "codex"), ("method", "signin")]).await;
+    paste(&d, &state, "http://localhost:1455/auth/callback").await;
+    let failed = until(&d, &state, "No account was added.").await;
+    assert!(failed.to_lowercase().contains("exchange"), "{failed}");
+    assert!(failed.contains("Start again"));
+    let restart = d
+        .post(&format!("/dashboard/add-account/{}/restart", url_part(&state)), &[])
+        .await;
+    assert_eq!(restart.status, 200);
+    assert!(restart.body.contains("Start the sign-in again"));
+    let fresh = start_login(&d, &[("provider", "codex"), ("method", "signin")]).await;
+    assert_ne!(fresh, state, "a new server session");
+    let cancel = d
+        .post(&format!("/dashboard/add-account/{}/cancel", url_part(&fresh)), &[])
+        .await;
+    assert_eq!(cancel.location(), "../../accounts");
+    let accounts = d.get("/dashboard/accounts").await.body;
+    assert!(accounts.contains("Sign-in cancelled."), "{accounts}");
+    let gone = d.get(&format!("/dashboard/add-account/{}", url_part(&fresh))).await;
+    assert_eq!(gone.status, 303, "the sign-in is closed");
+    assert_eq!(auth_files(&d), before);
+}
