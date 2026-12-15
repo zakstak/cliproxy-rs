@@ -134,7 +134,7 @@ async fn proxy_with(
 
 async fn message(url: &str) -> u16 {
     let body = json!({"model": "claude-opus-4-6", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    wreq::Client::new()
+    cliproxy_internal::net::Client::new()
         .post(format!("{url}/v1/messages"))
         .header("x-api-key", "client-key")
         .header("content-type", "application/json")
@@ -306,7 +306,7 @@ async fn an_open_probe_stream_frees_the_account() {
     assert_eq!(message(&url).await, 429);
     tokio::time::sleep(BOUND + Duration::from_millis(200)).await;
     let body = json!({"model": "claude-opus-4-6", "max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hi"}]});
-    let probe = wreq::Client::new()
+    let probe = cliproxy_internal::net::Client::new()
         .post(format!("{url}/v1/messages"))
         .header("x-api-key", "client-key")
         .header("content-type", "application/json")

@@ -64,7 +64,7 @@ fn refreshes() -> std::sync::MutexGuard<'static, Refreshes> {
 
 #[derive(Clone)]
 enum Source {
-    Fixed(wreq::Client),
+    Fixed(crate::net::Client),
     Transport(Arc<Transport>),
 }
 
@@ -78,12 +78,12 @@ pub struct OAuth {
 }
 
 impl OAuth {
-    pub fn new(client: wreq::Client) -> Self {
+    pub fn new(client: crate::net::Client) -> Self {
         Self::with_endpoints(client, TOKEN_URL, PROFILE_URL, ROLES_URL)
     }
 
     /// Explicit endpoints for local mocks. Never derive a token endpoint from auth metadata.
-    pub fn with_endpoints(client: wreq::Client, token: &str, profile: &str, roles: &str) -> Self {
+    pub fn with_endpoints(client: crate::net::Client, token: &str, profile: &str, roles: &str) -> Self {
         Self {
             source: Source::Fixed(client),
             proxy: Proxy::Inherit,
@@ -104,7 +104,7 @@ impl OAuth {
         }
     }
 
-    fn client(&self) -> Result<wreq::Client, ExecError> {
+    fn client(&self) -> Result<crate::net::Client, ExecError> {
         match &self.source {
             Source::Fixed(client) => Ok(client.clone()),
             Source::Transport(t) => t
@@ -114,7 +114,7 @@ impl OAuth {
         }
     }
 
-    async fn json(&self, request: wreq::RequestBuilder, refresh: bool) -> Result<Value, ExecError> {
+    async fn json(&self, request: crate::net::RequestBuilder, refresh: bool) -> Result<Value, ExecError> {
         let response = request
             .send()
             .await
@@ -148,8 +148,8 @@ impl OAuth {
         }
     }
 
-    fn request(&self, method: wreq::Method, endpoint: &str) -> Result<wreq::RequestBuilder, ExecError> {
-        let headers = if method == wreq::Method::GET {
+    fn request(&self, method: crate::net::Method, endpoint: &str) -> Result<crate::net::RequestBuilder, ExecError> {
+        let headers = if method == crate::net::Method::GET {
             crate::providers::wire::OAUTH_INSPECT
         } else {
             crate::providers::wire::OAUTH_TOKEN
@@ -157,8 +157,7 @@ impl OAuth {
         Ok(self
             .client()?
             .request(method, endpoint)
-            .redirect(wreq::redirect::Policy::none())
-            .orig_headers(crate::providers::wire::order(headers))
+            .header_order(headers)
             .header("accept", "application/json, text/plain, */*")
             .header("content-type", "application/json")
             .header("user-agent", "axios/1.15.2")
@@ -168,7 +167,7 @@ impl OAuth {
 
     async fn profile(&self, token: &str) -> Result<Value, ExecError> {
         self.json(
-            self.request(wreq::Method::GET, &self.profile_url)?
+            self.request(crate::net::Method::GET, &self.profile_url)?
                 .header("authorization", format!("Bearer {token}"))
                 .header("cache-control", "no-cache"),
             false,
@@ -179,7 +178,10 @@ impl OAuth {
     async fn tokens(&self, body: Vec<u8>, previous_refresh: &str, login: bool) -> Result<MetadataPatch, ExecError> {
         let value = tokio::time::timeout(
             Duration::from_secs(30),
-            self.json(self.request(wreq::Method::POST, &self.token_url)?.body(body), !login),
+            self.json(
+                self.request(crate::net::Method::POST, &self.token_url)?.body(body),
+                !login,
+            ),
         )
         .await
         .map_err(|_| acquisition_error("Claude token acquisition timed out"))??;
@@ -228,7 +230,7 @@ impl OAuth {
         if login {
             let _ = tokio::time::timeout(Duration::from_secs(10), async {
                 self.json(
-                    self.request(wreq::Method::GET, &self.roles_url)?
+                    self.request(crate::net::Method::GET, &self.roles_url)?
                         .header("authorization", format!("Bearer {access}"))
                         .header("cache-control", "no-cache"),
                     false,

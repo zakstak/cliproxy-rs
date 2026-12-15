@@ -12,8 +12,8 @@ use crate::providers::codex_testkit::{Mock, Reply, json};
 
 fn executor() -> CodexExecutor {
     CodexExecutor::with_client(
-        wreq::Client::new(),
-        crate::providers::codex_oauth::CodexOAuth::new(wreq::Client::new()),
+        crate::net::Client::new(),
+        crate::providers::codex_oauth::CodexOAuth::new(crate::net::Client::new()),
     )
 }
 

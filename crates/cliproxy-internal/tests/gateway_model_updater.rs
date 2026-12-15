@@ -244,7 +244,7 @@ async fn refresh_skips_failing_sources_and_swaps_a_changed_catalog() {
         .unwrap()
     });
     let served = |addr: std::net::SocketAddr| async move {
-        wreq::Client::new()
+        cliproxy_internal::net::Client::new()
             .get(format!("http://{addr}/v8/management/routing/model-definitions/meta"))
             .bearer_auth("fake-management-only")
             .send()
@@ -327,7 +327,7 @@ async fn refresh_skips_failing_sources_and_swaps_a_changed_catalog() {
         (spec.owned_by.as_str(), spec.context_length, spec.thinking.clone()),
         ("google", 4096, thinking(0, 1024))
     );
-    let models: serde_json::Value = wreq::Client::new()
+    let models: serde_json::Value = cliproxy_internal::net::Client::new()
         .get(format!("http://{addr}/v1/models"))
         .bearer_auth("fake-client-key")
         .send()

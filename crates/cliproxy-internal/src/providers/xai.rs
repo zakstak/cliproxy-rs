@@ -396,7 +396,7 @@ pub(crate) fn remove_input_items(mut body: Vec<u8>, item_type: &str) -> Vec<u8> 
 
 impl XaiExecutor {
     /// Uses `client` for credentials without a proxy (tests pass a plain client).
-    pub fn with_client(client: wreq::Client) -> Self {
+    pub fn with_client(client: crate::net::Client) -> Self {
         Self {
             clients: Clients::new(client),
             ..Self::default()
@@ -691,8 +691,16 @@ impl XaiExecutor {
         if let Some(on_format) = on_format {
             on_format(gj::get(&payload, "response_format").str().trim());
         }
-        self.media(credential, &req, cfg.as_ref(), wreq::Method::POST, path, payload, false)
-            .await
+        self.media(
+            credential,
+            &req,
+            cfg.as_ref(),
+            crate::net::Method::POST,
+            path,
+            payload,
+            false,
+        )
+        .await
     }
 
     /// `executeVideos`: generations, edits and extensions by the inbound route; any other
@@ -719,9 +727,11 @@ impl XaiExecutor {
             .find(|p| request_path.ends_with(p));
         let request_id = text(&gj::get(&payload, "request_id"));
         let (method, path) = match route {
-            Some(path) => (wreq::Method::POST, path.to_owned()),
-            None if !request_id.is_empty() => (wreq::Method::GET, format!("/videos/{}", path_escape(&request_id))),
-            None => (wreq::Method::POST, VIDEOS_GENERATIONS.to_owned()),
+            Some(path) => (crate::net::Method::POST, path.to_owned()),
+            None if !request_id.is_empty() => {
+                (crate::net::Method::GET, format!("/videos/{}", path_escape(&request_id)))
+            }
+            None => (crate::net::Method::POST, VIDEOS_GENERATIONS.to_owned()),
         };
         self.media(credential, &req, cfg.as_ref(), method, &path, payload, true)
             .await
@@ -736,16 +746,16 @@ impl XaiExecutor {
         credential: &Credential,
         req: &ExecRequest,
         cfg: &Config,
-        method: wreq::Method,
+        method: crate::net::Method,
         path: &str,
         payload: Vec<u8>,
         idempotent: bool,
     ) -> Result<ExecResponse, ExecError> {
         let logged = payload.as_slice();
-        let body = (method == wreq::Method::POST).then(|| payload.clone());
+        let body = (method == crate::net::Method::POST).then(|| payload.clone());
         let (token, _) = creds(credential);
         let mut headers = plain_headers(credential, &token, false, "", req);
-        if idempotent && method == wreq::Method::POST {
+        if idempotent && method == crate::net::Method::POST {
             let header = |name: &str| {
                 req.headers
                     .get(name)
@@ -795,7 +805,7 @@ impl XaiExecutor {
         credential: &Credential,
         req: &ExecRequest,
         cfg: &Config,
-        method: wreq::Method,
+        method: crate::net::Method,
         url: &str,
         headers: GoHeaders,
         body: Option<Vec<u8>>,
@@ -861,7 +871,7 @@ impl XaiExecutor {
                 credential,
                 &req,
                 cfg.as_ref(),
-                wreq::Method::POST,
+                crate::net::Method::POST,
                 &url,
                 headers,
                 Some(payload.clone()),

@@ -5896,7 +5896,7 @@ pub(crate) mod tests {
         .unwrap();
         let mut cfg = Config::parse("").unwrap();
         cfg.auth_dir = dir.clone();
-        let client = wreq::Client::new();
+        let client = crate::net::Client::new();
         let oauth = crate::providers::codex_oauth::CodexOAuth::with_endpoints(
             client.clone(),
             &token_url,
@@ -6020,7 +6020,7 @@ pub(crate) mod tests {
             .unwrap();
             let mut cfg = Config::parse("").unwrap();
             cfg.auth_dir = dir.clone();
-            let client = wreq::Client::new();
+            let client = crate::net::Client::new();
             let oauth = crate::providers::codex_oauth::CodexOAuth::with_endpoints(
                 client.clone(),
                 &token_url,
@@ -6167,7 +6167,7 @@ pub(crate) mod tests {
         fn runtime(dir: &Path, base: &str) -> Arc<Runtime> {
             let mut cfg = Config::parse("").unwrap();
             cfg.auth_dir = dir.to_owned();
-            let client = wreq::Client::new();
+            let client = crate::net::Client::new();
             let oauth = crate::providers::codex_oauth::CodexOAuth::with_endpoints(
                 client.clone(),
                 &format!("{base}/oauth/token"),
@@ -7635,7 +7635,7 @@ pub(crate) mod tests {
         .unwrap();
         let mut cfg = Config::parse("").unwrap();
         cfg.auth_dir = dir.clone();
-        let client = wreq::Client::new();
+        let client = crate::net::Client::new();
         let oauth = crate::providers::codex_oauth::CodexOAuth::with_endpoints(
             client.clone(),
             &token_url,
@@ -8069,7 +8069,8 @@ pub(crate) mod tests {
         let mut cfg = Config::parse("").unwrap();
         cfg.auth_dir = dir.clone();
         let (token, profile) = (format!("{base}/token"), format!("{base}/profile"));
-        let oauth = crate::providers::oauth::OAuth::with_endpoints(wreq::Client::new(), &token, &profile, &profile);
+        let oauth =
+            crate::providers::oauth::OAuth::with_endpoints(crate::net::Client::new(), &token, &profile, &profile);
         let rt = Arc::new(crate::gateway::testing::runtime(
             cfg.clone(),
             crate::config::credentials::from_auth_dir(&cfg)
@@ -8225,7 +8226,8 @@ pub(crate) mod tests {
         let mut cfg = Config::parse("").unwrap();
         cfg.auth_dir = dir.clone();
         let (token, profile) = (format!("{base}/token"), format!("{base}/profile"));
-        let oauth = crate::providers::oauth::OAuth::with_endpoints(wreq::Client::new(), &token, &profile, &profile);
+        let oauth =
+            crate::providers::oauth::OAuth::with_endpoints(crate::net::Client::new(), &token, &profile, &profile);
         let rt = Arc::new(crate::gateway::testing::runtime(
             cfg.clone(),
             crate::config::credentials::from_auth_dir(&cfg)
@@ -8752,7 +8754,8 @@ pub(crate) mod tests {
         let mut cfg = Config::parse(yaml).unwrap();
         cfg.auth_dir = dir.clone();
         let (token, profile) = (format!("{base}/token"), format!("{base}/profile"));
-        let oauth = crate::providers::oauth::OAuth::with_endpoints(wreq::Client::new(), &token, &profile, &profile);
+        let oauth =
+            crate::providers::oauth::OAuth::with_endpoints(crate::net::Client::new(), &token, &profile, &profile);
         let rt = Arc::new(crate::gateway::testing::runtime(
             cfg.clone(),
             crate::config::credentials::from_auth_dir(&cfg)
@@ -8926,8 +8929,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refresh_loop_sleeps_until_the_store_changes() {
         let unreachable = "http://127.0.0.1:1/token";
-        let oauth =
-            crate::providers::oauth::OAuth::with_endpoints(wreq::Client::new(), unreachable, unreachable, unreachable);
+        let oauth = crate::providers::oauth::OAuth::with_endpoints(
+            crate::net::Client::new(),
+            unreachable,
+            unreachable,
+            unreachable,
+        );
         let rt = Arc::new(crate::gateway::testing::runtime(
             Config::parse("").unwrap(),
             Vec::new(),

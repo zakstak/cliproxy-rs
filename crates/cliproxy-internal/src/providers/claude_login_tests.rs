@@ -11,11 +11,7 @@ async fn callback_server_validates_oauth_fields_and_renders_safe_success_pages()
     let addr = listener.local_addr().unwrap();
     let (tx, mut rx) = mpsc::channel(1);
     let server = tokio::spawn(serve(listener, tx));
-    let client = wreq::Client::builder()
-        .redirect(wreq::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .unwrap();
+    let client = crate::net::Client::builder().no_proxy().build().unwrap();
     for (method, target, status, detail) in [
         ("GET", "/callback?code=abc%23frag&state=xyz", 302, ""),
         (
@@ -31,7 +27,7 @@ async fn callback_server_validates_oauth_fields_and_renders_safe_success_pages()
     ] {
         let response = client
             .request(
-                wreq::Method::from_bytes(method.as_bytes()).unwrap(),
+                crate::net::Method::from_bytes(method.as_bytes()).unwrap(),
                 format!("http://{addr}{target}"),
             )
             .send()
@@ -57,7 +53,7 @@ async fn callback_server_validates_oauth_fields_and_renders_safe_success_pages()
     ] {
         let response = client
             .request(
-                wreq::Method::from_bytes(method.as_bytes()).unwrap(),
+                crate::net::Method::from_bytes(method.as_bytes()).unwrap(),
                 format!("http://{addr}{target}"),
             )
             .send()
@@ -193,7 +189,7 @@ async fn oauth_mock() -> OAuth {
     });
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     OAuth::with_endpoints(
-        wreq::Client::builder().no_proxy().build().unwrap(),
+        crate::net::Client::builder().no_proxy().build().unwrap(),
         &format!("{base}/token"),
         &format!("{base}/profile"),
         &format!("{base}/roles"),
@@ -232,7 +228,7 @@ fn browser(port: u16, state: fn(&str) -> String) -> Interaction {
         show_url: Box::new(move |url| {
             let target = format!("http://127.0.0.1:{port}/callback?code=fake-code&state={}", state(url));
             tokio::spawn(async move {
-                let client = wreq::Client::builder().no_proxy().build().unwrap();
+                let client = crate::net::Client::builder().no_proxy().build().unwrap();
                 let _ = client.get(target).send().await;
             });
         }),
@@ -580,7 +576,7 @@ async fn recording_oauth_mock() -> (OAuth, Arc<Mutex<Vec<Value>>>) {
     });
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let oauth = OAuth::with_endpoints(
-        wreq::Client::builder().no_proxy().build().unwrap(),
+        crate::net::Client::builder().no_proxy().build().unwrap(),
         &format!("{base}/token"),
         &format!("{base}/profile"),
         &format!("{base}/roles"),

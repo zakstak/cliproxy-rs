@@ -13,7 +13,7 @@ use crate::providers::codex_contract::{Direction, Format as FixtureFormat, fixtu
 use crate::providers::codex_testkit::{Mock, Reply};
 
 fn executor() -> CodexExecutor {
-    CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
+    CodexExecutor::with_client(crate::net::Client::new(), CodexOAuth::new(crate::net::Client::new()))
 }
 
 fn credential(base_url: &str) -> Credential {

@@ -92,11 +92,7 @@ async fn service(mock: Arc<Mock>) -> OAuth {
     let router = axum::Router::new().fallback(handler).with_state(mock);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     OAuth::with_endpoints(
-        wreq::Client::builder()
-            .http1_only()
-            .redirect(wreq::redirect::Policy::none())
-            .build()
-            .unwrap(),
+        crate::net::Client::builder().http1_only().build().unwrap(),
         &format!("{base}/token"),
         &format!("{base}/profile"),
         &format!("{base}/roles"),
@@ -448,7 +444,7 @@ async fn refresh_against_raw(raw: &'static [u8]) -> ExecError {
             }
         }
     });
-    let oauth = OAuth::with_endpoints(wreq::Client::new(), &url, &url, &url);
+    let oauth = OAuth::with_endpoints(crate::net::Client::new(), &url, &url, &url);
     let error = oauth.refresh("fake-refresh-raw").await.unwrap_err();
     assert_eq!(accepted.load(Ordering::SeqCst), 1, "retried after {error:?}");
     error
@@ -709,7 +705,7 @@ async fn raw_oauth_token_and_inspection_header_order_and_case() {
         captures
     });
     let oauth = OAuth::with_endpoints(
-        wreq::Client::builder().http1_only().build().unwrap(),
+        crate::net::Client::builder().http1_only().build().unwrap(),
         &format!("{base}/token"),
         &format!("{base}/profile"),
         &format!("{base}/roles"),

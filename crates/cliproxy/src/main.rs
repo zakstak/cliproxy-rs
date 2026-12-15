@@ -1757,7 +1757,7 @@ mod tests {
             ));
             let (addr, _) = listener.await.unwrap();
             // No client key: loopback clients are admitted.
-            let mut socket = wreq::Client::new()
+            let mut socket = cliproxy_internal::net::Client::new()
                 .websocket(format!("ws://{addr}/v1/responses"))
                 .send()
                 .await
@@ -1773,7 +1773,7 @@ mod tests {
                 .unwrap();
             let next = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next()).await;
             match next {
-                Ok(Some(Ok(wreq::ws::message::Message::Close(Some(frame))))) => {
+                Ok(Some(Ok(cliproxy_internal::net::ws::message::Message::Close(Some(frame))))) => {
                     assert!(drained, "closed without a drain");
                     assert_eq!(u16::from(frame.code), 1012);
                 }

@@ -42,7 +42,7 @@ use deflate::Inflate;
 
 /// The upstream socket: tungstenite over the upgraded connection, with permessage-deflate
 /// reads when negotiated.
-pub(crate) type WebSocket = WebSocketStream<Inflate<wreq::Upgraded>>;
+pub(crate) type WebSocket = WebSocketStream<Inflate<crate::net::Upgraded>>;
 
 use crate::providers::codex::CodexExecutor;
 use crate::providers::codex_json::{set_raw, set_str};
@@ -2452,7 +2452,10 @@ impl CodexExecutor {
             let status = res.status().as_u16();
             let handshake = res.headers().clone();
             if status != 101 {
-                let inner = std::mem::replace(&mut *res, wreq::Response::from(http::Response::new(Vec::<u8>::new())));
+                let inner = std::mem::replace(
+                    &mut *res,
+                    crate::net::Response::from(http::Response::new(Vec::<u8>::new())),
+                );
                 let mut body = Vec::new();
                 let mut stream = inner.bytes_stream();
                 while let Some(Ok(chunk)) = stream.next().await {
@@ -2978,7 +2981,7 @@ pub(crate) fn offer_compression(headers: &mut HeaderMap) -> String {
 /// gorilla `Dial`'s checks on a 101 answer, then its permessage-deflate agreement;
 /// wraps the upgraded connection for [`Upstream`] and [`read_loop`].
 pub(crate) async fn upgrade(
-    res: &mut wreq::ws::WebSocketResponse,
+    res: &mut crate::net::ws::WebSocketResponse,
     key: &str,
     handshake: &HeaderMap,
 ) -> Result<WebSocket, UpgradeError> {
@@ -2990,7 +2993,10 @@ pub(crate) async fn upgrade(
         return Err(UpgradeError::Handshake);
     }
     let compressed = deflate::negotiated(handshake).map_err(|()| UpgradeError::Compression)?;
-    let response = std::mem::replace(&mut **res, wreq::Response::from(http::Response::new(Vec::<u8>::new())));
+    let response = std::mem::replace(
+        &mut **res,
+        crate::net::Response::from(http::Response::new(Vec::<u8>::new())),
+    );
     let upgraded = response.upgrade().await.map_err(|_| UpgradeError::Handshake)?;
     let config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_UPSTREAM_MESSAGE))

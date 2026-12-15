@@ -141,7 +141,7 @@ fn responses_body(tier: Option<&str>) -> String {
 /// Sends `body` to `path` with `headers`; returns the client's status and body, and the
 /// request upstream received.
 async fn send(proxy: &Proxy, path: &str, headers: &[(&str, &str)], body: String) -> (u16, String, HeaderMap, String) {
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{}{path}", proxy.url))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json");

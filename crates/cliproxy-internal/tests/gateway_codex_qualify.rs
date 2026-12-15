@@ -27,11 +27,11 @@ use axum::http::HeaderMap;
 use cliproxy_internal::config::Config;
 use cliproxy_internal::credential::Credential;
 use cliproxy_internal::gateway::testing::codex_capture::{CaptureUpstream, Reply, Script};
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::protocol::codex_body::{CodexBody, Kind};
 use cliproxy_internal::providers::Executors;
 use cliproxy_internal::providers::codex_contract::fixture;
 use futures_util::StreamExt;
-use wreq::ws::message::Message;
 
 const CLIENT_KEY: &str = "client-key-QUALIFY";
 const CLIENT_COOKIE: &str = "sid=client-cookie-QUALIFY";
@@ -227,7 +227,7 @@ fn is_true(body: &str, key: &str) -> bool {
 }
 
 /// The headers of a client that authenticates to the proxy with its own key and cookie.
-fn client_request(builder: wreq::RequestBuilder) -> wreq::RequestBuilder {
+fn client_request(builder: cliproxy_internal::net::RequestBuilder) -> cliproxy_internal::net::RequestBuilder {
     builder
         .header("authorization", format!("Bearer {CLIENT_KEY}"))
         .header("x-api-key", CLIENT_KEY)
@@ -254,7 +254,7 @@ fn assert_isolated(name: &str, profile: Profile, headers: &HeaderMap) {
 }
 
 async fn post(proxy: &Proxy, path: &str, body: &str) -> (u16, String) {
-    let response = client_request(wreq::Client::new().post(format!("http://{}{path}", proxy.addr)))
+    let response = client_request(cliproxy_internal::net::Client::new().post(format!("http://{}{path}", proxy.addr)))
         .header("content-type", "application/json")
         .body(body.to_owned())
         .send()
@@ -347,8 +347,8 @@ async fn compaction_across_profiles() {
     }
 }
 
-async fn websocket(proxy: &Proxy) -> wreq::ws::WebSocket {
-    wreq::Client::new()
+async fn websocket(proxy: &Proxy) -> cliproxy_internal::net::ws::WebSocket {
+    cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", format!("Bearer {CLIENT_KEY}"))
         .header("x-api-key", CLIENT_KEY)
@@ -364,7 +364,7 @@ async fn websocket(proxy: &Proxy) -> wreq::ws::WebSocket {
 }
 
 /// The client's frames until a terminal event, or the close code.
-async fn turn(socket: &mut wreq::ws::WebSocket) -> (Vec<String>, Option<u16>) {
+async fn turn(socket: &mut cliproxy_internal::net::ws::WebSocket) -> (Vec<String>, Option<u16>) {
     let mut frames = Vec::new();
     loop {
         let next = tokio::time::timeout(Duration::from_secs(5), socket.next())
@@ -609,12 +609,13 @@ fn siwc_credential(id: &str, base_url: &str) -> Credential {
 }
 
 async fn post_with_headers(proxy: &Proxy, body: &str) -> (u16, HeaderMap, String) {
-    let response = client_request(wreq::Client::new().post(format!("http://{}/v1/responses", proxy.addr)))
-        .header("content-type", "application/json")
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap();
+    let response =
+        client_request(cliproxy_internal::net::Client::new().post(format!("http://{}/v1/responses", proxy.addr)))
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     (status, headers, response.text().await.unwrap())

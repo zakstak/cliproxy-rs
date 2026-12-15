@@ -67,7 +67,7 @@ impl Default for MetaExecutor {
 
 impl MetaExecutor {
     /// Uses a caller-built client (tests point it at local mocks).
-    pub fn with_client(client: wreq::Client) -> Self {
+    pub fn with_client(client: crate::net::Client) -> Self {
         Self {
             clients: GoClients::with_default(client),
             mint_url: None,

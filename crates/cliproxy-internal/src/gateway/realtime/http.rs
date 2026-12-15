@@ -909,8 +909,8 @@ mod relay_tests {
             .with_state(seen.clone());
         let upstream_url = serve(upstream).await;
         let executor = crate::providers::codex::CodexExecutor::with_client(
-            wreq::Client::new(),
-            crate::providers::codex_oauth::CodexOAuth::new(wreq::Client::new()),
+            crate::net::Client::new(),
+            crate::providers::codex_oauth::CodexOAuth::new(crate::net::Client::new()),
         )
         .with_live_endpoints(format!("{upstream_url}/calls"), "ws://127.0.0.1:9/v1");
         let meta = serde_json::json!({
@@ -946,11 +946,11 @@ mod relay_tests {
 
     const BOUNDARY: &str = "media-relay-boundary";
 
-    async fn post(proxy: &str) -> wreq::Response {
+    async fn post(proxy: &str) -> crate::net::Response {
         let body = format!(
             "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"sdp\"\r\n\r\nv=0\r\no=desktop-offer\r\n\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"session\"\r\n\r\n{{\"model\":\"gpt-live-1-codex\"}}\r\n--{BOUNDARY}--\r\n"
         );
-        wreq::Client::new()
+        crate::net::Client::new()
             .post(format!("{proxy}/v1/live"))
             .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
             .body(body)

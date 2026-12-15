@@ -62,7 +62,7 @@ async fn stalled_endpoint(head: &'static str) -> (String, Arc<std::sync::atomic:
 async fn a_siwc_200_whose_body_stalls_is_sent_once_and_backs_off() {
     let (url, connections) =
         stalled_endpoint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100").await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), "", "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), "", "", "")
         .with_siwc_token_url(&url)
         .with_retry_delay(std::time::Duration::from_millis(1))
         .with_grant_timeout(std::time::Duration::from_millis(300));
@@ -93,7 +93,7 @@ async fn a_siwc_200_whose_body_stalls_is_sent_once_and_backs_off() {
 #[tokio::test]
 async fn an_explicit_refresh_joins_an_in_flight_scheduled_one() {
     let (url, gate, requests) = gated_endpoint(documented()).await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), "", "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), "", "", "")
         .with_siwc_token_url(&url)
         .with_retry_delay(std::time::Duration::from_millis(1));
     let scheduled = oauth.clone();

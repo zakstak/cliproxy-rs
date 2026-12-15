@@ -72,7 +72,7 @@ async fn serve() -> Server {
     Server { base, task, dir }
 }
 
-fn header<'a>(response: &'a wreq::Response, name: &str) -> Option<&'a str> {
+fn header<'a>(response: &'a cliproxy_internal::net::Response, name: &str) -> Option<&'a str> {
     response.headers().get(name).map(|v| v.to_str().unwrap())
 }
 
@@ -90,8 +90,11 @@ fn fetch_admits(allow_headers: &str, requested: &[&str]) -> bool {
 
 /// Shared preflight assertions; returns `Access-Control-Allow-Headers`.
 async fn preflight(server: &Server, path: &str, method: &str, requested: &str) -> String {
-    let response = wreq::Client::new()
-        .request(wreq::Method::OPTIONS, format!("{}{path}", server.base))
+    let response = cliproxy_internal::net::Client::new()
+        .request(
+            cliproxy_internal::net::Method::OPTIONS,
+            format!("{}{path}", server.base),
+        )
         .header("Origin", ORIGIN)
         .header("Access-Control-Request-Method", method)
         .header("Access-Control-Request-Headers", requested)
@@ -166,8 +169,11 @@ async fn preflight_lists_authorization_and_requested_headers() {
 async fn management_preflights_grant_nothing() {
     let server = serve().await;
     for path in ["/v0/management/config", "/v8/management/config", "/v8/management"] {
-        let response = wreq::Client::new()
-            .request(wreq::Method::OPTIONS, format!("{}{path}", server.base))
+        let response = cliproxy_internal::net::Client::new()
+            .request(
+                cliproxy_internal::net::Method::OPTIONS,
+                format!("{}{path}", server.base),
+            )
             .header("Origin", ORIGIN)
             .header("Access-Control-Request-Method", "GET")
             .header("Access-Control-Request-Headers", "authorization,x-management-key")
@@ -189,7 +195,7 @@ async fn management_preflights_grant_nothing() {
 #[tokio::test]
 async fn ordinary_cross_origin_requests_keep_their_policy() {
     let server = serve().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let get = |key: Option<&str>| {
         let mut request = client
             .get(format!("{}/v1/models", server.base))

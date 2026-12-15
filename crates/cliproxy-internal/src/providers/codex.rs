@@ -58,7 +58,7 @@ impl CodexExecutor {
     /// Production transports: the chatgpt.com client, Go's standard transport
     /// elsewhere, both per effective proxy (crate::providers::proxy). Token refreshes use the
     /// standard transport for the credential's effective proxy.
-    pub fn new() -> wreq::Result<Self> {
+    pub fn new() -> crate::net::Result<Self> {
         Ok(Self::with_transport(
             crate::providers::codex_tls::Transport::new(crate::providers::proxy::Hooks::default()),
             CodexOAuth::new(crate::providers::proxy::default_client()),
@@ -68,7 +68,7 @@ impl CodexExecutor {
     /// Caller-built transports. Tests pass a plain client and an OAuth service pointed at
     /// a local mock so nothing reaches OpenAI. Unproxied non-chatgpt.com requests use
     /// `client`.
-    pub fn with_client(client: wreq::Client, oauth: CodexOAuth) -> Self {
+    pub fn with_client(client: crate::net::Client, oauth: CodexOAuth) -> Self {
         Self::with_transport(crate::providers::codex_tls::Transport::with_default(client), oauth)
     }
 

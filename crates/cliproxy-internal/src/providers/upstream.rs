@@ -1,4 +1,4 @@
-//! Turning a wreq response into the execution envelope. Shared by provider executors.
+//! Turning an upstream response into the execution envelope. Shared by provider executors.
 
 use crate::text::GoStr;
 use std::collections::VecDeque;
@@ -17,8 +17,8 @@ use tokio_util::io::{ReaderStream, StreamReader};
 /// Largest upstream error body read; the rest is never pulled off the socket.
 pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 
-pub(crate) fn transport_error(e: wreq::Error) -> ExecError {
-    // wreq errors may include a URL with credential-bearing query parameters.
+pub(crate) fn transport_error(e: crate::net::Error) -> ExecError {
+    // Client errors may include a URL with credential-bearing query parameters.
     let _ = e;
     ExecError::local(502, FailureScope::Transport, "upstream request failed")
 }
@@ -58,7 +58,7 @@ fn content_encoding(headers: &HeaderMap) -> String {
 
 /// Non-2xx responses become [`ExecError`]; event streams are framed; anything else is
 /// buffered. Decompression runs before framing and applies to errors too.
-pub(crate) async fn into_response(res: wreq::Response) -> Result<ExecResponse, ExecError> {
+pub(crate) async fn into_response(res: crate::net::Response) -> Result<ExecResponse, ExecError> {
     let status = res.status().as_u16();
     let mut headers = res.headers().clone();
     let encoding = content_encoding(&headers);
@@ -223,7 +223,7 @@ where
 // ponytail: decoder failures keep the Rust decoder's wording, not compress/*'s.
 pub(crate) fn io_text(error: &std::io::Error) -> String {
     match error.get_ref() {
-        Some(inner) if inner.is::<wreq::Error>() || inner.is::<ExecError>() => "unexpected EOF".into(),
+        Some(inner) if inner.is::<crate::net::Error>() || inner.is::<ExecError>() => "unexpected EOF".into(),
         _ if error.kind() == std::io::ErrorKind::UnexpectedEof => "unexpected EOF".into(),
         _ => error.to_string(),
     }
@@ -231,7 +231,7 @@ pub(crate) fn io_text(error: &std::io::Error) -> String {
 
 fn read_error(error: std::io::Error) -> ExecError {
     match error.get_ref() {
-        Some(inner) if inner.is::<wreq::Error>() => {
+        Some(inner) if inner.is::<crate::net::Error>() => {
             ExecError::local(502, FailureScope::Transport, "upstream request failed")
         }
         Some(inner) => match inner.downcast_ref::<ExecError>() {
@@ -451,9 +451,9 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_failure_is_transport_not_quota_or_request() {
-        let error = wreq::Client::new().get("not a URL").send().await.unwrap_err();
+        let error = crate::net::Client::new().get("not a URL").send().await.unwrap_err();
         assert_eq!(transport_error(error).scope, FailureScope::Transport);
-        let error = wreq::Client::new().get("not a URL").send().await.unwrap_err();
+        let error = crate::net::Client::new().get("not a URL").send().await.unwrap_err();
         let body = chunks(vec![
             Ok(Bytes::from_static(b"data: ok\n\n")),
             Err(std::io::Error::other(error)),

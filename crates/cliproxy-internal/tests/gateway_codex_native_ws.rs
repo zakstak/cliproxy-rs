@@ -20,11 +20,11 @@ use axum::body::Bytes;
 use cliproxy_internal::config::Config;
 use cliproxy_internal::credential::Credential;
 use cliproxy_internal::gateway::testing::codex_capture::{CaptureUpstream, Script};
+use cliproxy_internal::net::ws::WebSocket;
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::providers::Executors;
 use cliproxy_internal::providers::codex_contract::fixture;
 use futures_util::StreamExt;
-use wreq::ws::WebSocket;
-use wreq::ws::message::Message;
 
 const CODEX_UA: &str = "codex_cli_rs/0.160.0 (Linux; x86_64) xterm-256color";
 const BETA: &str = "responses_websockets=2026-02-06";
@@ -133,7 +133,7 @@ async fn proxy(profile: Profile, script: Script, extra_config: &str) -> Proxy {
 
 /// A Codex client's WebSocket to the proxy.
 async fn connect(proxy: &Proxy) -> WebSocket {
-    wreq::Client::new()
+    cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", "Bearer client-key")
         .header("user-agent", CODEX_UA)
@@ -696,7 +696,7 @@ async fn positional_handshakes_keep_bootstrap_failover_before_delivery() {
                     let _ = socket.close(1000, "done").await;
                     got.frames.join("\n")
                 } else {
-                    wreq::Client::new()
+                    cliproxy_internal::net::Client::new()
                         .post(format!("http://{}/v1/responses", proxy.addr))
                         .bearer_auth("client-key")
                         .header("content-type", "application/json")
@@ -1608,7 +1608,7 @@ async fn an_append_is_refused_on_a_codex_connection() {
         "client:\n  codex:\n    optimize-multi-agent-v2: true\ncodex:\n  response-steering: true\n",
     )
     .await;
-    let mut socket = wreq::Client::new()
+    let mut socket = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", "Bearer client-key")
         .header("user-agent", CODEX_UA)
@@ -1897,7 +1897,7 @@ async fn steering_later_frames_reach_the_socket_as_sent() {
         STEERING_WITH_REWRITES,
     )
     .await;
-    let mut socket = wreq::Client::new()
+    let mut socket = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", "Bearer client-key")
         .header("user-agent", CODEX_UA)
@@ -7973,7 +7973,7 @@ async fn another_accepted_key_never_replaces_the_bound_principal() {
     )
     .await;
     assert!(proxy.rt.publish_config(keyed(&proxy, "client-key, other-key", "")));
-    let mut socket = wreq::Client::new()
+    let mut socket = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", "Bearer client-key")
         .header("x-api-key", "other-key")
@@ -8119,7 +8119,7 @@ async fn an_uncertain_http_loss_is_never_replayed_on_another_account() {
                 );
                 assert!(got.closed.is_some(), "{case}: the client connection closes: {got:?}");
             } else {
-                let answer = wreq::Client::new()
+                let answer = cliproxy_internal::net::Client::new()
                     .post(format!("http://{}/v1/responses", proxy.addr))
                     .bearer_auth("client-key")
                     .header("content-type", "application/json")
@@ -8862,7 +8862,7 @@ async fn an_account_shaped_context_failure_is_never_preserved() {
 #[tokio::test]
 async fn the_upgrade_advertises_the_proxy_receive_limit() {
     let proxy = proxy(Profile::Chatgpt, Script::default(), "").await;
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", "Bearer client-key")
         .header("user-agent", CODEX_UA)
@@ -8917,7 +8917,7 @@ async fn a_create_over_the_upstream_limit_closes_1009_before_any_text() {
                 .without_member("type"),
         )
         .unwrap();
-        let answer = wreq::Client::new()
+        let answer = cliproxy_internal::net::Client::new()
             .post(format!("http://{}/v1/responses", proxy.addr))
             .bearer_auth("client-key")
             .header("content-type", "application/json")
@@ -8956,7 +8956,7 @@ async fn first_party_handshake_metadata_reaches_the_upstream_handshake() {
             "",
         )
         .await;
-        let mut socket = wreq::Client::new()
+        let mut socket = cliproxy_internal::net::Client::new()
             .websocket(format!("ws://{}/v1/responses", proxy.addr))
             .header("authorization", "Bearer client-key")
             .header("user-agent", CODEX_UA)

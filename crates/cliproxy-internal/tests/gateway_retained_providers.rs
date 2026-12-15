@@ -226,7 +226,7 @@ struct Answer {
 }
 
 async fn send(proxy: &Proxy, client: Client, body: String) -> Answer {
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{}{}", proxy.url, client.path()))
         .header("content-type", "application/json");
     request = match client {
@@ -419,7 +419,7 @@ async fn muse_ember_1_1_is_listed_and_routed() {
     let models = |proxy: &Proxy| {
         let url = format!("{}/v1/models", proxy.url);
         async move {
-            let response = wreq::Client::new()
+            let response = cliproxy_internal::net::Client::new()
                 .get(url)
                 .header("authorization", format!("Bearer {CLIENT_KEY}"))
                 .send()
@@ -833,7 +833,7 @@ async fn the_semantic_checks_reject_a_mutated_capture() {
 #[tokio::test]
 async fn muse_code_client_routes_are_not_relayed() {
     let proxy = proxy(Provider::Meta, vec![]).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (method, path) in [
         ("GET", "/muse-code/models"),
         ("GET", "/muse-code/config?channel=public"),
@@ -867,7 +867,7 @@ async fn muse_code_client_routes_are_not_relayed() {
 #[tokio::test]
 async fn removed_provider_routes_settings_and_models_stay_refused() {
     let proxy = proxy(Provider::Xai, vec![]).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (method, path) in [
         ("POST", "/v1beta/models/gemini-2.5-pro:generateContent"),
         ("GET", "/v1beta/models"),

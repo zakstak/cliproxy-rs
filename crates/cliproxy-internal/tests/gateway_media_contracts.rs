@@ -425,7 +425,7 @@ fn assert_payload(s: &Scenario, body: &str) {
     }
 }
 
-fn assert_response(s: &Scenario, status: u16, headers: &wreq::header::HeaderMap, body: &[u8], addr: &str) {
+fn assert_response(s: &Scenario, status: u16, headers: &http::HeaderMap, body: &[u8], addr: &str) {
     assert_eq!(
         status,
         expected_status(s),
@@ -792,12 +792,12 @@ async fn replay(tag: &str, fixture: &Fixture) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router(rt)).await.unwrap() });
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let mut pinned = BTreeMap::new();
     for s in &fixture.scenarios {
         *upstream.replies.lock().unwrap() = s.upstreams.iter().cloned().collect();
         upstream.requests.lock().unwrap().clear();
-        let method = wreq::Method::from_bytes(s.method.as_bytes()).unwrap();
+        let method = cliproxy_internal::net::Method::from_bytes(s.method.as_bytes()).unwrap();
         let mut req = client
             .request(method, format!("{base}{}", s.path))
             .bearer_auth("client-key-1")

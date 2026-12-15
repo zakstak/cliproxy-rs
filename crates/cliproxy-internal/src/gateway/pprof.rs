@@ -598,7 +598,7 @@ mod tests {
         // A failed bind is retried on a later same-address publication.
         drop(occupied);
         rt.publish_config(config(true, &addr, true));
-        let client = wreq::Client::builder().no_proxy().build().unwrap();
+        let client = crate::net::Client::builder().no_proxy().build().unwrap();
         let fetch = |addr: String| {
             let client = client.clone();
             async move {

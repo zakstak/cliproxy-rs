@@ -20,9 +20,9 @@ use std::time::Duration;
 use cliproxy_internal::config::Config;
 use cliproxy_internal::credential::Credential;
 use cliproxy_internal::gateway::testing::codex_capture::{CaptureUpstream, Reply, Script};
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::providers::Executors;
 use futures_util::StreamExt;
-use wreq::ws::message::Message;
 
 /// Every Codex rewrite control Go had, in the legacy spellings an operator migrating from
 /// Go keeps.
@@ -195,7 +195,7 @@ async fn native_http_ignores_every_rewrite_control_on_every_profile() {
                 |url| vec![credential(profile, url, false)],
             )
             .await;
-            let mut request = wreq::Client::new()
+            let mut request = cliproxy_internal::net::Client::new()
                 .post(format!("http://{}/v1/responses", proxy.addr))
                 .header("authorization", "Bearer client-key")
                 .header("content-type", "application/json");
@@ -216,8 +216,8 @@ async fn native_http_ignores_every_rewrite_control_on_every_profile() {
     }
 }
 
-async fn websocket(proxy: &Proxy, headers: &[(&str, &str)]) -> wreq::ws::WebSocket {
-    let mut request = wreq::Client::new()
+async fn websocket(proxy: &Proxy, headers: &[(&str, &str)]) -> cliproxy_internal::net::ws::WebSocket {
+    let mut request = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{}/v1/responses", proxy.addr))
         .header("authorization", "Bearer client-key");
     for (name, value) in headers {
@@ -226,7 +226,7 @@ async fn websocket(proxy: &Proxy, headers: &[(&str, &str)]) -> wreq::ws::WebSock
     request.send().await.unwrap().into_websocket().await.unwrap()
 }
 
-async fn until_completed(socket: &mut wreq::ws::WebSocket) -> Vec<String> {
+async fn until_completed(socket: &mut cliproxy_internal::net::ws::WebSocket) -> Vec<String> {
     let mut frames = Vec::new();
     loop {
         let next = tokio::time::timeout(Duration::from_secs(5), socket.next())
@@ -314,7 +314,7 @@ async fn other_providers_keep_the_shared_payload_rules() {
         |_| Vec::new(),
     )
     .await;
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("http://{}/v1/chat/completions", proxy.addr))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")

@@ -33,8 +33,6 @@ http-body = "1"
 tower = { version = "0.5", features = ["util"] }
 # Already in the tree through the internal library; the TUI client follows redirects itself.
 url = "2"
-# The TUI's management API client.
-wreq.workspace = true
 
 [dev-dependencies]
 cliproxy-internal = { workspace = true, features = ["test-support"] }

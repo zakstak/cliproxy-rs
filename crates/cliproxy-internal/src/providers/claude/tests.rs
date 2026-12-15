@@ -95,7 +95,7 @@ fn request(case: &Value) -> ExecRequest {
 /// First-party identity values have their own measured-client fixture tests.
 #[tokio::test]
 async fn prepared_messages_preserve_content_tools_and_credential_boundaries() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let cfg = Config::parse("").unwrap();
     for stream in [false, true] {
@@ -190,7 +190,7 @@ async fn custom_origin_counts_locally_without_sending_credentials() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     // A first-party default must not override the credential's custom origin.
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = Credential::from_file(
         Path::new("/fake"),
         Path::new("/fake/claude.json"),
@@ -309,7 +309,7 @@ async fn local_counts_qualify_system_turns_and_partial_tool_histories_by_origin(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Anthropic's hostname resolves to the same listener, so a count that wrongly
     // left the process reaches loopback and fails the last assertion.
-    let client = wreq::Client::builder()
+    let client = crate::net::Client::builder()
         .no_proxy()
         .resolve("api.anthropic.com", listener.local_addr().unwrap())
         .build()
@@ -435,7 +435,7 @@ async fn count_defaults_read_the_original_request() {
         .insert("base_url".into(), "http://127.0.0.1:9".into());
     let working = br#"{"model":"claude","messages":[{"role":"user","content":"Hello."}]}"#;
     let count = |config: &'static str, original: &'static [u8]| {
-        let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+        let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
         let credential = credential.clone();
         async move {
             let req = ExecRequest {
@@ -518,7 +518,7 @@ async fn messages_responses_record_the_quota_snapshot() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = Credential::from_file(
         Path::new("/fake"),
         Path::new("/fake/claude.json"),
@@ -659,7 +659,10 @@ async fn prepare_contract(
     cfg: &Config,
     count: bool,
 ) -> Result<Prepared, ExecError> {
-    let executor = ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(
+        crate::net::Client::builder().no_proxy().build().unwrap(),
+        DEFAULT_BASE_URL,
+    );
     let mut req = client_request(body.to_owned(), headers);
     req.source_format = source;
     req.response_format = source;
@@ -1295,8 +1298,10 @@ async fn native_search_aliases_definitions_history_and_references_before_final_p
             };
             let cfg = Config::parse(&format!("upstream:\n  claude:\n    tool-search: true\n{rules}")).unwrap();
             let credential = harness_credential();
-            let executor =
-                ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+            let executor = ClaudeExecutor::with_client(
+                crate::net::Client::builder().no_proxy().build().unwrap(),
+                DEFAULT_BASE_URL,
+            );
             let body = serde_json::json!({"model":"claude-sonnet-4-6","stream":false,"tools":[{"type":"function","name":"shell","parameters":{"type":"object"}},{"type":"tool_search","execution":"client","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":"Find the weather tool"},{"type":"tool_search_call","call_id":"previous","execution":"client","arguments":{"query":"weather"}},{"type":"tool_search_output","call_id":"previous","execution":"client","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"},"defer_loading":true}]},{"type":"message","role":"user","content":"Paris"}]}).to_string();
             let mut req = client_request(body, Default::default());
             req.operation = if count {
@@ -1385,7 +1390,10 @@ async fn native_search_aliases_definitions_history_and_references_before_final_p
 
 #[tokio::test]
 async fn thread_continuations_reuse_completed_aliases_and_reserve_a_cache_breakpoint() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(
+        crate::net::Client::builder().no_proxy().build().unwrap(),
+        DEFAULT_BASE_URL,
+    );
     let mut credential = harness_credential();
     credential.id = format!("local-thread-{}", uuid::Uuid::new_v4());
     let cfg = Config::parse("").unwrap();
@@ -1556,8 +1564,10 @@ async fn translated_stream_failures_cannot_return_a_completed_response() {
                 let mut req = client_request(body.to_string(), Default::default());
                 req.source_format = source;
                 req.response_format = source;
-                let executor =
-                    ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+                let executor = ClaudeExecutor::with_client(
+                    crate::net::Client::builder().no_proxy().build().unwrap(),
+                    DEFAULT_BASE_URL,
+                );
                 let result = executor.execute(&credential, req, &cfg).await;
                 match result {
                     Err(error) => assert!(error.status >= 400, "{name}: {source:?} stream={stream}"),
@@ -1644,8 +1654,10 @@ async fn oauth_tool_calls_round_trip_across_supported_client_formats() {
             let mut req = client_request(body.to_string(), Default::default());
             req.source_format = source;
             req.response_format = source;
-            let executor =
-                ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+            let executor = ClaudeExecutor::with_client(
+                crate::net::Client::builder().no_proxy().build().unwrap(),
+                DEFAULT_BASE_URL,
+            );
             let response = executor.execute(&credential, req, &cfg).await.unwrap();
             let bytes = match response.body {
                 ResponseBody::Buffered(b) => b.to_vec(),
@@ -1754,8 +1766,10 @@ async fn payload_rules_are_final_and_defaults_respect_caller_presence() {
             dir.display()
         ))
         .unwrap();
-        let executor =
-            ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+        let executor = ClaudeExecutor::with_client(
+            crate::net::Client::builder().no_proxy().build().unwrap(),
+            DEFAULT_BASE_URL,
+        );
         let credential = harness_credential();
         let req = enrich(client_request(body.to_string(), Default::default()));
         let ctx = Ctx::new(&executor, &credential, &req, &cfg);
@@ -1987,7 +2001,7 @@ async fn responses_tool_search_preserves_call_arguments_and_respects_upstream_ca
             req.model = "claude-sonnet-4-6".into();
             req.requested_model = req.model.clone();
             req.stream = stream;
-            let client = wreq::Client::builder().no_proxy().build().unwrap();
+            let client = crate::net::Client::builder().no_proxy().build().unwrap();
             let executor = ClaudeExecutor::with_client(client, DEFAULT_BASE_URL);
             let output = executor.execute(&credential, req, &cfg).await.unwrap();
             let result: Value = match output.body {
@@ -2134,7 +2148,7 @@ fn reminder_date(body: &str) -> String {
 #[tokio::test]
 async fn cloaked_conversation_prefix_holds_for_warm_changed_and_idle_turns() {
     let (base, sent) = recording_upstream().await;
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = harness_credential();
     credential.id = "midnight.json".into();
     credential.attributes.insert("base_url".into(), base);
@@ -2248,7 +2262,7 @@ async fn cloaked_conversation_prefix_holds_for_warm_changed_and_idle_turns() {
 #[tokio::test]
 async fn api_key_cloak_keeps_the_caller_prompt_in_place_across_turns() {
     let (base, sent) = recording_upstream().await;
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = Credential::from_file(
         Path::new("/fake"),
         Path::new("/fake/claude-api-key.json"),
@@ -2327,7 +2341,7 @@ async fn unrestorable_tool_alias_publishes_no_tokens() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = harness_credential();
     credential.attributes.insert("base_url".into(), base);
     let body = Bytes::from_static(
@@ -2401,7 +2415,7 @@ async fn usage_reports_bracket_requests_and_publish_only_observed_usage() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = Credential::from_file(
         Path::new("/fake"),
         Path::new("/fake/claude.json"),
@@ -2563,7 +2577,7 @@ async fn capture_events_cover_requests_responses_and_transport_failures() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", probe.local_addr().unwrap())
     };
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = |base_url: &str| {
         let mut c = Credential::from_file(
             Path::new("/fake"),
@@ -2731,7 +2745,10 @@ async fn compat_replay_restores_history_and_only_upstream_rejections_clear_it() 
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let root = std::env::temp_dir().join(format!("cpa-claude-contract-replay-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(root.join("auth")).unwrap();
-    let executor = ClaudeExecutor::with_client(wreq::Client::builder().no_proxy().build().unwrap(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(
+        crate::net::Client::builder().no_proxy().build().unwrap(),
+        DEFAULT_BASE_URL,
+    );
     let usage = Arc::new(Usage::default());
     let first =
         serde_json::json!({"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hello"}]});
@@ -2891,7 +2908,7 @@ async fn refused_versions_log_only_when_the_identity_is_replaced() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = |file: &str, meta: Value, key: Option<&str>| {
         let mut c = Credential::from_file(
             Path::new("/fake"),
@@ -3202,7 +3219,7 @@ async fn responses_compaction_seals_summaries_and_validates_replayed_capsules() 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = Credential::from_file(
         Path::new("/fake"),
         Path::new("/fake/claude.json"),
@@ -3504,7 +3521,7 @@ async fn server_side_fallback_is_opt_in_and_keeps_callers_fallbacks() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = harness_credential();
     credential.id = "fallback-opt-in.json".into();
     credential.attributes.insert("base_url".into(), base);
@@ -3576,7 +3593,7 @@ async fn server_side_fallback_is_opt_in_and_keeps_callers_fallbacks() {
 #[tokio::test]
 async fn claude_code_2_1_325_client_forms_pass_through() {
     let doc = include_str!("testdata/claude_code_2_1_325_clients.json");
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let configured =
         Config::parse("upstream:\n  claude:\n    header-defaults:\n      native-entrypoints: [T3-Code]\n").unwrap();
@@ -3681,7 +3698,7 @@ async fn claude_code_2_1_325_client_forms_pass_through() {
 /// forced tool the translated route sends neither thinking nor effort, as Go does.
 #[tokio::test]
 async fn summary_only_thinking_is_not_synthesized_under_forced_tool_use() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let cfg = Config::parse("").unwrap();
     let tools = r#"[{"type":"function","name":"lookup","parameters":{"type":"object"}}]"#;
@@ -3746,7 +3763,7 @@ async fn summary_only_thinking_is_not_synthesized_under_forced_tool_use() {
 /// choice prepares exactly like `auto` apart from the choice itself.
 #[tokio::test]
 async fn claude_clients_keep_their_thinking_with_forced_tools() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let cfg = Config::parse("").unwrap();
     let tools = r#"[{"name":"lookup","input_schema":{"type":"object"}}]"#;
@@ -3817,7 +3834,7 @@ async fn claude_clients_keep_their_thinking_with_forced_tools() {
 /// A client that sends no thinking but its own effort keeps the effort.
 #[tokio::test]
 async fn proxy_written_thinking_gives_way_to_forced_tools_on_claude_clients() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let cfg = Config::parse("").unwrap();
     let prepare = async |model: &str, extra: &str, choice: &str| {
@@ -3886,7 +3903,7 @@ async fn proxy_written_thinking_gives_way_to_forced_tools_on_claude_clients() {
 /// One Responses request through the full Messages preparation, on `cfg`: whether it
 /// kept mid-session system items in place, and the body sent.
 async fn prepare_responses(credential: &Credential, cfg: &Config, body: &Value) -> (bool, String) {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let body = body.to_string();
     let case = serde_json::json!({"request_body": body, "request_headers": [], "path": "/v1/responses"});
     let mut req = request(&case);
@@ -4031,7 +4048,7 @@ async fn mid_session_items_stay_top_level_unless_the_cloaked_wire_sends_them() {
             assert_eq!(last["role"], "user", "{name}: {sent}");
         }
     }
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let case = serde_json::json!({"request_body": r#"{"model":"claude-opus-4-8","messages":[]}"#, "request_headers": [], "path": "/v1/messages"});
     let req = request(&case);
@@ -4045,7 +4062,7 @@ async fn mid_session_items_stay_top_level_unless_the_cloaked_wire_sends_them() {
 /// order cover it.
 #[tokio::test]
 async fn top_level_cache_control_becomes_the_last_breakpoint_when_cpa_owns_them() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let cfg = Config::parse("").unwrap();
     for top in [r#"{"type":"ephemeral"}"#, r#"{"type":"ephemeral","ttl":"1h"}"#] {
@@ -4104,7 +4121,7 @@ async fn top_level_cache_control_becomes_the_last_breakpoint_when_cpa_owns_them(
 /// out as 1h, and the markers CPA adds before it join it rather than voiding it.
 #[tokio::test]
 async fn top_level_one_hour_survives_cpa_markers_on_api_keys() {
-    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let executor = ClaudeExecutor::with_client(crate::net::Client::new(), DEFAULT_BASE_URL);
     let mut credential = Credential::from_file(
         Path::new("/fake"),
         Path::new("/fake/claude-api-key.json"),

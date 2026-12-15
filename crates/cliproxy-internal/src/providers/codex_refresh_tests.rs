@@ -10,7 +10,7 @@ const OUTER: &str = "/oauth/token";
 pub(super) const SIWC: &str = "/api/accounts/oauth/token";
 
 fn refresher(mock: &Mock) -> Refresher {
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
         .with_siwc_token_url(&format!("{}{SIWC}", mock.url))
         .with_retry_delay(std::time::Duration::from_millis(1));
     Refresher::new(oauth)
@@ -95,7 +95,7 @@ fn refusals_follow_first_party_and_official_classification() {
 #[tokio::test]
 async fn a_refused_siwc_refresh_token_is_sent_once() {
     let mock = Mock::start().await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), "", "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), "", "", "")
         .with_siwc_token_url(&format!("{}{SIWC}", mock.url))
         .with_retry_delay(std::time::Duration::from_millis(1));
     for code in [
@@ -295,7 +295,7 @@ async fn top_level_refusal_codes_classify_like_first_party() {
     );
     assert_eq!(codex_oauth::grant_code(b"not json"), "");
     let mock = Mock::start().await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
         .with_siwc_token_url(&format!("{}{SIWC}", mock.url))
         .with_retry_delay(std::time::Duration::from_millis(1));
     for (i, (status, body, terminal)) in [
@@ -409,7 +409,7 @@ async fn a_refusal_whose_body_cannot_be_read_keeps_its_status() {
         ),
     ] {
         let (url, connections) = raw_endpoint(head, "partial").await;
-        let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &url, "", "")
+        let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &url, "", "")
             .with_retry_delay(std::time::Duration::from_millis(1));
         let error = oauth.refresh_grant("outer-rt-cut").await.unwrap_err();
         assert_eq!(
@@ -427,7 +427,7 @@ async fn a_refusal_whose_body_cannot_be_read_keeps_its_status() {
         "partial",
     )
     .await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &url, "", "");
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &url, "", "");
     let error = oauth
         .exchange("code", "http://localhost:1455/auth/callback", "verifier")
         .await
@@ -641,7 +641,7 @@ async fn the_siwc_refresh_form_is_the_documented_one() {
 #[tokio::test]
 async fn an_outer_lifetime_past_chrono_keeps_the_rotated_token() {
     let mock = Mock::start().await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
         .with_retry_delay(std::time::Duration::from_millis(1));
     mock.script(
         OUTER,
@@ -747,7 +747,7 @@ pub(super) async fn gated_endpoint(
 #[tokio::test]
 async fn a_cancelled_siwc_refresh_keeps_its_replacement_token() {
     let (url, gate, requests) = gated_endpoint(documented()).await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), "", "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), "", "", "")
         .with_siwc_token_url(&url)
         .with_retry_delay(std::time::Duration::from_millis(1));
     let first = oauth.clone();
@@ -941,7 +941,7 @@ async fn native_and_siwc_partitions_recover_independently() {
 async fn a_siwc_200_cut_short_is_sent_once_and_backs_off() {
     let (url, connections) =
         raw_endpoint("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close", "partial").await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), "", "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), "", "", "")
         .with_siwc_token_url(&url)
         .with_retry_delay(std::time::Duration::from_millis(1));
     let r = Refresher::new(oauth);

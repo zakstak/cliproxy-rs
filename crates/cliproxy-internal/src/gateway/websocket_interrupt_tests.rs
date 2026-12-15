@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::net::ws::message::Message as WsMessage;
 use crate::providers::Executors;
 use axum::extract::ws::{Message as AxMessage, WebSocket as AxSocket, WebSocketUpgrade};
 use futures_util::StreamExt;
-use wreq::ws::message::Message as WsMessage;
 
 use crate::gateway::router;
 
@@ -51,7 +51,7 @@ async fn ws_upstream(script: Vec<Vec<&'static str>>) -> (String, Arc<Mutex<Vec<S
 }
 
 struct Proxy {
-    socket: wreq::ws::WebSocket,
+    socket: crate::net::ws::WebSocket,
     /// Event types read so far, for failure messages.
     seen: Vec<String>,
     dir: std::path::PathBuf,
@@ -92,7 +92,7 @@ async fn proxy_with(upstream: &str, websockets: bool, extra: &str) -> (Proxy, Ar
         &Config::parse("observability: {usage: {usage-statistics-enabled: true}}\n").unwrap(),
     );
     let proxy = serve(router(rt.clone())).await;
-    let socket = wreq::Client::new()
+    let socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -1545,7 +1545,7 @@ mod interrupt_route_matrix {
     }
 
     struct Pool {
-        socket: wreq::ws::WebSocket,
+        socket: crate::net::ws::WebSocket,
         rt: Arc<crate::runtime::Runtime>,
         credentials: [String; 2],
         dir: std::path::PathBuf,
@@ -1584,7 +1584,7 @@ mod interrupt_route_matrix {
             &Config::parse("observability: {usage: {usage-statistics-enabled: true}}\n").unwrap(),
         );
         let proxy = serve(router(rt.clone())).await;
-        let mut request = wreq::Client::new().websocket(format!("ws://{proxy}/v1/responses"));
+        let mut request = crate::net::Client::new().websocket(format!("ws://{proxy}/v1/responses"));
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -1598,7 +1598,7 @@ mod interrupt_route_matrix {
     }
 
     /// The next text frame within `wait`, or why there is none.
-    async fn next(socket: &mut wreq::ws::WebSocket, wait: Duration) -> Result<String, String> {
+    async fn next(socket: &mut crate::net::ws::WebSocket, wait: Duration) -> Result<String, String> {
         match tokio::time::timeout(wait, socket.next()).await {
             Ok(Some(Ok(WsMessage::Text(text)))) => Ok(text.as_str().to_owned()),
             Ok(other) => Err(format!("not a text frame: {other:?}")),
@@ -1606,7 +1606,7 @@ mod interrupt_route_matrix {
         }
     }
 
-    async fn read_n(socket: &mut wreq::ws::WebSocket, n: usize) -> Result<Vec<String>, String> {
+    async fn read_n(socket: &mut crate::net::ws::WebSocket, n: usize) -> Result<Vec<String>, String> {
         let mut got = Vec::new();
         for _ in 0..n {
             match next(socket, Duration::from_secs(3)).await {

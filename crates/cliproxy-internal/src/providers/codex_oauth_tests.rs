@@ -60,7 +60,7 @@ fn assert_tokens(tokens: &Tokens) {
 
 async fn oauth(mock: &Mock) -> CodexOAuth {
     CodexOAuth::with_endpoints(
-        wreq::Client::new(),
+        crate::net::Client::new(),
         &format!("{}/oauth/token", mock.url),
         &format!("{}/api/accounts/deviceauth/usercode", mock.url),
         &format!("{}/api/accounts/deviceauth/token", mock.url),

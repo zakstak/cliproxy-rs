@@ -891,7 +891,7 @@ pub async fn read_limited(upstream: Upstream) -> (Vec<u8>, Option<BodyError>) {
 
 /// A connected upstream WebSocket.
 pub struct LiveSocket {
-    pub socket: wreq::ws::WebSocket,
+    pub socket: crate::net::ws::WebSocket,
     /// The subprotocol the upstream selected.
     pub protocol: Option<String>,
     pub status: u16,
@@ -1113,7 +1113,7 @@ impl CodexExecutor {
             message: message.into(),
         };
         // gorilla's dialer offers the client's subprotocols as one header and accepts
-        // whatever the upstream selects, or none; wreq's own negotiation rejects both
+        // whatever the upstream selects, or none; a strict negotiation would reject both
         // cases, so the offer goes out as a plain header and the answer is read here.
         if !protocols.is_empty()
             && let Ok(value) = http::HeaderValue::from_str(&protocols.join(", "))
@@ -1133,7 +1133,10 @@ impl CodexExecutor {
             let headers = res.headers().clone();
             if status != 101 {
                 use futures_util::StreamExt;
-                let inner = std::mem::replace(&mut *res, wreq::Response::from(http::Response::new(Vec::<u8>::new())));
+                let inner = std::mem::replace(
+                    &mut *res,
+                    crate::net::Response::from(http::Response::new(Vec::<u8>::new())),
+                );
                 let mut stream = inner.bytes_stream();
                 let mut body = Vec::new();
                 while body.len() < MAX_HANDSHAKE_BODY {
@@ -1172,7 +1175,7 @@ impl CodexExecutor {
     }
 }
 
-fn dial_text(error: &wreq::Error) -> String {
+fn dial_text(error: &crate::net::Error) -> String {
     let mut text = error.to_string();
     let mut source = std::error::Error::source(error);
     while let Some(inner) = source {

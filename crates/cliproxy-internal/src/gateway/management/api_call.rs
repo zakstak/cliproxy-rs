@@ -198,7 +198,7 @@ pub(super) fn client_for(
     state: &Management,
     credential: Option<&Credential>,
     request_proxy: &str,
-) -> Option<wreq::Client> {
+) -> Option<crate::net::Client> {
     let direct = || state.clients.try_get(&Proxy::Direct);
     let build = |raw: &str| match Proxy::parse(raw) {
         p @ (Proxy::Url(_) | Proxy::Direct) => state.clients.try_get(&p),

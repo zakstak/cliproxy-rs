@@ -78,11 +78,14 @@ async fn proxy(credentials: Vec<Credential>, mock: Shared) -> String {
         )
         .with_state(mock);
     let upstream_url = serve(upstream).await;
-    let executor = CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
-        .with_live_endpoints(
-            format!("{upstream_url}/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"),
-            format!("ws{}/v1", upstream_url.trim_start_matches("http")),
-        );
+    let executor = CodexExecutor::with_client(
+        cliproxy_internal::net::Client::new(),
+        CodexOAuth::new(cliproxy_internal::net::Client::new()),
+    )
+    .with_live_endpoints(
+        format!("{upstream_url}/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"),
+        format!("ws{}/v1", upstream_url.trim_start_matches("http")),
+    );
     let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
         Config::parse("api-keys: [good-key, other-key]").unwrap(),
         credentials,
@@ -206,7 +209,7 @@ async fn realtime_http_route_auth_session_and_forwarding_contracts() {
     let mut servers = BTreeMap::new();
     servers.insert("main", proxy(test_credentials(), mocks["main"].clone()).await);
     servers.insert("empty", proxy(vec![], mocks["empty"].clone()).await);
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     // Masked alias -> the token this run issued.
     let mut secrets: BTreeMap<String, String> = BTreeMap::new();
     let mut issued = std::collections::BTreeSet::new();
@@ -220,7 +223,7 @@ async fn realtime_http_route_auth_session_and_forwarding_contracts() {
             mock.seen.clear();
         }
         let request = &case["request"];
-        let method: wreq::Method = request["method"].as_str().unwrap().parse().unwrap();
+        let method: cliproxy_internal::net::Method = request["method"].as_str().unwrap().parse().unwrap();
         let mut builder = client.request(
             method,
             format!("{}{}", servers[server], request["path"].as_str().unwrap()),
@@ -573,11 +576,14 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
     let cases = corpus["cases"].as_array().unwrap();
     let mock = WsShared::default();
     let upstream_url = serve(axum::Router::new().fallback(ws_upstream).with_state(mock.clone())).await;
-    let executor = CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
-        .with_live_endpoints(
-            format!("{upstream_url}/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"),
-            format!("ws{}/v1", upstream_url.trim_start_matches("http")),
-        );
+    let executor = CodexExecutor::with_client(
+        cliproxy_internal::net::Client::new(),
+        CodexOAuth::new(cliproxy_internal::net::Client::new()),
+    )
+    .with_live_endpoints(
+        format!("{upstream_url}/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"),
+        format!("ws{}/v1", upstream_url.trim_start_matches("http")),
+    );
     let credentials = vec![
         credential(
             "a-other-oauth",
@@ -601,7 +607,7 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
         },
     ));
     let proxy = serve(router(rt)).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let secret = client
         .post(format!("{proxy}/v1/realtime/client_secrets"))
         .header("authorization", "Bearer owner-key")
@@ -675,7 +681,7 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
         if let Some(headers) = case["headers"].as_object() {
             for (header, values) in headers {
                 let value = values[0].as_str().unwrap();
-                // A raw offer, so wreq's strict negotiation cannot hide what the proxy did.
+                // A raw offer, so a client's strict negotiation cannot hide what the proxy did.
                 builder = builder.header(header.as_str(), value);
             }
         }
@@ -719,7 +725,7 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
                 .map(str::trim)
                 .filter(|p| *p != "no-select");
             assert_eq!(protocol.as_deref(), selected, "{name}: peer-selected protocol");
-            use wreq::ws::message::{CloseFrame, Message};
+            use cliproxy_internal::net::ws::message::{CloseFrame, Message};
             for step in case["send"].as_array().unwrap() {
                 let data = step["data"].as_str().unwrap_or_default().to_owned();
                 let message = match step["kind"].as_str().unwrap() {
@@ -727,7 +733,7 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
                     "text" => Some(Message::text(data)),
                     "binary" => Some(Message::binary(data.into_bytes())),
                     "ping" => {
-                        socket.send(Message::ping(data.into_bytes())).await.unwrap();
+                        socket.send(Message::Ping(data.into_bytes().into())).await.unwrap();
                         continue;
                     }
                     _ => Some(Message::Close(Some(CloseFrame {
@@ -758,7 +764,7 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
         } else {
             let inner = std::mem::replace(
                 &mut *response,
-                wreq::Response::from(axum::http::Response::new(Vec::<u8>::new())),
+                cliproxy_internal::net::Response::from(axum::http::Response::new(Vec::<u8>::new())),
             );
             let body = inner.text().await.unwrap();
             if status == 401 {
@@ -898,14 +904,17 @@ async fn realtime_websocket_relay_scope_and_identity_contracts() {
 /// credential disappeared cannot borrow another one.
 #[tokio::test]
 async fn sideband_claims_and_hangup_teardown() {
-    use wreq::ws::message::Message;
+    use cliproxy_internal::net::ws::message::Message;
     let mock = WsShared::default();
     let upstream_url = serve(axum::Router::new().fallback(ws_upstream).with_state(mock.clone())).await;
-    let executor = CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
-        .with_live_endpoints(
-            format!("{upstream_url}/backend-api/codex/realtime/calls"),
-            format!("ws{}/v1", upstream_url.trim_start_matches("http")),
-        );
+    let executor = CodexExecutor::with_client(
+        cliproxy_internal::net::Client::new(),
+        CodexOAuth::new(cliproxy_internal::net::Client::new()),
+    )
+    .with_live_endpoints(
+        format!("{upstream_url}/backend-api/codex/realtime/calls"),
+        format!("ws{}/v1", upstream_url.trim_start_matches("http")),
+    );
     let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
         Config::parse("api-keys: [owner-key]").unwrap(),
         vec![credential(
@@ -921,7 +930,7 @@ async fn sideband_claims_and_hangup_teardown() {
         },
     ));
     let proxy = serve(router(rt.clone())).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let create = |call_id: &'static str| {
         client
             .post(format!("{proxy}/v1/live"))
@@ -1029,11 +1038,14 @@ async fn websocket_handshake_validation_releases_or_consumes_call_claims() {
     ];
     let mock = WsShared::default();
     let upstream_url = serve(axum::Router::new().fallback(ws_upstream).with_state(mock.clone())).await;
-    let executor = CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
-        .with_live_endpoints(
-            format!("{upstream_url}/backend-api/codex/realtime/calls"),
-            format!("ws{}/v1", upstream_url.trim_start_matches("http")),
-        );
+    let executor = CodexExecutor::with_client(
+        cliproxy_internal::net::Client::new(),
+        CodexOAuth::new(cliproxy_internal::net::Client::new()),
+    )
+    .with_live_endpoints(
+        format!("{upstream_url}/backend-api/codex/realtime/calls"),
+        format!("ws{}/v1", upstream_url.trim_start_matches("http")),
+    );
     let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
         Config::parse("api-keys: [owner-key]").unwrap(),
         vec![credential(
@@ -1049,7 +1061,7 @@ async fn websocket_handshake_validation_releases_or_consumes_call_claims() {
         },
     ));
     let proxy = serve(router(rt)).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (name, key, connection, upgrade, version, expected_status) in cases {
         let call_id = format!("handshake-{name}");
         let created = client
@@ -1103,11 +1115,14 @@ async fn relay_failures_close_the_peer_and_release_resources() {
     let cases = [("rsv1", 1011), ("abrupt", 1000), ("reset", 1011)];
     let mock = WsShared::default();
     let upstream_url = serve(axum::Router::new().fallback(ws_upstream).with_state(mock.clone())).await;
-    let executor = CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
-        .with_live_endpoints(
-            format!("{upstream_url}/backend-api/codex/realtime/calls"),
-            format!("ws{}/v1", upstream_url.trim_start_matches("http")),
-        );
+    let executor = CodexExecutor::with_client(
+        cliproxy_internal::net::Client::new(),
+        CodexOAuth::new(cliproxy_internal::net::Client::new()),
+    )
+    .with_live_endpoints(
+        format!("{upstream_url}/backend-api/codex/realtime/calls"),
+        format!("ws{}/v1", upstream_url.trim_start_matches("http")),
+    );
     let rt = Arc::new(cliproxy_internal::gateway::testing::runtime(
         Config::parse("api-keys: [owner-key]").unwrap(),
         vec![credential(
@@ -1123,7 +1138,7 @@ async fn relay_failures_close_the_peer_and_release_resources() {
         },
     ));
     let proxy = serve(router(rt)).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (action, expected_close) in cases {
         let call_id = format!("call-end-{action}");
         let created = client
@@ -1215,7 +1230,7 @@ async fn direct_realtime_refuses_a_siwc_credential_without_its_token_with_401() 
         &[],
     );
     let proxy = proxy(vec![siwc], mock.clone()).await;
-    let mut response = wreq::Client::new()
+    let mut response = cliproxy_internal::net::Client::new()
         .websocket(format!(
             "ws{}/v1/realtime?model=gpt-realtime",
             proxy.trim_start_matches("http")
@@ -1227,7 +1242,7 @@ async fn direct_realtime_refuses_a_siwc_credential_without_its_token_with_401() 
     assert_eq!(response.status().as_u16(), 401);
     let inner = std::mem::replace(
         &mut *response,
-        wreq::Response::from(axum::http::Response::new(Vec::<u8>::new())),
+        cliproxy_internal::net::Response::from(axum::http::Response::new(Vec::<u8>::new())),
     );
     assert_eq!(
         inner.json::<Value>().await.unwrap(),

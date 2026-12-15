@@ -1,5 +1,6 @@
-//! The chatgpt.com transport (#26): this proxy's own TLS client, no browser fingerprint.
-//! The ClientHello is captured from the production client on a local listener. Go's
+//! The chatgpt.com transport (#26): this proxy's own rustls client, no browser
+//! fingerprint. The ClientHello is captured from the production client on a local
+//! listener. Go's
 //! uTLS `HelloChrome_Auto` recording (`codex_chrome_hello.json`) is retired with the
 //! profile; docs/codex/IDENTITY.md compares both with the first-party client.
 
@@ -115,9 +116,10 @@ async fn capture() -> Vec<u8> {
 }
 
 /// No Chrome (or other browser) fingerprint: no GREASE, no ALPS, no certificate
-/// compression, no ECH GREASE and one stable extension order, which uTLS
-/// `HelloChrome_Auto` all had. ALPN still offers HTTP/2 and HTTP/1.1, and TLS 1.3 and
-/// 1.2 stay available, as in the first-party reqwest/rustls client.
+/// compression and no ECH GREASE, which uTLS `HelloChrome_Auto` all had. ALPN still
+/// offers HTTP/2 and HTTP/1.1, and TLS 1.3 and 1.2 stay available, as in the
+/// first-party reqwest/rustls client. rustls shuffles its extension order per hello, as
+/// the first-party client's rustls does; the set of extensions stays the same.
 #[tokio::test]
 async fn chatgpt_clienthello_has_no_browser_fingerprint() {
     let mut orders = BTreeSet::new();
@@ -160,13 +162,9 @@ async fn chatgpt_clienthello_has_no_browser_fingerprint() {
             "ciphers {:?}\nextensions {:?}\nkey shares {:?}",
             hello.ciphers, hello.extensions, hello.key_shares
         );
-        orders.insert(hello.extensions);
+        orders.insert(hello.extensions.iter().cloned().collect::<BTreeSet<_>>());
     }
-    assert_eq!(
-        orders.len(),
-        1,
-        "one extension order, not a permuted browser one: {orders:?}"
-    );
+    assert_eq!(orders.len(), 1, "one set of extensions: {orders:?}");
 }
 
 /// `TestFallbackRoundTripperRoutesProtectedHosts`, Codex rows.
@@ -219,7 +217,6 @@ impl Upstream {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let (ca, acceptor) = crate::providers::test_tls::acceptor(&["chatgpt.com".to_owned()], alpn);
-        let acceptor = Arc::new(acceptor);
         let (accepted, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -230,15 +227,13 @@ impl Upstream {
                 count.fetch_add(1, SeqCst);
                 let (acceptor, gone, paired) = (acceptor.clone(), gone.clone(), paired.clone());
                 tokio::spawn(async move {
-                    let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
-                    let mut tls = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-                    if std::pin::Pin::new(&mut tls).accept().await.is_err() {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
                         return;
-                    }
-                    let by_client = if tls.ssl().selected_alpn_protocol() == Some(b"h2") {
-                        serve_h2(tls, delay, mode, &paired).await
+                    };
+                    let by_client = if tls.alpn() == Some(b"h2") {
+                        serve_h2(tls.stream, delay, mode, &paired).await
                     } else {
-                        serve_h1(tls, delay, mode == Mode::CloseAfterFirst).await
+                        serve_h1(tls.stream, delay, mode == Mode::CloseAfterFirst).await
                     };
                     if by_client {
                         gone.fetch_add(1, SeqCst);
@@ -257,7 +252,7 @@ impl Upstream {
 
     fn transport(&self) -> Transport {
         Transport::new(Hooks {
-            trust: Some(wreq::tls::trust::CertStore::from_pem_stack(self.ca.clone()).unwrap()),
+            trust: Some(crate::net::tls::CertStore::from_pem_stack(self.ca.clone()).unwrap()),
             resolve: vec![("chatgpt.com".into(), self.addr)],
         })
     }
@@ -284,13 +279,13 @@ async fn serve_h2<S>(io: S, delay: std::time::Duration, mode: Mode, pairs: &std:
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    type Respond = http2::server::SendResponse<bytes::Bytes>;
+    type Respond = h2::server::SendResponse<bytes::Bytes>;
     let answer = |mut respond: Respond| {
         let response = http::Response::builder().status(200).body(()).unwrap();
         let mut body = respond.send_response(response, false).unwrap();
         body.send_data(bytes::Bytes::from_static(b"ok"), true).unwrap();
     };
-    let Ok(mut conn) = http2::server::handshake(io).await else {
+    let Ok(mut conn) = h2::server::handshake(io).await else {
         return true;
     };
     let mut first = true;

@@ -124,7 +124,7 @@ fn body(parallel: Option<bool>, include: &str) -> String {
 
 /// Sends `body` with `headers` and returns what upstream received.
 async fn send(proxy: &Proxy, headers: &[(&str, &str)], body: String) -> (HeaderMap, String) {
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{}/v1/responses", proxy.url))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json");
@@ -175,7 +175,7 @@ async fn codex_request_boundary_refuses_before_the_upstream_send() {
         ),
     ];
     for (path, body, message) in cases {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{}{path}", proxy.url))
             .header("authorization", "Bearer client-key")
             .header("content-type", "application/json")
@@ -194,7 +194,7 @@ async fn codex_request_boundary_refuses_before_the_upstream_send() {
     );
     // Compact used to delete a non-`true` `stream` before anything read it, so a mistyped
     // one was cleaned and accepted. The boundary reads the client's own bytes now.
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{}/v1/responses/compact", proxy.url))
         .header("authorization", "Bearer client-key")
         .body(r#"{"model":"gpt-5.5","stream":"yes","input":[]}"#)
@@ -238,7 +238,7 @@ async fn oversized_bodies_get_the_server_limit_before_the_boundary() {
         ),
     ] {
         let len = body.len();
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{}/v1/responses", proxy.url))
             .header("authorization", "Bearer client-key")
             .header("content-type", "application/json")
@@ -313,7 +313,7 @@ fn text_of(name: &str) -> String {
 }
 
 async fn post(url: &str, path: &str, headers: &[(&str, &str)], body: String) -> (u16, HeaderMap, String) {
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{url}{path}"))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json");
@@ -616,7 +616,7 @@ async fn a_compressed_body_reaches_the_upstream_decoded_and_unchanged() {
             "",
         )
         .await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{}/v1/responses", proxy.url))
             .header("authorization", "Bearer client-key")
             .header("content-type", "application/json")
@@ -1861,7 +1861,7 @@ async fn buffered_answers_end_on_a_processing_error_only_at_a_clean_end() {
         );
         let url = serve(cliproxy_internal::gateway::router(rt.clone())).await;
         let body = if is_buffered { buffered.clone() } else { full.clone() };
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{url}/v1/responses"))
             .header("authorization", "Bearer client-key")
             .header("content-type", "application/json")

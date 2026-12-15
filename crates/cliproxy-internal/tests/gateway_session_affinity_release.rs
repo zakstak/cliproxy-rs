@@ -209,7 +209,7 @@ impl Server {
     async fn send(&self, who: Who<'_>) -> String {
         let mut body =
             json!({"model": "claude-opus-4-6", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-        let mut request = wreq::Client::new()
+        let mut request = cliproxy_internal::net::Client::new()
             .post(format!("{}/v1/messages", self.url))
             .header("x-api-key", "client-key")
             .header("content-type", "application/json");
@@ -244,7 +244,7 @@ impl Server {
     }
 
     async fn management(&self, route: &str, key: Option<&str>) -> (u16, Value) {
-        let mut request = wreq::Client::new().delete(format!("{}{route}", self.url));
+        let mut request = cliproxy_internal::net::Client::new().delete(format!("{}{route}", self.url));
         if let Some(key) = key {
             request = request.bearer_auth(key);
         }

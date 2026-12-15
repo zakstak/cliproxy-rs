@@ -11,7 +11,7 @@ pub const COUNT_DENIED: &str = r#"{"type":"error","error":{"type":"authenticatio
 /// throwaway CA, pins api.anthropic.com to loopback, and disables environment proxies.
 /// Keys ending in fake-A receive 401; every other fake key receives a count of five.
 pub struct CountTokensUpstream {
-    client: wreq::Client,
+    client: crate::net::Client,
     calls: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -21,25 +21,22 @@ impl CountTokensUpstream {
         let host = "api.anthropic.com";
         let (ca, acceptor) = crate::providers::test_tls::acceptor(&[host.to_owned()], b"\x08http/1.1");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = wreq::Client::builder()
+        let client = crate::net::Client::builder()
             .no_proxy()
             .http1_only()
             .resolve(host, listener.local_addr().unwrap())
-            .tls_cert_store(wreq::tls::trust::CertStore::from_pem_stack(ca).unwrap())
+            .tls_cert_store(crate::net::tls::CertStore::from_pem_stack(ca).unwrap())
             .build()
             .unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let acceptor = Arc::new(acceptor);
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let (acceptor, seen) = (acceptor.clone(), seen.clone());
                 tokio::spawn(async move {
                     tokio::time::timeout(std::time::Duration::from_secs(10), async move {
-                        let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
-                        let mut tls = tokio_btls::SslStream::new(ssl, socket).unwrap();
-                        std::pin::Pin::new(&mut tls).accept().await.unwrap();
-                        let mut io = BufReader::new(tls);
+                        let tls = acceptor.accept(socket).await.unwrap();
+                        let mut io = BufReader::new(tls.stream);
                         let mut line = String::new();
                         io.read_line(&mut line).await.unwrap();
                         assert!(line.starts_with("POST /v1/messages/count_tokens"), "{line}");

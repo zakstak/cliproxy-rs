@@ -81,7 +81,7 @@ async fn app(rt: &Arc<cliproxy_internal::runtime::Runtime>) -> String {
 
 async fn post(url: &str, model: &str) -> (u16, String) {
     let body = json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{url}/v1/messages"))
         .header("x-api-key", "client-key")
         .header("content-type", "application/json")
@@ -378,7 +378,7 @@ const OK: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"C
 
 async fn post_with(url: &str, model: &str, session: Option<&str>) -> (u16, String) {
     let body = json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{url}/v1/messages"))
         .header("x-api-key", "client-key")
         .header("content-type", "application/json");

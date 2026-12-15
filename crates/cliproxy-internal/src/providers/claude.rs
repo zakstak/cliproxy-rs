@@ -106,7 +106,7 @@ enum Native {
     /// Production or TLS tests: native and OAuth profiles per effective proxy.
     Transport(Arc<Transport>),
     /// Unit tests against plain HTTP mocks.
-    Fixed(wreq::Client),
+    Fixed(crate::net::Client),
 }
 
 pub struct ClaudeExecutor {
@@ -124,7 +124,7 @@ pub struct ClaudeExecutor {
 
 impl ClaudeExecutor {
     /// Production executor: native wire profile with the process-global transport.
-    pub fn new(base_url: impl Into<String>) -> wreq::Result<Self> {
+    pub fn new(base_url: impl Into<String>) -> crate::net::Result<Self> {
         Ok(Self::with_transport(
             Arc::new(Transport::new(Hooks::default())),
             Hooks::default(),
@@ -152,7 +152,7 @@ impl ClaudeExecutor {
 
     /// A caller-built client for every unproxied request (plain mocks). First-party
     /// requests keep the native header order on it, but not the native TLS profile.
-    pub fn with_client(client: wreq::Client, base_url: impl Into<String>) -> Self {
+    pub fn with_client(client: crate::net::Client, base_url: impl Into<String>) -> Self {
         Self {
             oauth: OAuth::new(client.clone()),
             replay: replay::shared(),
@@ -188,7 +188,11 @@ impl ClaudeExecutor {
         self.oauth.prepare(credential, &Proxy::effective(credential, cfg)).await
     }
 
-    fn native_client(&self, proxy: &Proxy, handshake: Option<std::time::Duration>) -> Result<wreq::Client, ExecError> {
+    fn native_client(
+        &self,
+        proxy: &Proxy,
+        handshake: Option<std::time::Duration>,
+    ) -> Result<crate::net::Client, ExecError> {
         match &self.native {
             Native::Fixed(client) => Ok(client.clone()),
             Native::Transport(t) => t

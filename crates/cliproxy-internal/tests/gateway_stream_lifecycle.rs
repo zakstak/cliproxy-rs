@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cliproxy_internal::config::Config;
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::providers::Executors;
 use cliproxy_internal::providers::claude::ClaudeExecutor;
 use futures_util::StreamExt;
@@ -21,7 +22,6 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
-use wreq::ws::message::Message;
 
 const CREATED: &str = r#"{"type":"response.created","response":{"id":"resp_1","object":"response","model":"grok-4.7","status":"in_progress","output":[]}}"#;
 const DELTA: &str =
@@ -129,7 +129,7 @@ async fn proxy(upstream: &str, extra: &str) -> (String, Arc<cliproxy_internal::r
 /// A streamed `/v1/responses` turn: the status and the events the client parsed, as
 /// (event name, data JSON).
 async fn streamed(addr: &str) -> (u16, Vec<(String, Value)>) {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("http://{addr}/v1/responses"))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")
@@ -306,7 +306,7 @@ async fn a_bootstrapping_websocket_turn_gets_pings() {
     let body = format!("data: {CREATED}\n\ndata: {COMPLETED}\n\n");
     let upstream = mock(Answer { body, length: None }, release.clone(), 64).await;
     let (addr, _rt) = proxy(&upstream, "requests:\n  streaming:\n    keepalive-seconds: 1\n").await;
-    let mut socket = wreq::Client::new()
+    let mut socket = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{addr}/v1/responses"))
         .header("authorization", "Bearer client-key")
         .send()

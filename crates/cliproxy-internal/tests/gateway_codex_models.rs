@@ -35,7 +35,7 @@ async fn get_with(path: &str, cfg: &str, extra: Vec<Credential>) -> (u16, String
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}{path}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router(rt)).await.unwrap() });
-    let response = wreq::Client::new().get(url).send().await.unwrap();
+    let response = cliproxy_internal::net::Client::new().get(url).send().await.unwrap();
     let status = response.status().as_u16();
     let content_type = response
         .headers()

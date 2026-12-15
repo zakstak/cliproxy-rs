@@ -148,7 +148,7 @@ async fn fixture(name: &str) -> Fixture {
 
 impl Fixture {
     async fn post(&self, path: &str, body: Value) -> (u16, Vec<u8>) {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{}{path}", self.url))
             .header("x-api-key", "client-key")
             .header("content-type", "application/json")

@@ -96,7 +96,7 @@ fn request(native: bool, headers: &[(&str, &str)]) -> ExecRequest {
 }
 
 fn executor() -> CodexExecutor {
-    CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
+    CodexExecutor::with_client(crate::net::Client::new(), CodexOAuth::new(crate::net::Client::new()))
 }
 
 async fn drain(result: Result<ExecResponse, ExecError>) -> Result<(), ExecError> {

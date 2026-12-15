@@ -130,7 +130,7 @@ async fn proxy(upstream: &str) -> Proxy {
 
 impl Proxy {
     async fn in_flight(&self) -> Value {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!(
                 "http://{}/v8/management/observability/requests/in-flight",
                 self.addr
@@ -161,8 +161,8 @@ impl Proxy {
 
 /// Starts a streamed `/v1/responses` request and returns its response once headers
 /// arrived.
-async fn stream(addr: &str) -> wreq::Response {
-    let response = wreq::Client::new()
+async fn stream(addr: &str) -> cliproxy_internal::net::Response {
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("http://{addr}/v1/responses"))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")
@@ -175,7 +175,7 @@ async fn stream(addr: &str) -> wreq::Response {
 }
 
 /// Reads a client body to its end, or until the connection fails.
-async fn rest(response: wreq::Response) -> String {
+async fn rest(response: cliproxy_internal::net::Response) -> String {
     let mut body = response.bytes_stream();
     let mut text = String::new();
     while let Some(Ok(chunk)) = body.next().await {

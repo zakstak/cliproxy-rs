@@ -1,4 +1,5 @@
-//! Ordered/cased HTTP/1 headers for Claude OAuth acquisition (auth/claude/utls_transport.go).
+//! Ordered HTTP/1 headers for Claude OAuth acquisition (auth/claude/utls_transport.go),
+//! written in title case like every HTTP/1.1 header name ([`crate::net`]).
 //! The Messages/count_tokens order lives in claude/headers.rs.
 
 pub(crate) const OAUTH_TOKEN: &[&str] = &[
@@ -20,11 +21,3 @@ pub(crate) const OAUTH_INSPECT: &[&str] = &[
     "Host",
     "Connection",
 ];
-
-pub(crate) fn order(names: &[&'static str]) -> wreq::header::OrigHeaderMap {
-    let mut map = wreq::header::OrigHeaderMap::new();
-    for name in names {
-        map.insert(*name);
-    }
-    map
-}

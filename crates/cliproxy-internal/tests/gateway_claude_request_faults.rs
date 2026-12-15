@@ -129,7 +129,7 @@ async fn app(rt: &Arc<cliproxy_internal::runtime::Runtime>) -> String {
 }
 
 async fn post(url: &str, path: &str, body: Value) -> (u16, HeaderMap, String) {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{url}{path}"))
         .header("x-api-key", "client-key")
         .header("authorization", "Bearer client-key")
@@ -318,7 +318,7 @@ async fn oauth_login(
         Credential::from_file(&dir, &dir.join("claude.json"), meta.as_object().unwrap().clone()).unwrap();
     credential.attributes.insert("base_url".into(), upstream_url.clone());
     let oauth = cliproxy_internal::providers::oauth::OAuth::with_endpoints(
-        wreq::Client::new(),
+        cliproxy_internal::net::Client::new(),
         &format!("{token_url}/token"),
         &format!("{token_url}/profile"),
         &format!("{token_url}/roles"),

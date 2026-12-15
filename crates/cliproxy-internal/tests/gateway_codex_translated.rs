@@ -117,7 +117,7 @@ fn completed() -> Reply {
 }
 
 async fn post(url: &str, path: &str, body: &Value) -> (u16, String) {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{url}{path}"))
         .header("authorization", "Bearer client-key")
         .header("x-api-key", "client-key")
@@ -145,7 +145,7 @@ async fn translated_duplicate_tier_keeps_valid_cache_identity() {
             r#"{{"model":"gpt-5.5","messages":[{{"role":"user","content":"hi"}}],{tier},"prompt_cache_key":"cache-FAKE"}}"#
         );
         let proxy = proxy(vec![completed()], "").await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{}/v1/chat/completions", proxy.url))
             .header("authorization", "Bearer client-key")
             .header("content-type", "application/json")
@@ -164,7 +164,7 @@ async fn translated_duplicate_tier_keeps_valid_cache_identity() {
         }
     }
     let proxy = proxy(vec![completed()], "").await;
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{}/v1/responses", proxy.url))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")

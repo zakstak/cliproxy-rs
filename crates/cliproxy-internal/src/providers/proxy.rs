@@ -11,8 +11,9 @@
 //!   credential stripping, and transparent gzip only when Go would have asked for it.
 //! - [`lines`]: `bufio.Scanner` line semantics for event streams.
 //!
-//! Claude's first-party Node/OpenSSL profile lives in tls.rs; it uses [`Proxy`] and
-//! [`Hooks`] from here so both kinds of client share proxy and test routing.
+//! Claude's first-party clients (HTTP/1.1-only ALPN, their own TLS session caches) live
+//! in tls.rs; they use [`Proxy`] and [`Hooks`] from here so every client shares proxy
+//! and test routing. Every client is [`crate::net::Client`]: rustls on ring.
 //!
 //! ponytail: no request-scoped proxy override (Go `RequestProxyURL` / `opts.ProxyURL`);
 //! ExecRequest carries none. Add a field to the execution envelope when a route needs it.
@@ -24,11 +25,11 @@ use std::sync::{Arc, Mutex};
 use crate::config::{Config, go_url};
 use crate::credential::Credential;
 use crate::execution::{ExecError, FailureScope, UpstreamStage, UsageSink};
+use crate::net::tls::CertStore;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::HeaderMap;
-use wreq::tls::trust::CertStore;
 
 /// Bounded like Go's executor transport caches.
 pub(crate) const CACHE_CAPACITY: usize = 64;
@@ -43,7 +44,7 @@ pub struct Hooks {
 }
 
 impl Hooks {
-    pub(crate) fn apply(&self, mut builder: wreq::ClientBuilder) -> wreq::ClientBuilder {
+    pub(crate) fn apply(&self, mut builder: crate::net::ClientBuilder) -> crate::net::ClientBuilder {
         if let Some(trust) = &self.trust {
             builder = builder.tls_cert_store(trust.clone());
         }
@@ -122,13 +123,14 @@ impl Proxy {
     }
 
     /// Applies this proxy to a client. `inherit_env` mirrors Go's standard transport,
-    /// which honours environment proxies when nothing is configured; the Claude uTLS
-    /// transports dial directly instead.
-    pub fn apply(&self, builder: wreq::ClientBuilder, inherit_env: bool) -> wreq::Result<wreq::ClientBuilder> {
+    /// which honours environment proxies when nothing is configured; the Claude and
+    /// chatgpt.com transports (uTLS in Go) dial directly instead. A proxy URL the client
+    /// cannot use fails its `build`.
+    pub fn apply(&self, builder: crate::net::ClientBuilder, inherit_env: bool) -> crate::net::ClientBuilder {
         match self {
-            Proxy::Url(url) => Ok(builder.proxy(wreq::Proxy::all(wreq_proxy_url(url).as_str())?)),
+            Proxy::Url(url) => builder.proxy(socks_remote_dns(url)),
             Proxy::Inherit | Proxy::Invalid if inherit_env => EnvProxy::current().apply(builder),
-            _ => Ok(builder.no_proxy()),
+            _ => builder.no_proxy(),
         }
     }
 }
@@ -138,14 +140,14 @@ impl Proxy {
 /// case first), never `ALL_PROXY`; `localhost` and loopback addresses always bypass;
 /// `NO_PROXY` adds exclusions, and `*` disables both proxies.
 ///
-/// ponytail: wreq's exclusion matcher stands in for Go's. Port-specific `NO_PROXY`
+/// ponytail: hyper-util's exclusion matcher (reqwest's) stands in for Go's. Port-specific `NO_PROXY`
 /// entries are dropped (Go bypasses only that port), a leading-dot entry also matches
 /// the bare domain, and the CGI rule ignores `HTTP_PROXY` instead of failing requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EnvProxy {
     http: Option<String>,
     https: Option<String>,
-    /// wreq `NoProxy` list including Go's implicit loopback bypass; `None` for `*`.
+    /// The exclusion list including Go's implicit loopback bypass; `None` for `*`.
     no_proxy: Option<String>,
 }
 
@@ -199,19 +201,13 @@ impl EnvProxy {
         }
     }
 
-    fn apply(&self, builder: wreq::ClientBuilder) -> wreq::Result<wreq::ClientBuilder> {
-        let mut builder = builder.no_proxy();
-        let Some(no_proxy) = &self.no_proxy else {
-            return Ok(builder);
-        };
-        let exclusions = || wreq::NoProxy::from_string(no_proxy);
-        if let Some(url) = &self.http {
-            builder = builder.proxy(wreq::Proxy::http(url.as_str())?.no_proxy(exclusions()));
+    fn apply(&self, builder: crate::net::ClientBuilder) -> crate::net::ClientBuilder {
+        match &self.no_proxy {
+            Some(no_proxy) if self.http.is_some() || self.https.is_some() => {
+                builder.env_proxies(self.http.clone(), self.https.clone(), no_proxy.clone())
+            }
+            _ => builder.no_proxy(),
         }
-        if let Some(url) = &self.https {
-            builder = builder.proxy(wreq::Proxy::https(url.as_str())?.no_proxy(exclusions()));
-        }
-        Ok(builder)
     }
 }
 
@@ -221,12 +217,12 @@ fn env_proxy_url(raw: &str) -> Option<String> {
         .ok()
         .filter(|u| u.host_str().is_some_and(|h| !h.is_empty()))
         .or_else(|| url::Url::parse(&format!("http://{raw}")).ok())?;
-    Some(wreq_proxy_url(parsed.as_str().trim_end_matches('/')))
+    Some(socks_remote_dns(parsed.as_str().trim_end_matches('/')))
 }
 
 /// Go's SOCKS5 dialer always sends the hostname to the proxy, so `socks5` resolves
-/// remotely there; wreq does that only for `socks5h`.
-fn wreq_proxy_url(url: &str) -> String {
+/// remotely there; the client does that only for `socks5h`.
+fn socks_remote_dns(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("socks5") => format!("socks5h://{rest}"),
         _ => url.to_owned(),
@@ -251,13 +247,13 @@ pub fn redact(raw: &str) -> String {
 pub struct GoClients {
     hooks: Hooks,
     /// Injected default (tests point it at local mocks); used for Inherit/Invalid.
-    default: Option<wreq::Client>,
-    cache: Mutex<Vec<(Proxy, wreq::Client)>>,
+    default: Option<crate::net::Client>,
+    cache: Mutex<Vec<(Proxy, crate::net::Client)>>,
     /// Never offer HTTP/2 (Go transports with `ForceAttemptHTTP2` off and an empty
     /// `TLSNextProto`, as Antigravity's).
     http1: bool,
     /// Idle connections kept per host and how long (Go `MaxIdleConnsPerHost` and
-    /// `IdleConnTimeout`); `None` keeps wreq's defaults.
+    /// `IdleConnTimeout`); `None` keeps the client's defaults (unbounded, 90 seconds).
     pool: Option<(usize, Option<std::time::Duration>)>,
     /// The clients tell timed requests whether they dialled ([`watch_connections`]).
     timed: bool,
@@ -303,7 +299,7 @@ impl GoClients {
     }
 
     /// Every unproxied request uses `client` (local mock servers in tests).
-    pub fn with_default(client: wreq::Client) -> Self {
+    pub fn with_default(client: crate::net::Client) -> Self {
         Self {
             hooks: Hooks::default(),
             default: Some(client),
@@ -322,7 +318,7 @@ impl GoClients {
         self
     }
 
-    pub fn get(&self, proxy: &Proxy) -> wreq::Client {
+    pub fn get(&self, proxy: &Proxy) -> crate::net::Client {
         if let (Some(default), Proxy::Inherit | Proxy::Invalid) = (&self.default, proxy) {
             return default.clone();
         }
@@ -337,7 +333,7 @@ impl GoClients {
 
     /// The client for exactly `proxy`, or `None` when it cannot be built; never falls
     /// back to another transport (management `api-call` applies Go's own fallbacks).
-    pub fn try_get(&self, proxy: &Proxy) -> Option<wreq::Client> {
+    pub fn try_get(&self, proxy: &Proxy) -> Option<crate::net::Client> {
         let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(i) = cache.iter().position(|(p, _)| p == proxy) {
             let entry = cache.remove(i);
@@ -345,7 +341,7 @@ impl GoClients {
             cache.insert(0, entry);
             return Some(client);
         }
-        let mut builder = wreq::Client::builder().redirect(wreq::redirect::Policy::none());
+        let mut builder = crate::net::Client::builder();
         if self.timed {
             builder = watch_connections(builder);
         }
@@ -359,7 +355,7 @@ impl GoClients {
         if let Some((max_idle, idle_timeout)) = self.pool {
             builder = builder.pool_max_idle_per_host(max_idle).pool_idle_timeout(idle_timeout);
         }
-        let built = proxy.apply(builder, true).and_then(wreq::ClientBuilder::build);
+        let built = proxy.apply(builder, true).build();
         let client = built.ok()?;
         cache.insert(0, (proxy.clone(), client.clone()));
         cache.truncate(CACHE_CAPACITY);
@@ -367,21 +363,18 @@ impl GoClients {
     }
 }
 
-/// A plain client whose redirects are followed by [`send`], not by wreq, with Go's
+/// A plain client (redirects are followed by [`send`], never by the client) with Go's
 /// environment proxy rules.
-pub fn default_client() -> wreq::Client {
+pub fn default_client() -> crate::net::Client {
     plain_client(false)
 }
 
-fn plain_client(timed: bool) -> wreq::Client {
-    let mut builder = wreq::Client::builder().redirect(wreq::redirect::Policy::none());
+fn plain_client(timed: bool) -> crate::net::Client {
+    let mut builder = crate::net::Client::builder();
     if timed {
         builder = watch_connections(builder);
     }
-    EnvProxy::current()
-        .apply(builder)
-        .and_then(wreq::ClientBuilder::build)
-        .expect("default HTTP client")
+    EnvProxy::current().apply(builder).build().expect("default HTTP client")
 }
 
 /// Go `textproto.CanonicalMIMEHeaderKey`.
@@ -447,7 +440,7 @@ impl GoHeaders {
     /// redirect `Location` is resolved with `URL.Parse` (`ResolveReference`), and each
     /// request goes out with Go's `URL.RequestURI()`, so dot segments, percent escapes and
     /// the query stay as Go keeps them. A URL or `Location` Go fails to parse, one without
-    /// a host, and one whose target wreq would not send as is ([`go_target`]) fail the
+    /// a host, and one whose target the client would not send as is ([`go_target`]) fail the
     /// request. Without it every URL is normalized as WHATWG parses it.
     pub fn exact_target(&mut self) {
         self.exact_target = true;
@@ -485,7 +478,11 @@ impl GoHeaders {
     /// (Claude's ordered request writer); `None` writes Go net/http's order. Returns
     /// whether the transport asked for gzip itself (no explicit Accept-Encoding or
     /// Range), which is the only case Go decodes transparently.
-    pub fn apply(self, builder: wreq::RequestBuilder, order: Option<&[String]>) -> (wreq::RequestBuilder, bool) {
+    pub fn apply(
+        self,
+        builder: crate::net::RequestBuilder,
+        order: Option<&[String]>,
+    ) -> (crate::net::RequestBuilder, bool) {
         self.apply_gzip(builder, order, true, false)
     }
 
@@ -493,11 +490,11 @@ impl GoHeaders {
     /// never asks to compress, and `http2` picks Go's HTTP/2 default User-Agent.
     fn apply_gzip(
         mut self,
-        builder: wreq::RequestBuilder,
+        builder: crate::net::RequestBuilder,
         order: Option<&[String]>,
         gzip_allowed: bool,
         http2: bool,
-    ) -> (wreq::RequestBuilder, bool) {
+    ) -> (crate::net::RequestBuilder, bool) {
         let auto_gzip = gzip_allowed
             && !self.compression_disabled
             && self.get("Accept-Encoding").is_none()
@@ -521,17 +518,11 @@ impl GoHeaders {
             }
             Some(_) => {}
         }
-        let mut wire = wreq::header::OrigHeaderMap::new();
+        let mut wire: Vec<String> = Vec::new();
         match order {
-            Some(order) => {
-                for name in order {
-                    wire.insert(name.clone());
-                }
-            }
+            Some(order) => wire.extend(order.iter().cloned()),
             None => {
-                wire.insert("Host");
-                wire.insert("User-Agent");
-                wire.insert("Content-Length");
+                wire.extend(["Host", "User-Agent", "Content-Length"].map(String::from));
                 let mut rest: Vec<&String> = self
                     .headers
                     .iter()
@@ -540,16 +531,14 @@ impl GoHeaders {
                     .collect();
                 rest.sort();
                 rest.dedup();
-                for name in rest {
-                    wire.insert(name.clone());
-                }
+                wire.extend(rest.into_iter().cloned());
             }
         }
         if auto_gzip {
-            wire.insert("Accept-Encoding");
+            wire.push("Accept-Encoding".into());
             self.headers.push(("Accept-Encoding".into(), "gzip".into()));
         }
-        let mut builder = builder.orig_headers(wire).default_headers(false);
+        let mut builder = builder.header_order(&wire);
         if let Some(host) = host {
             builder = builder.header("Host", host);
         }
@@ -564,7 +553,7 @@ impl GoHeaders {
 /// native transport (`None` is Go net/http's order). Go's `http.Client` picks the
 /// round tripper per hop, so a redirect can change both.
 pub struct Route {
-    pub client: wreq::Client,
+    pub client: crate::net::Client,
     pub order: Option<Vec<String>>,
 }
 
@@ -591,21 +580,29 @@ fn body_error(_: std::io::Error) -> ExecError {
 /// original domain), a custom Host survives only relative redirects, and the previous
 /// URL becomes `Referer`. `timeout` bounds the exchange.
 pub async fn send(
-    client: &wreq::Client,
+    client: &crate::net::Client,
     url: &str,
     headers: GoHeaders,
     body: impl Into<Bytes>,
     timeout: Option<std::time::Duration>,
 ) -> Result<Upstream, ExecError> {
-    request(client, wreq::Method::POST, url, headers, Some(body.into()), timeout).await
+    request(
+        client,
+        crate::net::Method::POST,
+        url,
+        headers,
+        Some(body.into()),
+        timeout,
+    )
+    .await
 }
 
 /// [`send`] for any method: `http.NewRequest(method, url, body)` then `Client.Do`, with
 /// Go's redirect rules for that method (a GET follows 301-303 and 307/308 as a GET).
 /// `None` is Go's nil body.
 pub async fn request(
-    client: &wreq::Client,
-    method: wreq::Method,
+    client: &crate::net::Client,
+    method: crate::net::Method,
     url: &str,
     headers: GoHeaders,
     body: Option<Bytes>,
@@ -632,7 +629,7 @@ pub async fn send_routed(
 ) -> Result<Upstream, ExecError> {
     let raw = exchange(
         route,
-        wreq::Method::POST,
+        crate::net::Method::POST,
         url,
         headers,
         Some(body),
@@ -645,10 +642,11 @@ pub async fn send_routed(
 }
 
 /// [`send_routed`], with whether a failure provably sent nothing of this request (N1
-/// #111): the connection could not be made (`wreq::Error::is_connect` and
-/// `is_proxy_connect`: DNS, TCP, TLS or proxy setup), the deadline passed before the hop was sent ([`SendError::Timeout`]), or
-/// a local error before the hop. Every other transport failure, wreq's own timeout
-/// included, may come after the upstream read the request.
+/// #111): the connection could not be made (`net::Error::is_connect` and
+/// `is_proxy_connect`: DNS, TCP, TLS or proxy setup), the deadline passed before the hop
+/// was sent ([`SendError::Timeout`]), or a local error before the hop. Every other
+/// transport failure, the client's own timeout included, may come after the upstream
+/// read the request.
 ///
 /// With `gate`, each hop's body asks it when the HTTP client first takes the body:
 /// after the connection was dialled or taken from the pool, right before the request is
@@ -661,7 +659,16 @@ pub(crate) async fn send_routed_certain(
     body: Bytes,
     gate: Option<Gate>,
 ) -> Result<Upstream, (ExecError, bool)> {
-    let exchanged = exchange(route, wreq::Method::POST, url, headers, Some(body), None, true, None);
+    let exchanged = exchange(
+        route,
+        crate::net::Method::POST,
+        url,
+        headers,
+        Some(body),
+        None,
+        true,
+        None,
+    );
     let raw = match gate {
         Some(gate) => GATE.scope(gate, exchanged).await,
         None => exchanged.await,
@@ -679,7 +686,7 @@ pub(crate) async fn send_routed_certain(
 /// Content-Length (management `api-call`).
 pub async fn send_request(
     route: &(dyn Fn(&url::Url) -> Result<Route, ExecError> + Sync),
-    method: wreq::Method,
+    method: crate::net::Method,
     url: &str,
     headers: GoHeaders,
     body: Option<Bytes>,
@@ -709,12 +716,9 @@ fn sanitize(error: SendError) -> ExecError {
 /// as they report the transport's own timeout. `url` is the URL Go's client names in
 /// its `*url.Error`: the failing hop (the caller's URL as written for the first
 /// request), or the rejected `Location` when the redirect limit is hit.
-// ponytail: wreq has no public constructor for its timeout error, so `Timeout` cannot be
-// a `Transport`; each renderer repeats what it makes of one. Fold it into `Transport`
-// if wreq ever exposes that constructor.
 #[derive(Debug)]
 pub enum SendError {
-    Transport { error: wreq::Error, url: String },
+    Transport { error: crate::net::Error, url: String },
     Local { error: ExecError, url: String },
     Timeout { url: String },
 }
@@ -780,7 +784,7 @@ fn ended_early(error: &std::io::Error) -> bool {
 #[cfg(test)]
 async fn send_request_raw(
     route: &(dyn Fn(&url::Url) -> Result<Route, ExecError> + Sync),
-    method: wreq::Method,
+    method: crate::net::Method,
     url: &str,
     headers: GoHeaders,
     body: Option<Bytes>,
@@ -792,7 +796,7 @@ async fn send_request_raw(
 /// [`send`] for a response body the caller reads line by line: a body cut short fails
 /// with Go's `unexpected EOF` ([`RawUpstream::scanned`]).
 pub async fn send_scanned(
-    client: &wreq::Client,
+    client: &crate::net::Client,
     url: &str,
     headers: GoHeaders,
     body: Bytes,
@@ -806,7 +810,7 @@ pub async fn send_scanned(
     };
     exchange(
         &route,
-        wreq::Method::POST,
+        crate::net::Method::POST,
         url,
         headers,
         Some(body),
@@ -823,8 +827,8 @@ pub async fn send_scanned(
 /// `http.ErrUseLastResponse` hands back the first answer, 3xx included. Untimed: it
 /// reports no stages (Antigravity's grounding redirects).
 pub async fn request_once(
-    client: &wreq::Client,
-    method: wreq::Method,
+    client: &crate::net::Client,
+    method: crate::net::Method,
     url: &str,
     headers: GoHeaders,
     body: Option<Bytes>,
@@ -845,7 +849,7 @@ pub async fn request_once(
 #[allow(clippy::too_many_arguments)]
 async fn exchange(
     route: &(dyn Fn(&url::Url) -> Result<Route, ExecError> + Sync),
-    method: wreq::Method,
+    method: crate::net::Method,
     url: &str,
     headers: GoHeaders,
     body: Option<Bytes>,
@@ -887,12 +891,9 @@ async fn exchange(
     let mut strip_sensitive = false;
     let mut hop_headers = headers.clone();
     let mut sent: u32 = 0;
-    // Go's `Client.Timeout`: one deadline for every hop, taken before the first. Cost:
-    // one `Instant` per request and one clock read per hop.
-    // ponytail: wreq starts the body's share of a hop timeout afresh when the headers
-    // arrive, so the final body can take up to that hop's budget again (the whole
-    // exchange stays under twice `timeout`). Bounding it by the deadline needs a second
-    // timer per response; add one if a caller ever reads long bodies under a timeout.
+    // Go's `Client.Timeout`: one deadline for every hop, taken before the first, which
+    // also bounds the final body (each hop's client timeout covers its body). Cost: one
+    // `Instant` per request and one clock read per hop.
     let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
     if let Some(timing) = timing {
         timing.upstream_stage(UpstreamStage::Started);
@@ -904,8 +905,7 @@ async fn exchange(
         let builder = match &go {
             Some((_, target)) => hop.client.request(method.clone(), target.clone()),
             None => hop.client.request(method.clone(), current.as_str()),
-        }
-        .redirect(wreq::redirect::Policy::none());
+        };
         // Go's standard transport (no exact order) speaks HTTP/2 wherever ALPN picks it.
         let go_transport = hop.order.is_none();
         let mut send_headers = hop_headers.clone();
@@ -922,22 +922,26 @@ async fn exchange(
         let (builder, auto_gzip) = send_headers.apply_gzip(
             builder,
             hop.order.as_deref(),
-            method != wreq::Method::HEAD,
+            method != crate::net::Method::HEAD,
             go_transport && expects_http2(&current),
         );
         let sends_body = has_body && include_body && !body.is_empty();
         // A timed body is watched where the hop speaks HTTP/1.1: Claude's native
         // transport, and plain `http://`, which Go's transport never upgrades (no h2c).
         // ponytail: an `https://` hop on the standard transport may speak HTTP/2, where
-        // wreq resends a request a graceful GOAWAY refused only if its body is a plain
-        // one, so those hops report no `Connected` or `BodySent`. Watching them needs a
-        // resendable watched body in wreq.
+        // HTTP/2 flow control, not a write buffer, decides when the client takes each
+        // body piece, so those hops report no `Connected` or `BodySent`. Watching them
+        // needs the timed body to learn the hop's negotiated protocol.
         let watched = timing.filter(|_| !go_transport || current.scheme() == "http");
         let gate = GATE.try_with(Gate::clone).ok();
         let builder = if let (true, Some(gate)) = (sends_body, gate) {
-            builder.body(wreq::Body::wrap(GatedBody::new(body.clone(), gate)))
+            builder.body(crate::net::Body::wrap(GatedBody::new(body.clone(), gate)))
         } else if let (true, Some(timing)) = (sends_body, watched) {
-            builder.body(wreq::Body::wrap(TimedBody::new(body.clone(), timing.clone(), sent)))
+            builder.body(crate::net::Body::wrap(TimedBody::new(
+                body.clone(),
+                timing.clone(),
+                sent,
+            )))
         } else if sends_body {
             builder.body(body.clone())
         } else if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -948,7 +952,7 @@ async fn exchange(
             builder
         };
         // Last, so the hop's setup counts too. Go sends nothing once the deadline has
-        // passed; wreq would send even with a zero timeout: it polls the request before
+        // passed; the client would still dial with a zero timeout: it polls the request before
         // its timer, which fires on a 1 ms tick.
         let builder = match deadline.map(|d| d.saturating_duration_since(std::time::Instant::now())) {
             Some(remaining) if remaining.is_zero() => return Err(SendError::Timeout { url: hop_url }),
@@ -998,7 +1002,7 @@ async fn exchange(
             break (response, auto_gzip, dialled);
         }
         // Go's `URL.Parse(loc)`; a Go-URL hop fails without a host ("no Host in request
-        // URL") or where wreq would rewrite its target. The error names no part of it.
+        // URL") or where the client would rewrite its target. The error names no part of it.
         let (next, next_go) = match &go {
             Some((base, _)) => {
                 let resolved = base.join(&location).and_then(|next| {
@@ -1037,8 +1041,8 @@ async fn exchange(
         }
         if (301..=303).contains(&status) {
             include_body = false;
-            if method != wreq::Method::GET && method != wreq::Method::HEAD {
-                method = wreq::Method::GET;
+            if method != crate::net::Method::GET && method != crate::net::Method::HEAD {
+                method = crate::net::Method::GET;
             }
         }
         if !strip_sensitive && initial.host_str() != next.host_str() {
@@ -1149,20 +1153,17 @@ tokio::task_local! {
 /// The connection hook of the clients that timed requests use (Claude's native client
 /// and [`GoClients::timed`]): a timed request learns whether a connection was dialled
 /// while it waited ([`UpstreamStage::Headers`]). The connector runs in the task that
-/// sends the request until the connection is ready; a dial that loses to a pooled
-/// connection finishes in the background and is not counted. wreq races the pool
-/// against the whole new connection, its HTTP handshake included, so a dial that
-/// finished can still lose to a pooled connection that came free: a dial does not say
-/// which connection served the request, only its absence does (a pooled one).
+/// sends the request, and the client never races its pool against a dial, so a dial
+/// serves the request that made it, except when a pooled connection the upstream had
+/// already closed sends the request back and a new dial takes it.
 ///
-/// Cost, on every request of a hooked client, timed or not: wreq type-erases a
-/// connector stack with layers, so each request clones a few boxed services (also for a
-/// pooled connection) and each dial boxes a few more futures. Other clients have no
-/// hook and pay nothing.
+/// Cost, on every dial of a hooked client, timed or not: the layered connector boxes a
+/// few futures. Requests on a pooled connection and clients without a hook pay
+/// nothing.
 // ponytail: a caller-built client (`ClaudeExecutor::with_client`, unit tests) has no
 // hook, so its connections read as reused. Build clients through this function to time
 // them.
-pub(crate) fn watch_connections(builder: wreq::ClientBuilder) -> wreq::ClientBuilder {
+pub(crate) fn watch_connections(builder: crate::net::ClientBuilder) -> crate::net::ClientBuilder {
     builder.connector_layer(Dials)
 }
 
@@ -1219,7 +1220,7 @@ pub(crate) type Gate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 /// own and never waits on, or queues its headers into, a shared HTTP/2 connection. After
 /// the gate only local protocol setup precedes the request headers: the HTTP/2 preface
 /// and SETTINGS write, or the HTTP/1.1 dispatch, with no wait on the network.
-pub(crate) fn admit_dials(builder: wreq::ClientBuilder) -> wreq::ClientBuilder {
+pub(crate) fn admit_dials(builder: crate::net::ClientBuilder) -> crate::net::ClientBuilder {
     builder.connector_layer(AdmitDials)
 }
 
@@ -1324,7 +1325,7 @@ impl http_body::Body for GatedBody {
 }
 
 /// How much of a timed request body the client is handed at a time. The client takes
-/// the next piece while its write buffer holds less than 408 KiB (wreq's HTTP/1.1
+/// the next piece while its write buffer holds less than 408 KiB (hyper's HTTP/1.1
 /// limit), so the last piece marks the body as handed over once all but under 472 KiB
 /// went to the socket.
 const BODY_PIECE: usize = 64 << 10;
@@ -1443,7 +1444,7 @@ impl<S> Drop for Counted<S> {
 }
 
 /// Origins (`scheme://host:port`) and whether their last answer came over HTTP/2.
-/// Go's default User-Agent names the negotiated protocol, which wreq only reports
+/// Go's default User-Agent names the negotiated protocol, which the client only reports
 /// after the request is written.
 fn origin_protocols() -> &'static Mutex<std::collections::HashMap<String, bool>> {
     static PROTOCOLS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();
@@ -1487,9 +1488,9 @@ fn remember_protocol(url: &url::Url, http2: bool) {
 
 /// The request Go sends for `url`: its scheme and authority as written, then
 /// `URL.RequestURI()`. `None` where Go fails (no host, an opaque URL included: `http::Uri`
-/// needs one too) or wreq would not send that: a host Go escapes or IDNA-encodes on the
+/// needs one too) or the client would not send that: a host Go escapes or IDNA-encodes on the
 /// way out (a percent escape, which includes an IPv6 zone, or a non-ASCII byte), or a
-/// target `http::Uri` does not carry as written (given a string, wreq would re-parse and
+/// target `http::Uri` does not carry as written (given a string, the client would re-parse and
 /// normalize it).
 pub fn go_target(url: &go_url::Escaped) -> Option<http::Uri> {
     let host = url.host();
@@ -1499,7 +1500,7 @@ pub fn go_target(url: &go_url::Escaped) -> Option<http::Uri> {
     let target = url.request_uri();
     // Never the user info: Go sends it only as Basic auth (see `exchange`).
     let uri = http::Uri::try_from(format!("{}://{host}{target}", url.scheme())).ok()?;
-    // wreq writes the Host header from the URI and drops a port Go writes there: an
+    // The client writes the Host header from the URI and drops a port Go writes there: an
     // empty one, or the scheme's default however it is spelled (`:80`, `:080`, `:443`).
     let default_port = if url.scheme() == "https" { 443 } else { 80 };
     if host.ends_with(':') || uri.port_u16() == Some(default_port) {
@@ -1645,7 +1646,7 @@ mod tests {
                     socket.get_ref().set_linger(Some(std::time::Duration::ZERO)).unwrap();
                 }
             });
-            let client = wreq::Client::builder().build().unwrap();
+            let client = crate::net::Client::new();
             let upstream = send_scanned(&client, &url, GoHeaders::new(), Bytes::new(), None)
                 .await
                 .unwrap();
@@ -1678,10 +1679,10 @@ mod tests {
         assert_eq!(Proxy::parse("socks5://u:p@p:1"), Proxy::Url("socks5://u:p@p:1".into()));
         assert_eq!(Proxy::parse("ftp://p"), Proxy::Invalid);
         assert_eq!(Proxy::parse("p:1"), Proxy::Invalid);
-        assert_eq!(wreq_proxy_url("socks5://h:1"), "socks5h://h:1");
-        assert_eq!(wreq_proxy_url("SOCKS5://h:1"), "socks5h://h:1");
-        assert_eq!(wreq_proxy_url("socks5h://h:1"), "socks5h://h:1");
-        assert_eq!(wreq_proxy_url("http://h:1"), "http://h:1");
+        assert_eq!(socks_remote_dns("socks5://h:1"), "socks5h://h:1");
+        assert_eq!(socks_remote_dns("SOCKS5://h:1"), "socks5h://h:1");
+        assert_eq!(socks_remote_dns("socks5h://h:1"), "socks5h://h:1");
+        assert_eq!(socks_remote_dns("http://h:1"), "http://h:1");
         assert_eq!(redact("http://user:secret@p:1/"), "http://xxxxx@p:1/");
         assert!(!redact("socks5://user:secret@p:1").contains("secret"));
     }
@@ -1758,11 +1759,7 @@ mod tests {
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (proxy_addr, target_addr) = (proxy.local_addr().unwrap(), target.local_addr().unwrap());
         let env = EnvProxy::from_lookup(|name| (name == "HTTP_PROXY").then(|| format!("http://{proxy_addr}")));
-        let client = env
-            .apply(wreq::Client::builder().redirect(wreq::redirect::Policy::none()))
-            .unwrap()
-            .build()
-            .unwrap();
+        let client = env.apply(crate::net::Client::builder()).build().unwrap();
         let direct = tokio::spawn(first_line(target));
         client.post(format!("http://{target_addr}/v1")).send().await.unwrap();
         assert_eq!(
@@ -1859,34 +1856,24 @@ mod tests {
             });
             return (addr, Vec::new(), saw);
         };
-        let (ca, mut builder) = crate::providers::test_tls::builder(&["upstream.test.invalid".to_owned()]);
-        let offered = saw.clone();
-        builder.set_alpn_select_callback(move |_, client| {
-            // The client's offer, decoded from the wire's length-prefixed names.
-            let (mut names, mut rest) = (Vec::new(), client);
-            while let Some((&len, tail)) = rest.split_first() {
-                let (name, tail) = tail.split_at(usize::from(len).min(tail.len()));
-                names.push(String::from_utf8_lossy(name).into_owned());
-                rest = tail;
-            }
-            offered.lock().unwrap().client_alpn = Some(names);
-            btls::ssl::select_next_proto(alpn, client).ok_or(btls::ssl::AlpnError::NOACK)
-        });
-        let acceptor = builder.build();
+        let (ca, server) = crate::providers::test_tls::acceptor(&["upstream.test.invalid".to_owned()], alpn);
         let seen = saw.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
-                let mut tls = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-                if std::pin::Pin::new(&mut tls).accept().await.is_err() {
+                let Ok(tls) = server.accept(tcp).await else {
                     continue;
-                }
+                };
+                // The client's offer, as names.
+                seen.lock().unwrap().client_alpn = tls
+                    .offered
+                    .as_ref()
+                    .map(|names| names.iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect());
                 let seen = seen.clone();
                 tokio::spawn(async move {
-                    if tls.ssl().selected_alpn_protocol() != Some(b"h2") {
-                        return serve_h1(tls, seen).await;
+                    if tls.alpn() != Some(b"h2") {
+                        return serve_h1(tls.stream, seen).await;
                     }
-                    let mut conn = http2::server::handshake(tls).await.unwrap();
+                    let mut conn = h2::server::handshake(tls.stream).await.unwrap();
                     while let Some(Ok((request, mut respond))) = conn.accept().await {
                         {
                             let mut s = seen.lock().unwrap();
@@ -1994,7 +1981,7 @@ mod tests {
                 for _ in 0..2 {
                     let response = send_request(
                         &route,
-                        wreq::Method::GET,
+                        crate::net::Method::GET,
                         &format!("{scheme}://{host}:{}/", addr.port()),
                         GoHeaders::new(),
                         None,
@@ -2081,7 +2068,7 @@ mod tests {
         use axum::response::IntoResponse;
         type Seen = Arc<Mutex<Vec<(http::Method, http::HeaderMap, Bytes)>>>;
         for status in [301u16, 302, 303, 307, 308] {
-            for method in [wreq::Method::GET, wreq::Method::POST] {
+            for method in [crate::net::Method::GET, crate::net::Method::POST] {
                 for cross_origin in [false, true] {
                     let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2125,7 +2112,7 @@ mod tests {
                     headers.set("Cookie", "session=private-test-cookie");
                     headers.set("Content-Type", "application/json");
                     headers.set("X-Trace", "retained");
-                    let original = if method == wreq::Method::POST {
+                    let original = if method == crate::net::Method::POST {
                         Bytes::from_static(b"{ \"text\" : \"opaque\" }")
                     } else {
                         Bytes::new()
@@ -2146,7 +2133,7 @@ mod tests {
                     assert_eq!(seen.len(), 2);
                     assert_eq!(seen[0].0.as_str(), method.as_str());
                     assert_eq!(seen[0].2, original);
-                    let switches = method == wreq::Method::POST && matches!(status, 301..=303);
+                    let switches = method == crate::net::Method::POST && matches!(status, 301..=303);
                     assert_eq!(seen[1].0.as_str(), if switches { "GET" } else { method.as_str() });
                     assert_eq!(seen[1].2.as_ref(), if switches { &b""[..] } else { original.as_ref() });
                     assert_eq!(seen[1].1.get("x-trace").unwrap(), "retained");
@@ -2181,7 +2168,7 @@ mod tests {
             };
             send_request_raw(
                 &route,
-                wreq::Method::GET,
+                crate::net::Method::GET,
                 &target,
                 GoHeaders::new(),
                 None,
@@ -2259,7 +2246,7 @@ mod tests {
         let post = || Some(Bytes::from_static(b"{}"));
         let sent = send_request_raw(
             &route,
-            wreq::Method::POST,
+            crate::net::Method::POST,
             &start,
             GoHeaders::new(),
             post(),
@@ -2274,7 +2261,7 @@ mod tests {
         // The same error as a transport timeout through `send_request`.
         let error = send_request(
             &route,
-            wreq::Method::POST,
+            crate::net::Method::POST,
             &start,
             GoHeaders::new(),
             post(),
@@ -2283,7 +2270,7 @@ mod tests {
         .await
         .err()
         .unwrap();
-        // `transport_error` reads nothing from the wreq error; any one will do.
+        // `transport_error` reads nothing from the client error; any one will do.
         let any = default_client().get("not a url").send().await.unwrap_err();
         let transport = crate::providers::upstream::transport_error(any);
         assert_eq!(

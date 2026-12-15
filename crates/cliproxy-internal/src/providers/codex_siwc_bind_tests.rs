@@ -311,7 +311,7 @@ async fn bind_saves_the_issued_client_tokens() {
                     let _ = tx.send(url.to_owned());
                 }),
             };
-            let oauth = CodexOAuth::new(wreq::Client::new()).with_siwc_token_url(&url);
+            let oauth = CodexOAuth::new(crate::net::Client::new()).with_siwc_token_url(&url);
             let task = tokio::spawn(async move { bind_with(&cfg, " c.json ", port, oauth, interaction).await });
             let auth_url = url::Url::parse(&rx.await.unwrap()).unwrap();
             let query = |k: &str| {
@@ -327,7 +327,7 @@ async fn bind_saves_the_issued_client_tokens() {
             );
             assert_eq!(query("redirect_uri"), format!("http://127.0.0.1:{port}/auth/callback"));
             let callback = callback.replace("{state}", &query("state"));
-            let _ = wreq::Client::new()
+            let _ = crate::net::Client::new()
                 .get(format!("http://127.0.0.1:{port}/auth/callback?{callback}"))
                 .send()
                 .await
@@ -401,12 +401,12 @@ async fn reauthorization_reuses_the_saved_issued_client() {
                     let _ = tx.send(url.to_owned());
                 }),
             };
-            let oauth = CodexOAuth::new(wreq::Client::new()).with_siwc_token_url(&url);
+            let oauth = CodexOAuth::new(crate::net::Client::new()).with_siwc_token_url(&url);
             let task = tokio::spawn(async move { bind_with(&cfg, "c.json", port, oauth, interaction).await });
             let auth_url = url::Url::parse(&rx.await.unwrap()).unwrap();
             let query: BTreeMap<String, String> = auth_url.query_pairs().into_owned().collect();
             let callback = callback.replace("{state}", &query["state"]);
-            let _ = wreq::Client::new()
+            let _ = crate::net::Client::new()
                 .get(format!("http://127.0.0.1:{port}/auth/callback?{callback}"))
                 .send()
                 .await
@@ -478,7 +478,7 @@ async fn reauthorization_refuses_an_unusable_saved_registration() {
                 move |_| shown.store(true, std::sync::atomic::Ordering::SeqCst)
             }),
         };
-        let oauth = CodexOAuth::new(wreq::Client::new()).with_siwc_token_url("http://127.0.0.1:9/token");
+        let oauth = CodexOAuth::new(crate::net::Client::new()).with_siwc_token_url("http://127.0.0.1:9/token");
         let got = bind_with(&cfg, "c.json", port, oauth, interaction).await;
         assert_eq!(got, Err(BindError::Log(want.into())), "{siwc}");
         assert!(

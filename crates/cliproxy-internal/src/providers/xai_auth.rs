@@ -291,7 +291,7 @@ fn poll_deadline(expires_in: i64) -> i64 {
 /// One xAI OAuth client.
 #[derive(Clone)]
 pub struct XaiAuth {
-    client: wreq::Client,
+    client: crate::net::Client,
     discovery_url: String,
     min_poll_interval: Option<Duration>,
     /// Test seam: requests to `https://auth.x.ai` go to this origin instead, after
@@ -300,7 +300,7 @@ pub struct XaiAuth {
 }
 
 impl XaiAuth {
-    pub fn new(client: wreq::Client) -> Self {
+    pub fn new(client: crate::net::Client) -> Self {
         Self {
             client,
             discovery_url: DISCOVERY_URL.into(),
@@ -358,7 +358,7 @@ impl XaiAuth {
         headers.set("Accept", "application/json");
         let upstream = crate::providers::proxy::request(
             &self.client,
-            wreq::Method::GET,
+            crate::net::Method::GET,
             &self.target(url)?,
             headers,
             None,

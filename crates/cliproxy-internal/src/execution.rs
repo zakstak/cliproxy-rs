@@ -1,7 +1,7 @@
 //! The execution envelope: what the runtime hands an executor and what comes back.
 //!
 //! Transport-neutral on purpose. Executors own their HTTP clients; nothing here knows
-//! about wreq or axum (sdk/cliproxy/executor/types.go).
+//! about the HTTP client or axum (sdk/cliproxy/executor/types.go).
 //!
 //! Ownership: the executor owns request translation, provider preparation (cloak,
 //! aliases) and response restoration, in that order. Nothing before the executor

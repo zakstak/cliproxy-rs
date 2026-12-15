@@ -4,9 +4,9 @@
 
 use std::time::Duration;
 
+use crate::net::ws::message::Message;
 use crate::providers::codex_contract::fixture;
 use futures_util::StreamExt;
-use wreq::ws::message::Message;
 
 use super::*;
 
@@ -20,7 +20,7 @@ async fn http_request_body_and_headers_are_recorded_exactly() {
     })
     .await;
 
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .post(format!("{}/responses?x=1", upstream.base_url))
         .header("x-probe", "a")
         .body(body.clone())
@@ -38,7 +38,7 @@ async fn http_request_body_and_headers_are_recorded_exactly() {
     assert_eq!(exchange.body, body);
 
     // An unscripted request is visible as a 500, not a hang.
-    let extra = wreq::Client::new()
+    let extra = crate::net::Client::new()
         .post(format!("{}/responses", upstream.base_url))
         .send()
         .await
@@ -59,7 +59,7 @@ async fn websocket_frames_and_handshake_are_recorded_and_answered() {
     .await;
 
     let ws_url = upstream.base_url.replacen("http://", "ws://", 1);
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .websocket(format!("{ws_url}/responses"))
         .header("openai-beta", "responses_websockets=2026-02-06")
         .send()
@@ -99,7 +99,7 @@ async fn a_refused_upgrade_is_recorded_and_answered_with_the_script() {
     .await;
 
     let ws_url = upstream.base_url.replacen("http://", "ws://", 1);
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .websocket(format!("{ws_url}/responses"))
         .send()
         .await

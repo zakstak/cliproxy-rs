@@ -2,7 +2,8 @@
 //! and Alpha Search use it; codex_websockets_connection.go `newProxyAwareWebsocketDialer`).
 //!
 //! - `https://chatgpt.com` (OAuth inference, Alpha Search, live calls): this proxy's own
-//!   TLS client, with no browser or client fingerprint. Go dials chatgpt.com with uTLS
+//!   rustls client ([`crate::net`]), with no browser or client fingerprint and ALPN `h2`
+//!   and `http/1.1`. Go dials chatgpt.com with uTLS
 //!   `HelloChrome_Auto`; the pinned first-party Codex client builds a plain reqwest client
 //!   on rustls (`codex-rs/http-client/Cargo.toml:16`, `client_builder.rs:391-432` at
 //!   openai/codex@44ccf394573c), and neither source shows an endpoint that requires a
@@ -44,10 +45,10 @@ pub(crate) struct Transport {
     hooks: Hooks,
     /// chatgpt.com clients for gated requests, by effective proxy and handshake bound:
     /// one connection per request, admitted after its dial ([`crate::providers::proxy::admit_dials`]).
-    chatgpt_admitting: Mutex<Vec<(AdmittingKey, wreq::Client)>>,
+    chatgpt_admitting: Mutex<Vec<(AdmittingKey, crate::net::Client)>>,
     /// chatgpt.com clients by effective proxy, keep-alive setting and TLS handshake
     /// bound, most recent first.
-    chatgpt: Mutex<Vec<(ChatgptKey, wreq::Client)>>,
+    chatgpt: Mutex<Vec<(ChatgptKey, crate::net::Client)>>,
 }
 
 impl Transport {
@@ -62,7 +63,7 @@ impl Transport {
     }
 
     /// Unproxied standard requests use `client` (tests point it at local mocks).
-    pub fn with_default(client: wreq::Client) -> Self {
+    pub fn with_default(client: crate::net::Client) -> Self {
         Self {
             standard: GoClients::with_default(client),
             admitting: GoClients::new(Hooks::default()).admitting(),
@@ -82,7 +83,7 @@ impl Transport {
         proxy: &Proxy,
         keep_alive: bool,
         handshake: Option<std::time::Duration>,
-    ) -> wreq::Client {
+    ) -> crate::net::Client {
         self.retire_if_off(keep_alive);
         if is_chatgpt(url) {
             self.chatgpt(&(proxy.clone(), keep_alive, handshake))
@@ -103,7 +104,7 @@ impl Transport {
         proxy: &Proxy,
         keep_alive: bool,
         handshake: Option<std::time::Duration>,
-    ) -> wreq::Client {
+    ) -> crate::net::Client {
         self.retire_if_off(keep_alive);
         if !is_chatgpt(url) {
             return self.admitting.get(proxy);
@@ -129,7 +130,7 @@ impl Transport {
     }
 
     /// Go's standard transport (the WebSocket dialer honours environment proxies too).
-    pub fn standard(&self, proxy: &Proxy) -> wreq::Client {
+    pub fn standard(&self, proxy: &Proxy) -> crate::net::Client {
         self.standard.get(proxy)
     }
 
@@ -143,7 +144,7 @@ impl Transport {
         }
     }
 
-    fn chatgpt(&self, key: &ChatgptKey) -> wreq::Client {
+    fn chatgpt(&self, key: &ChatgptKey) -> crate::net::Client {
         let (proxy, keep_alive, handshake) = key;
         let keep_alive = *keep_alive;
         let mut cache = self.chatgpt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -175,11 +176,10 @@ impl Transport {
         keep_alive: bool,
         handshake: Option<std::time::Duration>,
         admit: bool,
-    ) -> wreq::Result<wreq::Client> {
-        // wreq's default TLS options: BoringSSL as this proxy configures it, ALPN h2 and
-        // http/1.1, no emulation profile (codex_tls_tests.rs records the ClientHello).
-        let builder = crate::providers::tls::bound_handshake(wreq::Client::builder(), handshake)
-            .redirect(wreq::redirect::Policy::none());
+    ) -> crate::net::Result<crate::net::Client> {
+        // The client's default TLS: rustls on ring, ALPN h2 and http/1.1, no emulation
+        // profile (codex_tls_tests.rs checks the ClientHello's protocol fields).
+        let builder = crate::providers::tls::bound_handshake(crate::net::Client::builder(), handshake);
         let builder = if admit {
             crate::providers::proxy::admit_dials(builder)
         } else {
@@ -197,7 +197,7 @@ impl Transport {
             // body, as Go opens one.
             builder.pool_max_idle_per_host(0)
         };
-        proxy.apply(self.hooks.apply(builder), false)?.build()
+        proxy.apply(self.hooks.apply(builder), false).build()
     }
 }
 

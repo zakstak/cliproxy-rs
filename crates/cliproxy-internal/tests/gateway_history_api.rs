@@ -68,7 +68,7 @@ async fn fixture(name: &str) -> Fixture {
 }
 
 async fn get(f: &Fixture, path: &str, key: Option<&str>) -> (u16, Value) {
-    let mut r = wreq::Client::new().get(format!("{}{path}", f.base));
+    let mut r = cliproxy_internal::net::Client::new().get(format!("{}{path}", f.base));
     if let Some(key) = key {
         r = r.bearer_auth(key);
     }

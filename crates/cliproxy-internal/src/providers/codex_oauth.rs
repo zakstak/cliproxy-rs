@@ -322,7 +322,7 @@ fn single_flight<T: Clone + Send + Sync + 'static>(
 /// Codex OAuth endpoints and refresh coordination. Clones share the singleflight table.
 #[derive(Clone)]
 pub struct CodexOAuth {
-    client: wreq::Client,
+    client: crate::net::Client,
     token_url: String,
     device_usercode_url: String,
     device_token_url: String,
@@ -334,12 +334,12 @@ pub struct CodexOAuth {
 }
 
 impl CodexOAuth {
-    pub fn new(client: wreq::Client) -> Self {
+    pub fn new(client: crate::net::Client) -> Self {
         Self::with_endpoints(client, TOKEN_URL, DEVICE_USERCODE_URL, DEVICE_TOKEN_URL)
     }
 
     /// Explicit endpoints for local mocks. Never derived from credential metadata.
-    pub fn with_endpoints(client: wreq::Client, token: &str, usercode: &str, device_token: &str) -> Self {
+    pub fn with_endpoints(client: crate::net::Client, token: &str, usercode: &str, device_token: &str) -> Self {
         Self {
             client,
             token_url: token.into(),
@@ -376,7 +376,7 @@ impl CodexOAuth {
 
     /// The same endpoints and refresh table over another client: Go builds the refresh
     /// client per credential from its effective proxy (`NewCodexAuthWithProxyURL`).
-    pub fn with_client(&self, client: wreq::Client) -> Self {
+    pub fn with_client(&self, client: crate::net::Client) -> Self {
         Self { client, ..self.clone() }
     }
 
@@ -1265,9 +1265,11 @@ pub async fn device_login(auth_dir: &Path, options: &LoginOptions) -> Result<Pat
         .map_err(|_| oauth_error(500, "credential publication failed"))?
 }
 
-pub(crate) fn plain_client() -> Result<wreq::Client, ExecError> {
-    wreq::Client::builder()
-        .redirect(wreq::redirect::Policy::none())
+/// The CLI login's client: the environment's proxies, curl's way (as before the move off
+/// wreq, whose default this was).
+pub(crate) fn plain_client() -> Result<crate::net::Client, ExecError> {
+    crate::net::Client::builder()
+        .system_proxy()
         .build()
         .map_err(|_| oauth_error(500, "cannot create OAuth transport"))
 }

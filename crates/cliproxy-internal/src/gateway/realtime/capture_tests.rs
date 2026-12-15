@@ -52,8 +52,8 @@ fn scratch() -> PathBuf {
 /// A server with request logging on, writing into `dir`.
 async fn start(dir: &Path, upstream_url: &str) -> String {
     let executor = crate::providers::codex::CodexExecutor::with_client(
-        wreq::Client::new(),
-        crate::providers::codex_oauth::CodexOAuth::new(wreq::Client::new()),
+        crate::net::Client::new(),
+        crate::providers::codex_oauth::CodexOAuth::new(crate::net::Client::new()),
     )
     .with_live_endpoints(format!("{upstream_url}/calls"), format!("{upstream_url}/v1"));
     let meta = serde_json::json!({
@@ -135,7 +135,7 @@ async fn call_and_hangup_capture_retains_sections_and_redacts_credentials() {
     let upstream_url = upstream().await;
     let proxy = start(&dir, &upstream_url).await;
     let body = r#"{"sdp":"v=0","session":{"model":"gpt-live-1-codex"}}"#;
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .post(format!("{proxy}/v1/live"))
         .header("content-type", "application/json")
         .header("x-oai-attestation", "attestation-secret")
@@ -189,7 +189,7 @@ async fn call_and_hangup_capture_retains_sections_and_redacts_credentials() {
     );
     assert!(answer.contains("Body:\nv=0\r\no=upstream-answer"), "{answer}");
 
-    let hangup = wreq::Client::new()
+    let hangup = crate::net::Client::new()
         .post(format!("{proxy}/v1/realtime/calls/call-123/hangup"))
         .header("content-type", " application/json ")
         .body("{}")
@@ -223,7 +223,7 @@ async fn call_and_hangup_capture_retains_sections_and_redacts_credentials() {
 async fn transport_errors_are_captured() {
     let dir = scratch();
     let proxy = start(&dir, "http://127.0.0.1:9").await;
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .post(format!("{proxy}/v1/live"))
         .header("content-type", "application/json")
         .body(r#"{"sdp":"v=0"}"#)
@@ -259,7 +259,7 @@ async fn sdp_ice_credentials_stay_out_of_the_whole_log() {
     .await;
     let proxy = start(&dir, &upstream_url).await;
     let body = r#"{"sdp":"v=0\r\na=ice-ufrag:offerufrag\r\na=ice-pwd:offer+pwd/secret\r\n","session":{"model":"gpt-live-1-codex"}}"#;
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .post(format!("{proxy}/v1/live"))
         .header("content-type", "application/json")
         .body(body)
@@ -316,7 +316,7 @@ async fn sdp_ice_credentials_stay_out_of_spooled_sections() {
     .await;
     let proxy = start(&dir, &upstream_url).await;
     let offer = format!("v=0\r\n{padding}a=ice-ufrag:offerufrag\r\na=ice-pwd:offerpwd\r\n");
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .post(format!("{proxy}/v1/live"))
         .header("content-type", "application/sdp")
         .body(offer)
@@ -354,7 +354,7 @@ async fn sdp_ice_credentials_stay_out_of_a_spooled_downstream_response() {
     }))
     .await;
     let proxy = start(&dir, &upstream_url).await;
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .post(format!("{proxy}/v1/live"))
         .header("content-type", "application/sdp")
         .body("v=0\r\n")

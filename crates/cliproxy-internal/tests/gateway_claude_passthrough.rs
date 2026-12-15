@@ -154,7 +154,7 @@ async fn claude_messages_end_to_end() {
         ],
     );
     let proxy = proxy(&dir, &upstream_url).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let url = format!("{proxy}/v1/messages");
     let post = |body: &'static str| client.post(&url).header("x-api-key", "client-key-1").body(body).send();
 
@@ -318,7 +318,7 @@ async fn compressed_request_bodies_reach_claude_as_their_plain_form() {
         )],
     );
     let proxy = proxy(&dir, &upstream_url).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let send = |path: &str, encoding: Option<&str>, body: Vec<u8>| {
         let mut request = client
             .post(format!("{proxy}{path}"))
@@ -402,7 +402,7 @@ async fn disabled_and_removed_provider_models_fail_without_upstream_calls() {
     );
     let proxy = proxy(&dir, "http://127.0.0.1:9").await;
     let post = |body: &'static str| {
-        wreq::Client::new()
+        cliproxy_internal::net::Client::new()
             .post(format!("{proxy}/v1/messages"))
             .header("x-api-key", "client-key-1")
             .body(body)
@@ -486,7 +486,7 @@ async fn request_log_masks_upstream_credentials() {
     ))
     .await;
 
-    let res = wreq::Client::new()
+    let res = cliproxy_internal::net::Client::new()
         .post(format!("{proxy}/v1/messages"))
         .header("x-api-key", "client-key-1")
         .body(r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#)
@@ -663,7 +663,7 @@ async fn concurrent_runtimes_translate_with_their_own_model_registration() {
 
     let (standard, standard_log) = start("registry-standard", "").await;
     let (custom, custom_log) = start("registry-custom", "    models: [{name: claude-opus-5-5}]\n").await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (route, input) in [
         ("chat/completions", r#""messages":[{"role":"user","content":"hi"}]"#),
         ("responses", r#""input":"hi""#),
@@ -717,7 +717,7 @@ async fn usage_record_times_each_stage() {
     let upstream_url = slow_upstream(Arc::clone(&seen)).await;
     let dir = auth_dir("timings", &[]);
     let (rt, url) = usage_proxy(&dir, &upstream_url).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
 
     // More than the client, its socket and the upstream's window can hold while the
     // upstream waits, so the last of it is handed over only after the wait.
@@ -737,7 +737,7 @@ async fn usage_record_times_each_stage() {
     let res = client
         .post(&url)
         .header("x-api-key", "client-key-1")
-        .body(wreq::Body::wrap_stream(body))
+        .body(cliproxy_internal::net::Body::wrap_stream(body))
         .send()
         .await
         .unwrap();
@@ -845,7 +845,7 @@ async fn usage_record_names_the_conversation_and_prompt_prefix() {
     let upstream_url = slow_upstream(Arc::default()).await;
     let dir = auth_dir("conversation", &[]);
     let (rt, url) = usage_proxy(&dir, &upstream_url).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let tools = r#"[{"name":"read_file","description":"Reads a file","input_schema":{"type":"object"}}]"#;
     let body = |system: &str, messages: &str| {
         format!(
@@ -944,7 +944,7 @@ async fn claude_cache_telemetry_is_final_content_free_and_observational() {
     ).await;
     let dir = auth_dir("cache-telemetry", &[]);
     let (rt, url) = usage_proxy(&dir, &upstream_url).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let body = serde_json::json!({
         "model":"claude-opus-5-5", "max_tokens":32,
         "tools":[{"name":"private_tool_name", "description":"secret tool description", "input_schema":{"type":"object"}, "cache_control":{"type":"ephemeral","ttl":"1h"}}],
@@ -1116,7 +1116,7 @@ async fn claude_cache_telemetry_lookup_boundaries_and_automatic_targets() {
     let upstream_url = serve(axum::Router::new().fallback(upstream).with_state(log)).await;
     let dir = auth_dir("cache-lookup", &[]);
     let (rt, url) = usage_proxy(&dir, &upstream_url).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let mut messages = Vec::new();
     let mut bodies = Vec::new();
     for i in 0..=20 {
@@ -1263,7 +1263,7 @@ async fn usage_record_names_the_service_tier_sent_after_payload_rules() {
             let body = format!(
                 r#"{{"model":"claude-opus-5-5","stream":{stream},"max_tokens":16,"service_tier":"standard_only","messages":[{{"role":"user","content":"hi"}}]}}"#
             );
-            let res = wreq::Client::new()
+            let res = cliproxy_internal::net::Client::new()
                 .post(&url)
                 .header("x-api-key", "client-key-1")
                 .body(body)
@@ -1309,7 +1309,7 @@ async fn native_claude_keeps_standalone_effort() {
         let body = format!(
             r#"{{"model":"claude-opus-5-5","stream":{stream},{output_config},"messages":[{{"role":"user","content":"hi"}}]}}"#
         );
-        let res = wreq::Client::new()
+        let res = cliproxy_internal::net::Client::new()
             .post(format!("{proxy}/v1/messages"))
             .header("x-api-key", "client-key-1")
             .body(body)

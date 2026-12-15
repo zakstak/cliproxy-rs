@@ -1408,7 +1408,7 @@ async fn capture_keeps_why_a_socket_ended() {
     assert_eq!(cause, "local_timeout: no application message within 300ms");
 }
 
-/// A TLS failure is labelled from BoringSSL's error type: the upstream answers plain
+/// A TLS failure is labelled from rustls's error type: the upstream answers plain
 /// HTTP on a `wss` URL.
 #[tokio::test]
 async fn capture_labels_a_tls_dial_failure() {

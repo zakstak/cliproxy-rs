@@ -106,7 +106,7 @@ async fn start(dir: &Path, upstream: &str) -> String {
 
 async fn post(url: &str, client_key: &str, model: &str, headers: &[(&str, &str)]) -> u16 {
     let body = json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{url}/v1/messages"))
         .header("x-api-key", client_key)
         .header("content-type", "application/json");

@@ -727,7 +727,6 @@ dependencies = [
  "tower",
  "tracing",
  "url",
- "wreq",
 ]
 
 [[package]]
@@ -752,7 +751,6 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "http2",
  "httpdate",
  "hyper",
  "hyper-util",

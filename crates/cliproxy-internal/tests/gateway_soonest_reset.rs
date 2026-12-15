@@ -162,7 +162,7 @@ async fn proxy(name: &str, strategy: &str) -> Proxy {
 
 impl Proxy {
     async fn message(&self) -> (u16, String) {
-        let res = wreq::Client::new()
+        let res = cliproxy_internal::net::Client::new()
             .post(format!("{}/v1/messages", self.url))
             .header("x-api-key", "client-key")
             .header("content-type", "application/json")
@@ -191,7 +191,7 @@ impl Proxy {
     }
 
     async fn management(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-        let client = wreq::Client::new();
+        let client = cliproxy_internal::net::Client::new();
         let url = format!("{}{path}", self.url);
         let req = match method {
             "PUT" => client.put(url),
@@ -287,7 +287,7 @@ async fn reloading_to_an_unset_strategy_selects_soonest_reset() {
     let p = proxy("reload-default", "round-robin").await;
     assert_eq!(p.rt.policy().strategy, Strategy::RoundRobin);
     let unset = yaml(&p.base, "", &p._dir.join("auths"));
-    let res = wreq::Client::new()
+    let res = cliproxy_internal::net::Client::new()
         .put(format!("{}/v0/management/config.yaml", p.url))
         .bearer_auth(PASSWORD)
         .body(unset.clone())

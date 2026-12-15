@@ -607,13 +607,13 @@ fn configured_proxy(config: &crate::config::Config) -> Proxy {
 /// unusable proxy is refused, never replaced by a direct connection. Redirects are
 /// followed by [`crate::providers::proxy::request`] through the same client, so every
 /// hop goes through the same proxy.
-fn client_for(proxy: &Proxy) -> Result<wreq::Client, ReadError> {
+fn client_for(proxy: &Proxy) -> Result<crate::net::Client, ReadError> {
     if *proxy == Proxy::Invalid {
         return Err(ReadError::Proxy);
     }
     proxy
-        .apply(wreq::Client::builder().redirect(wreq::redirect::Policy::none()), true)
-        .and_then(wreq::ClientBuilder::build)
+        .apply(crate::net::Client::builder(), true)
+        .build()
         .map_err(|_| ReadError::Proxy)
 }
 
@@ -639,7 +639,7 @@ async fn read_source(source: &str, proxy: &Proxy, timeout: Duration) -> Result<V
         let mut headers = crate::providers::proxy::GoHeaders::new();
         headers.exact_target();
         let response =
-            crate::providers::proxy::request(&client, wreq::Method::GET, source, headers, None, Some(timeout))
+            crate::providers::proxy::request(&client, crate::net::Method::GET, source, headers, None, Some(timeout))
                 .await
                 .map_err(|_| ReadError::Request)?;
         if response.status != 200 {
@@ -1305,7 +1305,7 @@ mod tests {
             "http://b\u{fc}cher.example/a/../catalog.json",
             "http://[fe80::1%25en0]:8080/catalog.json",
             "http://127.0.0.1:1/catalog.json?q=a b",
-            // Go sends Host: 127.0.0.1:80 (and :080, :443); wreq would drop the port.
+            // Go sends Host: 127.0.0.1:80 (and :080, :443); the client would drop the port.
             "http://127.0.0.1:80/catalog.json",
             "http://127.0.0.1:080/catalog.json",
             "https://127.0.0.1:443/catalog.json",

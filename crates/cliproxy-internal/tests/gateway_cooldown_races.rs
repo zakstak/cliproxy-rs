@@ -63,7 +63,7 @@ async fn serve(app: axum::Router) -> String {
 async fn message(url: &str, stream: bool) -> (u16, String) {
     let body = json!({"model": MODEL, "max_tokens": 8, "stream": stream,
         "messages": [{"role": "user", "content": "hi"}]});
-    let res = wreq::Client::new()
+    let res = cliproxy_internal::net::Client::new()
         .post(format!("{url}/v1/messages"))
         .header("x-api-key", "client-key")
         .header("content-type", "application/json")

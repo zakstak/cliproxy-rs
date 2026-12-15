@@ -129,7 +129,7 @@ async fn proxy(name: &str) -> Proxy {
 impl Proxy {
     async fn message(&self, model: &str, text: &str) -> u16 {
         let body = json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": text}]});
-        wreq::Client::new()
+        cliproxy_internal::net::Client::new()
             .post(format!("{}/v1/messages", self.url))
             .header("x-api-key", "client-key")
             .header("content-type", "application/json")
@@ -143,7 +143,7 @@ impl Proxy {
 
     /// The management entry of `file` (Go `buildAuthFileEntry`).
     async fn entry(&self, file: &str) -> Value {
-        let listed: Value = wreq::Client::new()
+        let listed: Value = cliproxy_internal::net::Client::new()
             .get(format!("{}/v0/management/auth-files", self.url))
             .bearer_auth(PASSWORD)
             .send()

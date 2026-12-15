@@ -46,7 +46,7 @@ async fn codex_passive_quota_snapshots_appear_in_credential_entries() {
     f.rt.executors.codex.quota().observe(&claude, "", &headers);
     let (base, server) = f.server().await;
     let list = || async {
-        wreq::Client::new()
+        cliproxy_internal::net::Client::new()
             .get(format!("{base}/v8/management/credentials"))
             .bearer_auth("fake-management-only")
             .send()
@@ -200,7 +200,7 @@ impl Drop for Fixture {
 async fn real_http_config_rejections_comments_publication_and_panel_assets() {
     let f = Fixture::new("http");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let request = |method, path: &str| {
         client
             .request(method, format!("{base}/v8/management{path}"))
@@ -216,7 +216,7 @@ async fn real_http_config_rejections_comments_publication_and_panel_assets() {
             .status(),
         401
     );
-    let config: Value = request(wreq::Method::GET, "/config")
+    let config: Value = request(cliproxy_internal::net::Method::GET, "/config")
         .send()
         .await
         .unwrap()
@@ -237,16 +237,23 @@ async fn real_http_config_rejections_comments_publication_and_panel_assets() {
         ("/config/access/api-keys/0", json!("invalid-index"), 400),
         ("/config/routing/retry/request-retry", json!({"value":2}), 422),
     ] {
-        let response = request(wreq::Method::PUT, path).json(&value).send().await.unwrap();
+        let response = request(cliproxy_internal::net::Method::PUT, path)
+            .json(&value)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), status, "{path}");
         assert_eq!(f.file(), before, "rejected {path} changed disk");
         assert_eq!(f.rt.config().routing.retry.request_retry, 3);
     }
-    let r = request(wreq::Method::PUT, "/config/routing/retry/request-retry")
-        .json(&0)
-        .send()
-        .await
-        .unwrap();
+    let r = request(
+        cliproxy_internal::net::Method::PUT,
+        "/config/routing/retry/request-retry",
+    )
+    .json(&0)
+    .send()
+    .await
+    .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(f.rt.config().routing.retry.request_retry, 0);
     let text = f.file();
@@ -255,7 +262,7 @@ async fn real_http_config_rejections_comments_publication_and_panel_assets() {
         "comments disappeared"
     );
     assert!(text.find("server:").unwrap() < text.find("management:").unwrap());
-    let r = request(wreq::Method::PATCH, "/config")
+    let r = request(cliproxy_internal::net::Method::PATCH, "/config")
         .json(&json!({"routing":{"cooldown":{"disable-cooling":false}}, "access":{"api-keys":[]}}))
         .send()
         .await
@@ -263,19 +270,25 @@ async fn real_http_config_rejections_comments_publication_and_panel_assets() {
     assert_eq!(r.status(), 200);
     assert!(f.rt.config().api_keys.is_empty());
     assert_eq!(
-        request(wreq::Method::DELETE, "/config/routing/retry/request-retry")
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        request(
+            cliproxy_internal::net::Method::DELETE,
+            "/config/routing/retry/request-retry"
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         200
     );
     assert_eq!(
-        request(wreq::Method::GET, "/config/routing/retry/request-retry")
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        request(
+            cliproxy_internal::net::Method::GET,
+            "/config/routing/retry/request-retry"
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         404
     );
     let html = client.get(format!("{base}/management.html")).send().await.unwrap();
@@ -316,7 +329,7 @@ async fn watcher_keeps_last_good_config_and_reconciles_disabled_deleted_and_self
     watching::reload(&f.state).unwrap();
     assert_eq!(f.rt.store().get("fake.json").unwrap().revision, revision);
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let value: Value = client
         .patch(format!("{base}/v8/management/credentials/status"))
         .bearer_auth("fake-management-only")
@@ -372,7 +385,7 @@ async fn watcher_keeps_last_good_config_and_reconciles_disabled_deleted_and_self
 async fn remote_policy_does_not_trust_forwarded_headers_and_key_hashing_preserves_source() {
     let f = Fixture::new("auth");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let r = client
         .get(format!("{base}/v8/management/config"))
         .header("X-Forwarded-For", "203.0.113.5")
@@ -489,7 +502,7 @@ fn plaintext_secret_loads_from_a_read_only_config_and_inherited_keys() {
 async fn management_bodies_are_unbounded_but_the_open_callback_is_not() {
     let f = Fixture::new("body-limit");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let note = "x".repeat(3 * 1024 * 1024);
     let r = client
         .post(format!("{base}/v8/management/credentials?name=large.json"))
@@ -607,7 +620,7 @@ async fn nonlocal_socket_requires_allow_remote_even_with_a_valid_key() {
         },
     ));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     assert_eq!(
         client
             .get(&url)
@@ -664,16 +677,16 @@ async fn served_app_keeps_api_and_management_no_route_rules() {
         .await
         .unwrap()
     });
-    let client = wreq::Client::new();
-    let send = |method: wreq::Method, path: &str, key: Option<&str>| {
+    let client = cliproxy_internal::net::Client::new();
+    let send = |method: cliproxy_internal::net::Method, path: &str, key: Option<&str>| {
         let mut req = client.request(method, format!("{base}{path}"));
         if let Some(key) = key {
             req = req.bearer_auth(key);
         }
         async move { req.send().await.unwrap() }
     };
-    let get = wreq::Method::GET;
-    let head = wreq::Method::HEAD;
+    let get = cliproxy_internal::net::Method::GET;
+    let head = cliproxy_internal::net::Method::HEAD;
     assert_eq!(
         send(get.clone(), "/v8/management/config", Some("fake-management-only"))
             .await
@@ -710,7 +723,7 @@ async fn config_api_keys_become_scheduled_credentials_on_write_and_reload() {
     use cliproxy_internal::runtime::Selection;
     let f = Fixture::new("synth");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let put = |path: &str, value: Value| {
         client
             .put(format!("{base}/v8/management{path}"))
@@ -808,7 +821,7 @@ async fn config_api_keys_become_scheduled_credentials_on_write_and_reload() {
 async fn typed_secret_keys_are_hashed_as_the_string_they_decode_to() {
     let f = Fixture::new("typed-secret");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let get = |key: &str| {
         client
             .get(format!("{base}/v8/management/config/server/port"))
@@ -855,7 +868,7 @@ async fn unreadable_auth_dir_never_blocks_secret_rotation_or_removal() {
     assert_eq!(f.rt.config().auth_dir, blocker);
     assert!(f.rt.store().snapshot().iter().any(|c| c.provider == "claude"));
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let get = |key: &str| {
         client
             .get(format!("{base}/v8/management/config/server/port"))
@@ -900,7 +913,7 @@ async fn writes_normalize_only_what_they_touch() {
         + "observability:\n  pprof:\n    addr: null # keep\n";
     std::fs::write(&path, &text).unwrap();
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let send = |method, at: &str, body: &str| {
         client
             .request(method, format!("{base}/v8/management{at}"))
@@ -909,7 +922,7 @@ async fn writes_normalize_only_what_they_touch() {
             .send()
     };
     let r = send(
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/config/oauth/excluded-models/xai",
         r#"[" B ", "b", "c"]"#,
     )
@@ -920,7 +933,7 @@ async fn writes_normalize_only_what_they_touch() {
     assert!(file.contains("    Claude: [' Opus-X ', opus-x] # dirty\n"), "{file}");
     assert!(file.contains("      - {name: a, alias: a} # self alias\n"), "{file}");
     assert!(file.contains("    addr: null # keep\n"), "{file}");
-    let config: Value = send(wreq::Method::GET, "/config", "")
+    let config: Value = send(cliproxy_internal::net::Method::GET, "/config", "")
         .await
         .unwrap()
         .json()
@@ -928,7 +941,7 @@ async fn writes_normalize_only_what_they_touch() {
         .unwrap();
     assert_eq!(config["oauth"]["excluded-models"]["xai"], json!([" B ", "b", "c"]));
     let r = send(
-        wreq::Method::PATCH,
+        cliproxy_internal::net::Method::PATCH,
         "/config",
         r#"{"routing":{"retry":{"request-retry":1}}}"#,
     )
@@ -941,23 +954,33 @@ async fn writes_normalize_only_what_they_touch() {
         after_patch.contains("    Claude: [' Opus-X ', opus-x] # dirty\n"),
         "{after_patch}"
     );
-    let r = send(wreq::Method::PATCH, "/config", "{}").await.unwrap();
+    let r = send(cliproxy_internal::net::Method::PATCH, "/config", "{}")
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(f.file(), after_patch, "an empty PATCH writes nothing");
     // A YAML 1.1 bool spelling is saved and read back as the string written; only the
     // runtime config decodes it.
-    let r = send(wreq::Method::PUT, "/config/upstream/xai/inject-x-search", r#""on""#)
-        .await
-        .unwrap();
+    let r = send(
+        cliproxy_internal::net::Method::PUT,
+        "/config/upstream/xai/inject-x-search",
+        r#""on""#,
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status(), 200);
     let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
     assert_eq!(
         file["upstream"]["xai"]["inject-x-search"],
         serde_yaml_ng::Value::from("on")
     );
-    let got = send(wreq::Method::GET, "/config/upstream/xai/inject-x-search", "")
-        .await
-        .unwrap();
+    let got = send(
+        cliproxy_internal::net::Method::GET,
+        "/config/upstream/xai/inject-x-search",
+        "",
+    )
+    .await
+    .unwrap();
     assert_eq!(got.text().await.unwrap(), r#""on""#);
     assert_eq!(
         f.rt.config().document["upstream"]["xai"]["inject-x-search"],
@@ -973,7 +996,7 @@ async fn config_writes_honour_if_match_against_the_file_etag() {
     use sha2::{Digest, Sha256};
     let f = Fixture::new("etag");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let etag = || {
         let hex: String = Sha256::digest(f.file()).iter().map(|b| format!("{b:02x}")).collect();
         format!("\"{hex}\"")
@@ -991,16 +1014,16 @@ async fn config_writes_honour_if_match_against_the_file_etag() {
     // Go `TestConfigV8ETagExposedForCORS` lets a cross-origin page read every answer;
     // cliproxy-rs grants management responses no CORS (DIFFERENCES-FROM-GO.md), and the
     // dashboard reads the ETag from its own origin.
-    let tag = |r: &wreq::Response| {
+    let tag = |r: &cliproxy_internal::net::Response| {
         assert!(!r.headers().contains_key("access-control-expose-headers"));
         assert!(!r.headers().contains_key("access-control-allow-origin"));
         r.headers()["etag"].to_str().unwrap().to_owned()
     };
     let (put, patch, delete, get) = (
-        wreq::Method::PUT,
-        wreq::Method::PATCH,
-        wreq::Method::DELETE,
-        wreq::Method::GET,
+        cliproxy_internal::net::Method::PUT,
+        cliproxy_internal::net::Method::PATCH,
+        cliproxy_internal::net::Method::DELETE,
+        cliproxy_internal::net::Method::GET,
     );
 
     let before = f.file();
@@ -1130,7 +1153,7 @@ async fn config_key_toggle_edits_only_the_target_key_in_the_current_file() {
     assert_ne!(swapped, f.file());
     std::fs::write(&path, &swapped).unwrap();
     let (base, server) = f.server().await;
-    let r = wreq::Client::new()
+    let r = cliproxy_internal::net::Client::new()
         .patch(format!("{base}/v8/management/credentials/status"))
         .bearer_auth("fake-management-only")
         .json(&json!({"name": id_b, "disabled": true}))
@@ -1170,7 +1193,7 @@ async fn management_writes_refuse_a_codex_is_compat_model() {
         )
     });
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let before = f.file();
     let compat = json!([{"api-key": "fake-codex", "base-url": "https://codex.example.invalid", "models": [{"name": "a", "alias": "b", "is-compat": true}]}]);
     let writes = [
@@ -1227,7 +1250,7 @@ async fn management_writes_refuse_a_per_key_image_generation_mode() {
         )
     });
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let before = f.file();
     // The key's `api-key` line, followed by a sibling at the same indentation.
     let key_line = before
@@ -1308,7 +1331,7 @@ async fn config_key_field_patch_is_not_found() {
     let before = f.rt.store().snapshot()[0].clone();
     let file = f.file();
     let (base, server) = f.server().await;
-    let r = wreq::Client::new()
+    let r = cliproxy_internal::net::Client::new()
         .patch(format!("{base}/v8/management/credentials/fields"))
         .bearer_auth("fake-management-only")
         .json(&json!({"name": before.id, "note": " updated ", "excluded_models": []}))
@@ -1356,7 +1379,7 @@ async fn credential_excluded_models_take_priority_over_the_global_list() {
     });
     let id = f.rt.store().snapshot()[0].id.clone();
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let available = |stage: &str, want_global: bool, want_own: bool| {
         let registry = f.rt.registry();
         let got = (
@@ -1412,7 +1435,7 @@ async fn excluded_models_writes_are_validated() {
     });
     let auth = f.dir.join("auth");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let patch = |fields: &str| {
         client
             .patch(format!("{base}/v8/management/credentials/fields"))
@@ -1530,7 +1553,7 @@ async fn fields_refuses_values_its_auth_loader_cannot_read() {
     });
     let auth = f.dir.join("auth");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
     let deep = ["q"; 128].join(".");
     let deep_error = format!("invalid field {deep}");
@@ -1599,7 +1622,7 @@ async fn a_codex_save_refuses_a_disk_subtree_its_loader_cannot_read() {
     );
     for (disk, disabled) in [(&edited, true), (&canonical, false)] {
         std::fs::write(&file, disk).unwrap();
-        let r = wreq::Client::new()
+        let r = cliproxy_internal::net::Client::new()
             .patch(format!("{base}/v8/management/credentials/status"))
             .bearer_auth("fake-management-only")
             .body(format!(r#"{{"name":"codex.json","disabled":{disabled}}}"#))
@@ -1628,8 +1651,8 @@ async fn credential_models_come_from_registrations() {
     });
     let id = f.rt.store().snapshot()[0].id.clone();
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
-    let models = |client: wreq::Client, base: String, id: String| async move {
+    let client = cliproxy_internal::net::Client::new();
+    let models = |client: cliproxy_internal::net::Client, base: String, id: String| async move {
         let v: Value = client
             .get(format!("{base}/v8/management/credentials/models?name={id}"))
             .bearer_auth("fake-management-only")
@@ -1672,7 +1695,7 @@ async fn model_definitions_expose_supported_catalogs_and_aliases() {
     let (base, server) = f.server().await;
     let mut canonical = std::collections::BTreeMap::new();
     for channel in ["claude", "codex", "xai", "meta"] {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!("{base}/v8/management/routing/model-definitions/{channel}"))
             .bearer_auth("fake-management-only")
             .send()
@@ -1723,7 +1746,7 @@ async fn model_definitions_expose_supported_catalogs_and_aliases() {
         canonical.insert(channel, value["models"].clone());
     }
     for (alias, channel) in [("x-ai", "xai"), ("GROK", "xai"), ("muse", "meta")] {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!("{base}/v8/management/routing/model-definitions/{alias}"))
             .bearer_auth("fake-management-only")
             .send()
@@ -1735,7 +1758,7 @@ async fn model_definitions_expose_supported_catalogs_and_aliases() {
         assert_eq!(value["models"], canonical[channel]);
     }
     for channel in ["gemini", "interactions", "vertex", "openai-compatibility", "unknown"] {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!("{base}/v8/management/routing/model-definitions/{channel}"))
             .bearer_auth("fake-management-only")
             .send()
@@ -1761,7 +1784,7 @@ async fn v8_api_keys_carry_auth_indexes_and_writes_drop_them() {
         )
     });
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let send = |method, at: &str, body: String| {
         client
             .request(method, format!("{base}/v8/management/config{at}"))
@@ -1769,7 +1792,9 @@ async fn v8_api_keys_carry_auth_indexes_and_writes_drop_them() {
             .body(body)
             .send()
     };
-    let read = send(wreq::Method::GET, "/api-keys", String::new()).await.unwrap();
+    let read = send(cliproxy_internal::net::Method::GET, "/api-keys", String::new())
+        .await
+        .unwrap();
     let read: Value = read.json().await.unwrap();
     let expected = Config::parse(config).unwrap();
     let credentials = cliproxy_internal::config::credentials::from_config(&expected);
@@ -1798,14 +1823,14 @@ async fn v8_api_keys_carry_auth_indexes_and_writes_drop_them() {
     assert_eq!(found.len(), credentials.len());
     // `TestConfigV8APIKeysExposeAuthIndex_Issue6287`: a provider sub-path and the root
     // carry the same indexes; the YAML document carries none.
-    let codex: Value = send(wreq::Method::GET, "/api-keys/codex", String::new())
+    let codex: Value = send(cliproxy_internal::net::Method::GET, "/api-keys/codex", String::new())
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
     assert_eq!(codex, read["codex"]);
-    let root: Value = send(wreq::Method::GET, "", String::new())
+    let root: Value = send(cliproxy_internal::net::Method::GET, "", String::new())
         .await
         .unwrap()
         .json()
@@ -1825,17 +1850,25 @@ async fn v8_api_keys_carry_auth_indexes_and_writes_drop_them() {
 
     // Echo the read back, at the provider list and at the root.
     let codex = read["codex"].clone();
-    let r = send(wreq::Method::PUT, "/api-keys/codex", codex.to_string())
-        .await
-        .unwrap();
+    let r = send(
+        cliproxy_internal::net::Method::PUT,
+        "/api-keys/codex",
+        codex.to_string(),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status(), 200);
-    let r = send(wreq::Method::PATCH, "", json!({"api-keys": read.clone()}).to_string())
-        .await
-        .unwrap();
+    let r = send(
+        cliproxy_internal::net::Method::PATCH,
+        "",
+        json!({"api-keys": read.clone()}).to_string(),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status(), 200);
     let file = f.file();
     assert!(!file.contains("auth_index") && !file.contains("auth-index"), "{file}");
-    let again: Value = send(wreq::Method::GET, "/api-keys", String::new())
+    let again: Value = send(cliproxy_internal::net::Method::GET, "/api-keys", String::new())
         .await
         .unwrap()
         .json()
@@ -1861,8 +1894,8 @@ async fn fallback_with_relative_auth_dir_is_retired_once_synthesized() {
     });
     assert!(f.rt.config().auth_dir.is_relative());
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
-    let call = |method: wreq::Method, path: &str, body: &str| {
+    let client = cliproxy_internal::net::Client::new();
+    let call = |method: cliproxy_internal::net::Method, path: &str, body: &str| {
         client
             .request(method, format!("{base}/v8/management{path}"))
             .bearer_auth("fake-management-only")
@@ -1877,7 +1910,7 @@ async fn fallback_with_relative_auth_dir_is_retired_once_synthesized() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        call(wreq::Method::POST, "/credentials?name=a.json", "{}")
+        call(cliproxy_internal::net::Method::POST, "/credentials?name=a.json", "{}")
             .await
             .unwrap()
             .status(),
@@ -1885,7 +1918,7 @@ async fn fallback_with_relative_auth_dir_is_retired_once_synthesized() {
     );
     assert_eq!(ids(&f), [("a.json".to_owned(), "unknown".to_owned())]);
     let r = call(
-        wreq::Method::PATCH,
+        cliproxy_internal::net::Method::PATCH,
         "/credentials/fields",
         r#"{"name":"a.json","type":"claude"}"#,
     )
@@ -1921,7 +1954,7 @@ async fn config_reloads_never_publish_a_value_older_than_a_save() {
             reloads
         }
     });
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let retry = || f.rt.config().document["routing"]["retry"]["request-retry"].clone();
     for i in 0..30 {
         let r = client
@@ -1958,7 +1991,7 @@ async fn file_credential_prefix_patch_refreshes_the_registry() {
         "warm cache without the prefix"
     );
     let (base, server) = f.server().await;
-    let r = wreq::Client::new()
+    let r = cliproxy_internal::net::Client::new()
         .patch(format!("{base}/v8/management/credentials/fields"))
         .bearer_auth("fake-management-only")
         .json(&json!({"name": "claude.json", "prefix": "new"}))
@@ -2051,7 +2084,7 @@ async fn account_model_alias_edits_reach_listing_and_execution_at_once() {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
         )
     };
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let patch = |body: Value| {
         client
             .patch(format!("{base}/v8/management/credentials/fields"))
@@ -2248,7 +2281,7 @@ async fn model_alias_writes_are_validated() {
     });
     let auth = f.dir.join("auth");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let current = || f.rt.store().get("credential.json").unwrap();
     let before = (
         current().attributes.get("model_aliases").cloned(),
@@ -2371,7 +2404,7 @@ async fn latest_version_is_anonymous_cached_and_explicit() {
             });
             let mut out = (0, Value::Null);
             for _ in 0..2 {
-                let r = wreq::Client::new()
+                let r = cliproxy_internal::net::Client::new()
                     .get(format!("{base}/v8/management/server/latest-version"))
                     .bearer_auth("fake-management-only")
                     .header("Cookie", "secret-cookie=FAKE")
@@ -2430,7 +2463,7 @@ async fn github_token_stays_out_of_the_v0_config_json() {
             private_config(layout, auth, hash, !layout.starts_with("config-version"))
         });
         let (base, server) = f.server().await;
-        let (status, body) = call(&base, wreq::Method::GET, "/v0/management/config", "").await;
+        let (status, body) = call(&base, cliproxy_internal::net::Method::GET, "/v0/management/config", "").await;
         assert_eq!(status, 200, "{name}: {body}");
         assert!(
             !body.contains("fake-github-secret") && !body.contains("github-token"),
@@ -2438,7 +2471,7 @@ async fn github_token_stays_out_of_the_v0_config_json() {
         );
         let (_, v8) = call(
             &base,
-            wreq::Method::GET,
+            cliproxy_internal::net::Method::GET,
             "/v8/management/config/server/github-token",
             "",
         )
@@ -2457,7 +2490,7 @@ async fn model_catalog_sources_survive_a_legacy_save() {
     let (base, server) = f.server().await;
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v0/management/request-retry",
         r#"{"value":2}"#,
     )
@@ -2488,7 +2521,7 @@ async fn a_v0_write_over_a_file_with_an_invalid_catalog_source_is_refused() {
     std::fs::write(f.dir.join("config.yaml"), &disk).unwrap();
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v0/management/request-retry",
         r#"{"value":2}"#,
     )
@@ -2539,7 +2572,7 @@ async fn latest_version_uses_configured_and_environment_proxies() {
             .await
             .unwrap()
         });
-        let client = wreq::Client::builder().no_proxy().build().unwrap();
+        let client = cliproxy_internal::net::Client::builder().no_proxy().build().unwrap();
         for _ in 0..2 {
             let response = client
                 .get(format!("{base}/v8/management/server/latest-version"))
@@ -2747,7 +2780,7 @@ async fn latest_version_keeps_tls_verification_through_proxy() {
         .await
         .unwrap()
     });
-    let response = wreq::Client::builder()
+    let response = cliproxy_internal::net::Client::builder()
         .no_proxy()
         .build()
         .unwrap()
@@ -2788,7 +2821,7 @@ async fn runtime_credential_disable_clears_its_cooldowns() {
         ..Selection::default()
     };
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for endpoint in ["status", "fields"] {
         let lease = f.rt.store().select(selection()).unwrap();
         assert_eq!(lease.credential.id, id);
@@ -2832,7 +2865,7 @@ async fn runtime_credential_delete_spares_same_named_file() {
     let sentinel = f.dir.join("auth").join(id);
     std::fs::write(&sentinel, "keep").unwrap();
     let (base, server) = f.server().await;
-    let r = wreq::Client::new()
+    let r = cliproxy_internal::net::Client::new()
         .delete(format!("{base}/v8/management/credentials?name={id}"))
         .bearer_auth("fake-management-only")
         .send()
@@ -2860,7 +2893,7 @@ async fn usage_queue_pops_records_in_order() {
     queue.enqueue(br#"{"model":"a","tokens":{"total_tokens":3}}"#.to_vec());
     queue.enqueue(b"not json".to_vec());
     queue.enqueue(br#"{"model":"c"}"#.to_vec());
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let pop = |q: &str| {
         client
             .get(format!("{base}/v8/management/observability/usage/queue{q}"))
@@ -2928,7 +2961,7 @@ async fn usage_live_observes_without_taking_records_from_the_queue() {
         .await
         .unwrap();
     });
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let get = |path: String, key: Option<&'static str>| {
         let mut r = client.get(format!("{base}/{path}"));
         if let Some(key) = key {
@@ -3123,7 +3156,7 @@ async fn api_call_head_does_not_negotiate_gzip() {
     let up = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let f = Fixture::new("apihead");
     let (base, server) = f.server().await;
-    let r: Value = wreq::Client::new()
+    let r: Value = cliproxy_internal::net::Client::new()
         .post(format!("{base}/v8/management/requests/api-call"))
         .bearer_auth("fake-management-only")
         .json(&json!({"method": "HEAD", "url": url}))
@@ -3237,7 +3270,7 @@ async fn serve_with(
 }
 
 async fn oauth_get(base: &str, path: &str) -> Value {
-    wreq::Client::new()
+    cliproxy_internal::net::Client::new()
         .get(format!("{base}/v8/management{path}"))
         .bearer_auth("fake-management-only")
         .send()
@@ -3490,7 +3523,7 @@ async fn claude_login_completes_from_a_posted_redirect_url() {
     let (base, _state, server) = login_server(&f, &fake).await;
     let started = oauth_get(&base, "/oauth/auth-url?provider=claude").await;
     let state = started["state"].as_str().unwrap().to_owned();
-    let r: Value = wreq::Client::new()
+    let r: Value = cliproxy_internal::net::Client::new()
         .post(format!("{base}/v8/management/oauth/callback"))
         .json(&json!({"provider": "claude",
             "redirect_url": format!("http://localhost:54545/callback?code=fake-code&state={state}")}))
@@ -3520,7 +3553,7 @@ async fn removed_oauth_maps_refuse_writes_and_keep_the_running_config_on_reload(
     let (base, server) = f.server().await;
     let before = f.file();
     let running = f.rt.config().document.clone();
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (field, entries) in [
         ("settings", json!([{"name":"model", "max-context-length":42}])),
         (
@@ -3565,7 +3598,7 @@ async fn removed_provider_operations_fail_and_codex_exchange_errors_hide_secrets
     let (base, _state, server) = login_server(&f, &fake).await;
     // Logins, imports and key lists of the removed providers answer 410 with migration
     // guidance (issue #49), on both API generations.
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (method, path) in [
         ("GET", "/v8/management/oauth/auth-url?provider=kimi&channel=ai"),
         ("GET", "/v8/management/oauth/auth-url?provider=antigravity"),
@@ -3644,7 +3677,7 @@ async fn removed_provider_operations_fail_and_codex_exchange_errors_hide_secrets
 async fn config_writes_render_json_values_as_block_yaml() {
     let f = Fixture::new("styles");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let send = |method, at: &str, body: &str| {
         client
             .request(method, format!("{base}/v8/management{at}"))
@@ -3658,16 +3691,22 @@ async fn config_writes_render_json_values_as_block_yaml() {
         )
     };
     let block = "api-keys:\n  claude:\n    - name: compat-N\n      base-url: https://api.example.com\n      headers:\n        User-Agent: $User-Agent\n      models:\n        - alias: coding\n          name: gpt-4o\n      keys:\n        - api-key: fake-compat-N\n";
-    let r = send(wreq::Method::PUT, "/config/api-keys/claude", &compat("1"))
-        .await
-        .unwrap();
+    let r = send(
+        cliproxy_internal::net::Method::PUT,
+        "/config/api-keys/claude",
+        &compat("1"),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status(), 200);
     assert!(f.file().ends_with(&block.replace('N', "1")), "{}", f.file());
     let patch = format!(
         r#"{{"api-keys":{{"claude":{}}},"server":{{"trusted-proxies":[]}}}}"#,
         compat("2")
     );
-    let r = send(wreq::Method::PATCH, "/config", &patch).await.unwrap();
+    let r = send(cliproxy_internal::net::Method::PATCH, "/config", &patch)
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
     let file = f.file();
     assert!(file.ends_with(&block.replace('N', "2")), "{file}");
@@ -3682,7 +3721,9 @@ async fn config_writes_render_json_values_as_block_yaml() {
         r#"{{"config-version":8,"management":{{"secret-key":"fake-management-only"}},"server":{{"port":8317}},"api-keys":{{"claude":{}}}}}"#,
         compat("3")
     );
-    let r = send(wreq::Method::PUT, "/config", &root).await.unwrap();
+    let r = send(cliproxy_internal::net::Method::PUT, "/config", &root)
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
     let file = f.file();
     assert!(file.contains(&block.replace('N', "3")), "{file}");
@@ -3709,7 +3750,7 @@ async fn config_shared_upstream_round_trip() {
     });
     let raw = f.file();
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let send = |method, at: &str, body: &str| {
         client
             .request(method, format!("{base}/v8/management/config/{at}"))
@@ -3717,7 +3758,7 @@ async fn config_shared_upstream_round_trip() {
             .body(body.to_owned())
             .send()
     };
-    let request = |method: wreq::Method, at: &'static str, body: &'static str, want: u16| {
+    let request = |method: cliproxy_internal::net::Method, at: &'static str, body: &'static str, want: u16| {
         let r = send(method.clone(), at, body);
         async move {
             let r = r.await.unwrap();
@@ -3727,19 +3768,31 @@ async fn config_shared_upstream_round_trip() {
             text
         }
     };
-    let got = request(wreq::Method::GET, "upstream/codex/stream-bootstrap-buffering", "", 200).await;
+    let got = request(
+        cliproxy_internal::net::Method::GET,
+        "upstream/codex/stream-bootstrap-buffering",
+        "",
+        200,
+    )
+    .await;
     assert_eq!(got.trim(), "true");
     assert_eq!(f.file(), raw, "GET rewrote the historical document");
     request(
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "upstream/codex/stream-bootstrap-buffering",
         "false",
         200,
     )
     .await;
-    request(wreq::Method::PUT, "oauth/auth-auto-refresh-workers", "3", 200).await;
     request(
-        wreq::Method::PATCH,
+        cliproxy_internal::net::Method::PUT,
+        "oauth/auth-auto-refresh-workers",
+        "3",
+        200,
+    )
+    .await;
+    request(
+        cliproxy_internal::net::Method::PATCH,
         "upstream/claude",
         r#"{"header-defaults":{"timezone":"Asia/Singapore","stabilize-device-profile":false}}"#,
         200,
@@ -3768,7 +3821,7 @@ async fn config_shared_upstream_round_trip() {
     // v8.0.35 (3be5fa44) accepts the historical path as an alias; an invalid value is
     // still refused.
     request(
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "oauth/providers/codex/stream-bootstrap-buffering",
         r#""invalid""#,
         422,
@@ -3779,8 +3832,12 @@ async fn config_shared_upstream_round_trip() {
         before,
         "a rejected historical-path write changed the document"
     );
-    request(wreq::Method::DELETE, "upstream/claude", "", 200).await;
-    assert!(!request(wreq::Method::GET, "upstream/claude", "", 404).await.is_empty());
+    request(cliproxy_internal::net::Method::DELETE, "upstream/claude", "", 200).await;
+    assert!(
+        !request(cliproxy_internal::net::Method::GET, "upstream/claude", "", 404)
+            .await
+            .is_empty()
+    );
     let loaded = Config::parse(&f.file()).unwrap();
     assert!(
         loaded.document.get("upstream").and_then(|u| u.get("claude")).is_none(),
@@ -3812,7 +3869,7 @@ async fn legacy_migration_with_shared_upstream_moves_keeps_other_comments() {
         });
         let raw = f.file();
         let (base, server) = f.server().await;
-        let client = wreq::Client::new();
+        let client = cliproxy_internal::net::Client::new();
         for (at, body) in [
             ("/v8/management/config/routing/retry/request-retry", "3"),
             ("/v0/management/debug", r#"{"value":true}"#),
@@ -3917,8 +3974,8 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         ..Default::default()
     };
     let (base, _management, server) = serve_with(&f, options).await;
-    let client = wreq::Client::new();
-    let send = |method: wreq::Method, path: String, body: String| {
+    let client = cliproxy_internal::net::Client::new();
+    let send = |method: cliproxy_internal::net::Method, path: String, body: String| {
         let request = client
             .request(method, format!("{base}{path}"))
             .bearer_auth("fake-management-only")
@@ -3931,10 +3988,16 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
             (status, text)
         }
     };
-    let bind = |body: &str| send(wreq::Method::POST, "/v8/management/oauth/siwc/bind".into(), body.into());
+    let bind = |body: &str| {
+        send(
+            cliproxy_internal::net::Method::POST,
+            "/v8/management/oauth/siwc/bind".into(),
+            body.into(),
+        )
+    };
     let callback = |body: Value| {
         send(
-            wreq::Method::POST,
+            cliproxy_internal::net::Method::POST,
             "/v8/management/oauth/callback".into(),
             body.to_string(),
         )
@@ -3977,7 +4040,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         assert_eq!((got, parsed(&text)), (status, want), "{body}");
     }
     let (status, _) = send(
-        wreq::Method::POST,
+        cliproxy_internal::net::Method::POST,
         "/v0/management/oauth/siwc/bind".into(),
         r#"{"name":"codex.json"}"#.into(),
     )
@@ -4027,7 +4090,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
 
     // Legacy sinks refuse the state and leave the binding pending.
     let (status, text) = send(
-        wreq::Method::POST,
+        cliproxy_internal::net::Method::POST,
         "/v0/management/oauth-callback".into(),
         json!({"provider": "codex", "state": sid, "code": "issued-code"}).to_string(),
     )
@@ -4079,7 +4142,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         );
     }
     let (status, _) = send(
-        wreq::Method::GET,
+        cliproxy_internal::net::Method::GET,
         format!("/v8/management/oauth/callback?state={sid}&code=c&client_id=a&client_id=b"),
         String::new(),
     )
@@ -4128,7 +4191,12 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
     assert_eq!(published.metadata["use_siwc"], true);
     assert_eq!(published.metadata["siwc"]["client_id"], "oaiapp_issued");
     // The v8 list summarizes it without a token; v0 is unchanged.
-    let (_, listed) = send(wreq::Method::GET, "/v8/management/credentials".into(), String::new()).await;
+    let (_, listed) = send(
+        cliproxy_internal::net::Method::GET,
+        "/v8/management/credentials".into(),
+        String::new(),
+    )
+    .await;
     for secret in ["siwc-at", "siwc-rt", "siwc-id", "oaiapp_issued"] {
         assert!(!listed.contains(secret), "{secret}");
     }
@@ -4153,7 +4221,12 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
     assert!((3300..=3420).contains(&left), "{left}");
     assert_eq!(entry(&listed, "no-refresh.json")["siwc_bind_supported"], false);
     assert!(entry(&listed, "claude.json").get("siwc_bound").is_none());
-    let (_, legacy) = send(wreq::Method::GET, "/v0/management/auth-files".into(), String::new()).await;
+    let (_, legacy) = send(
+        cliproxy_internal::net::Method::GET,
+        "/v0/management/auth-files".into(),
+        String::new(),
+    )
+    .await;
     assert!(entry(&parsed(&legacy), "codex.json").get("siwc_bound").is_none());
     // A second callback and a late cancel change nothing.
     let (status, text) = callback(json!({"redirect_url": redirect(&sid, "issued-code")})).await;
@@ -4165,7 +4238,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         )
     );
     let (_, text) = send(
-        wreq::Method::DELETE,
+        cliproxy_internal::net::Method::DELETE,
         format!("/v8/management/oauth/session?state={sid}"),
         String::new(),
     )
@@ -4180,7 +4253,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
     // A denied authorization and a failed exchange report fixed messages and save nothing.
     let sid = start().await;
     let (status, _) = send(
-        wreq::Method::GET,
+        cliproxy_internal::net::Method::GET,
         format!("/v8/management/oauth/callback?state={sid}&error=access_denied%3A+secret-data"),
         String::new(),
     )
@@ -4208,7 +4281,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         .await
         .unwrap();
     let (_, text) = send(
-        wreq::Method::DELETE,
+        cliproxy_internal::net::Method::DELETE,
         format!("/v8/management/oauth/session?state={sid}"),
         String::new(),
     )
@@ -4226,7 +4299,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
             "v8" => "/v8/management/credentials?name=codex.json",
             _ => "/v0/management/auth-files?name=codex.json",
         };
-        send(wreq::Method::POST, path.into(), bound_file())
+        send(cliproxy_internal::net::Method::POST, path.into(), bound_file())
     };
     let sid = start().await;
     assert_eq!(callback(json!({"redirect_url": redirect(&sid, "hang")})).await.0, 200);
@@ -4257,7 +4330,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         .unwrap();
     let other = original.replace(r#""account_id":"acct""#, r#""account_id":"other""#);
     let (status, _) = send(
-        wreq::Method::POST,
+        cliproxy_internal::net::Method::POST,
         "/v0/management/auth-files?name=codex.json".into(),
         other.clone(),
     )
@@ -4370,7 +4443,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         .await
         .unwrap();
     let (status, _) = send(
-        wreq::Method::DELETE,
+        cliproxy_internal::net::Method::DELETE,
         "/v8/management/credentials?name=codex.json".into(),
         String::new(),
     )
@@ -4382,7 +4455,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
     );
     assert!(!file.exists());
     let (status, _) = send(
-        wreq::Method::POST,
+        cliproxy_internal::net::Method::POST,
         "/v8/management/credentials?name=codex.json".into(),
         original.into(),
     )
@@ -4414,7 +4487,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         ("/v8/management/credentials?name=other.json", before.clone(), 200),
         ("/v0/management/auth-files?name=codex.json", before.clone(), 200),
     ] {
-        let (status, text) = send(wreq::Method::POST, path.into(), body).await;
+        let (status, text) = send(cliproxy_internal::net::Method::POST, path.into(), body).await;
         assert_eq!(status, want, "{path}: {text}");
         assert_eq!(
             oauth_get(&base, &format!("/oauth/status?state={sid}")).await,
@@ -4437,22 +4510,22 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
         }
         let (method, path, body) = match operation {
             "upload" => (
-                wreq::Method::POST,
+                cliproxy_internal::net::Method::POST,
                 "/v8/management/credentials?name=codex.json",
                 before.clone(),
             ),
             "delete" => (
-                wreq::Method::DELETE,
+                cliproxy_internal::net::Method::DELETE,
                 "/v8/management/credentials?name=codex.json",
                 String::new(),
             ),
             "delete-all" => (
-                wreq::Method::DELETE,
+                cliproxy_internal::net::Method::DELETE,
                 "/v8/management/credentials?all=true",
                 String::new(),
             ),
             _ => (
-                wreq::Method::DELETE,
+                cliproxy_internal::net::Method::DELETE,
                 "/v8/management/credentials",
                 r#"["codex.json","other.json"]"#.to_owned(),
             ),
@@ -4471,7 +4544,7 @@ async fn siwc_binding_preserves_credentials_and_invalidates_stale_exchanges() {
             "{operation}: registration resurrected"
         );
         let (status, _) = send(
-            wreq::Method::POST,
+            cliproxy_internal::net::Method::POST,
             "/v8/management/credentials?name=codex.json".into(),
             original.into(),
         )
@@ -4514,8 +4587,8 @@ fn private_config(raw: &str, auth: &std::path::Path, hash: &str, legacy: bool) -
 }
 
 /// One management request: its status and body.
-async fn call(base: &str, method: wreq::Method, path: &str, body: &str) -> (u16, String) {
-    let r = wreq::Client::new()
+async fn call(base: &str, method: cliproxy_internal::net::Method, path: &str, body: &str) -> (u16, String) {
+    let r = cliproxy_internal::net::Client::new()
         .request(method, format!("{base}{path}"))
         .bearer_auth("fake-management-only")
         .body(body.to_owned())
@@ -4640,59 +4713,73 @@ async fn config_v8_historical_field_paths() {
         let (base, server) = f.server().await;
         let at = |p: &str| format!("/v8/management/config/{p}");
         assert_eq!(
-            call(&base, wreq::Method::PUT, &at(current), value).await.0,
+            call(&base, cliproxy_internal::net::Method::PUT, &at(current), value)
+                .await
+                .0,
             200,
             "{current}"
         );
         assert_eq!(
-            call(&base, wreq::Method::GET, &at(historical), "").await,
+            call(&base, cliproxy_internal::net::Method::GET, &at(historical), "").await,
             (200, value.to_owned()),
             "{historical}"
         );
         assert_eq!(
-            call(&base, wreq::Method::PATCH, &at(historical), value).await.0,
+            call(&base, cliproxy_internal::net::Method::PATCH, &at(historical), value)
+                .await
+                .0,
             200,
             "{historical}"
         );
         assert_eq!(
-            call(&base, wreq::Method::PUT, &at(historical), "null").await.0,
+            call(&base, cliproxy_internal::net::Method::PUT, &at(historical), "null")
+                .await
+                .0,
             200,
             "{historical}"
         );
         // v8.0.35 saves the validated tree directly: an explicit null keeps through
         // either path.
         assert_eq!(
-            call(&base, wreq::Method::GET, &at(current), "").await,
+            call(&base, cliproxy_internal::net::Method::GET, &at(current), "").await,
             (200, "null".to_owned()),
             "{historical}"
         );
         assert_eq!(
-            call(&base, wreq::Method::PUT, &at(current), value).await.0,
+            call(&base, cliproxy_internal::net::Method::PUT, &at(current), value)
+                .await
+                .0,
             200,
             "{current}"
         );
         assert_eq!(
-            call(&base, wreq::Method::PUT, &at(current), "null").await.0,
+            call(&base, cliproxy_internal::net::Method::PUT, &at(current), "null")
+                .await
+                .0,
             200,
             "{current}"
         );
         assert_eq!(
-            call(&base, wreq::Method::GET, &at(current), "").await,
+            call(&base, cliproxy_internal::net::Method::GET, &at(current), "").await,
             (200, "null".to_owned()),
             "{current}"
         );
         assert_eq!(
-            call(&base, wreq::Method::DELETE, &at(historical), "").await.0,
+            call(&base, cliproxy_internal::net::Method::DELETE, &at(historical), "")
+                .await
+                .0,
             200,
             "{historical}"
         );
         assert_eq!(
-            call(&base, wreq::Method::GET, &at(current), "").await.0,
+            call(&base, cliproxy_internal::net::Method::GET, &at(current), "")
+                .await
+                .0,
             404,
             "{historical}"
         );
         assert_eq!(
-            call(&base, wreq::Method::GET, &at("server/port"), "").await,
+            call(&base, cliproxy_internal::net::Method::GET, &at("server/port"), "").await,
             (200, "8317".to_owned())
         );
         assert_canonical(&f.file());
@@ -4708,7 +4795,7 @@ async fn config_v8_historical_provider_subtrees() {
     let raw = "upstream: {codex: {response-steering: true, stream-bootstrap-buffering: true}, xai: {inject-x-search: true}}\noauth: {providers: {codex: {header-defaults: {beta-features: oauth-beta}}}}\nclient: {codex: {optimize-multi-agent-v2: true, enable-apply-patch: true}}\n";
     for (method, path, body, steering, buffering, optimize, agent) in [
         (
-            wreq::Method::PATCH,
+            cliproxy_internal::net::Method::PATCH,
             "oauth/providers/codex",
             r#"{"response-steering":false,"header-defaults":{"beta-features":"updated"}}"#,
             false,
@@ -4717,7 +4804,7 @@ async fn config_v8_historical_provider_subtrees() {
             "updated",
         ),
         (
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "oauth/providers/codex",
             r#"{"response-steering":true}"#,
             true,
@@ -4726,7 +4813,7 @@ async fn config_v8_historical_provider_subtrees() {
             "",
         ),
         (
-            wreq::Method::DELETE,
+            cliproxy_internal::net::Method::DELETE,
             "oauth/providers/codex",
             "",
             false,
@@ -4735,7 +4822,7 @@ async fn config_v8_historical_provider_subtrees() {
             "",
         ),
         (
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "upstream/codex",
             r#"{"response-steering":false}"#,
             false,
@@ -4751,7 +4838,7 @@ async fn config_v8_historical_provider_subtrees() {
         let (base, server) = f.server().await;
         let (status, view) = call(
             &base,
-            wreq::Method::GET,
+            cliproxy_internal::net::Method::GET,
             "/v8/management/config/oauth/providers/codex",
             "",
         )
@@ -4803,35 +4890,35 @@ async fn config_v8_historical_provider_subtrees() {
 async fn config_v8_historical_configuration_bodies() {
     for (method, route, body, steering, buffering) in [
         (
-            wreq::Method::PATCH,
+            cliproxy_internal::net::Method::PATCH,
             "config",
             r#"{"oauth":{"providers":{"codex":{"response-steering":false}}}}"#,
             false,
             true,
         ),
         (
-            wreq::Method::PATCH,
+            cliproxy_internal::net::Method::PATCH,
             "config",
             r#"{"oauth":{"providers":{"codex":{"response-steering":true}}},"upstream":{"codex":{"response-steering":false}}}"#,
             false,
             true,
         ),
         (
-            wreq::Method::PATCH,
+            cliproxy_internal::net::Method::PATCH,
             "config",
             r#"{"oauth":{"providers":{"codex":{"response-steering":true}}},"upstream":{"codex":{"response-steering":null}}}"#,
             false,
             true,
         ),
         (
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "config",
             r#"{"oauth":{"providers":{"codex":{"response-steering":true}}}}"#,
             true,
             false,
         ),
         (
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "config.yaml",
             "# Keep this comment\noauth: {providers: {codex: {response-steering: false}}}\n",
             false,
@@ -4848,7 +4935,7 @@ async fn config_v8_historical_configuration_bodies() {
         });
         let (base, server) = f.server().await;
         // Root writes replace the whole file, so the body carries its own access.
-        let body = if method == wreq::Method::PUT {
+        let body = if method == cliproxy_internal::net::Method::PUT {
             let auth = f.dir.join("auth");
             let hash = f.rt.config().management.secret_key.clone();
             if route == "config" {
@@ -4892,7 +4979,14 @@ async fn config_v8_historical_configuration_bodies() {
     let (base, server) = f.server().await;
     let body = r#"{"oauth":{"providers":{"claude":{"header-defaults":null}}}}"#;
     assert_eq!(
-        call(&base, wreq::Method::PATCH, "/v8/management/config", body).await.0,
+        call(
+            &base,
+            cliproxy_internal::net::Method::PATCH,
+            "/v8/management/config",
+            body
+        )
+        .await
+        .0,
         200
     );
     let d = Config::parse(&f.file()).unwrap().document;
@@ -4921,7 +5015,13 @@ async fn config_v8_historical_configuration_bodies() {
     });
     let (base, server) = f.server().await;
     let body = r#"{"upstream":null,"oauth":{"providers":{"xai":{"inject-x-search":true}}}}"#;
-    let (status, text) = call(&base, wreq::Method::PATCH, "/v8/management/config", body).await;
+    let (status, text) = call(
+        &base,
+        cliproxy_internal::net::Method::PATCH,
+        "/v8/management/config",
+        body,
+    )
+    .await;
     assert_eq!(status, 200, "{text}");
     let file = f.file();
     assert_canonical(&file);
@@ -4938,7 +5038,7 @@ async fn config_v8_historical_configuration_bodies() {
     );
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v8/management/config/oauth/providers/claude",
         r#""bad""#,
     )
@@ -4983,7 +5083,13 @@ async fn v0_config_yaml_saves_by_submitted_version() {
         let (base, server) = f.server().await;
         let hash = f.rt.config().management.secret_key.clone();
         let body = private_config(body, &f.dir.join("auth"), &hash, !v8);
-        let (status, text) = call(&base, wreq::Method::PUT, "/v0/management/config.yaml", &body).await;
+        let (status, text) = call(
+            &base,
+            cliproxy_internal::net::Method::PUT,
+            "/v0/management/config.yaml",
+            &body,
+        )
+        .await;
         assert_eq!(status, 200, "{body}: {text}");
         let file = f.file();
         if v8 {
@@ -5018,7 +5124,13 @@ async fn v8_yaml_upload_keeps_string_settings_written_as_numbers() {
         &hash,
         false,
     );
-    let (status, text) = call(&base, wreq::Method::PUT, "/v8/management/config.yaml", &body).await;
+    let (status, text) = call(
+        &base,
+        cliproxy_internal::net::Method::PUT,
+        "/v8/management/config.yaml",
+        &body,
+    )
+    .await;
     assert_eq!(status, 200, "{text}");
     let file = f.file();
     assert!(
@@ -5035,7 +5147,7 @@ async fn v8_yaml_upload_keeps_string_settings_written_as_numbers() {
         cfg.document["oauth"]["model-alias"]["codex"][0]["alias"].as_str(),
         Some("2001-12-14")
     );
-    let (_, view) = call(&base, wreq::Method::GET, "/v8/management/config", "").await;
+    let (_, view) = call(&base, cliproxy_internal::net::Method::GET, "/v8/management/config", "").await;
     let view: serde_json::Value = serde_json::from_str(&view).unwrap();
     assert_eq!(view["server"]["github-token"], serde_json::json!(31), "{view}");
     assert_eq!(
@@ -5060,14 +5172,20 @@ async fn json_numbers_in_string_settings_keep_their_text() {
     let (base, server) = f.server().await;
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v8/management/config/server/github-token",
         "1.50",
     )
     .await;
     assert_eq!(status, 200, "{text}");
     let body = r#"{"oauth":{"model-alias":{"codex":[{"name":1e3,"alias":"b"}]}}}"#;
-    let (status, text) = call(&base, wreq::Method::PATCH, "/v8/management/config", body).await;
+    let (status, text) = call(
+        &base,
+        cliproxy_internal::net::Method::PATCH,
+        "/v8/management/config",
+        body,
+    )
+    .await;
     assert_eq!(status, 200, "{text}");
     let file = f.file();
     let cfg = cliproxy_internal::config::Config::parse(&file).unwrap();
@@ -5079,7 +5197,13 @@ async fn json_numbers_in_string_settings_keep_their_text() {
     );
     // A JSON `<<` key is a merge for Go, which saves it plain; its number keeps the text.
     let body = r#"{"oauth":{"model-alias":{"codex":[{"<<":{"name":1.50},"alias":"b"}]}}}"#;
-    let (status, text) = call(&base, wreq::Method::PATCH, "/v8/management/config", body).await;
+    let (status, text) = call(
+        &base,
+        cliproxy_internal::net::Method::PATCH,
+        "/v8/management/config",
+        body,
+    )
+    .await;
     assert_eq!(status, 200, "{text}");
     let file = f.file();
     let cfg = cliproxy_internal::config::Config::parse(&file).unwrap();
@@ -5090,7 +5214,7 @@ async fn json_numbers_in_string_settings_keep_their_text() {
     );
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v8/management/config/server/github-token",
         "5",
     )
@@ -5101,7 +5225,7 @@ async fn json_numbers_in_string_settings_keep_their_text() {
     let big = "123456789012345678901234567890";
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v8/management/config/server/github-token",
         big,
     )
@@ -5116,7 +5240,7 @@ async fn json_numbers_in_string_settings_keep_their_text() {
     );
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v8/management/config/server/github-token",
         "5",
     )
@@ -5124,7 +5248,7 @@ async fn json_numbers_in_string_settings_keep_their_text() {
     assert_eq!(status, 200, "{text}");
     let (_, view) = call(
         &base,
-        wreq::Method::GET,
+        cliproxy_internal::net::Method::GET,
         "/v8/management/config/server/github-token",
         "",
     )
@@ -5145,7 +5269,7 @@ async fn v8_views_preserve_configured_numeric_values() {
     let (base, server) = f.server().await;
     let (status, view) = call(
         &base,
-        wreq::Method::GET,
+        cliproxy_internal::net::Method::GET,
         "/v8/management/config/requests/payload/override",
         "",
     )
@@ -5181,7 +5305,7 @@ async fn v0_writes_keep_binary_values() {
     let (base, server) = f.server().await;
     let (status, text) = call(
         &base,
-        wreq::Method::PUT,
+        cliproxy_internal::net::Method::PUT,
         "/v0/management/request-retry",
         r#"{"value":2}"#,
     )
@@ -5215,7 +5339,7 @@ async fn v0_setters_save_v8_files_in_the_latest_layout() {
         let (base, server) = f.server().await;
         let (status, text) = call(
             &base,
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "/v0/management/request-retry",
             r#"{"value":2}"#,
         )
@@ -5263,7 +5387,11 @@ async fn v0_setters_save_v8_files_in_the_latest_layout() {
         format!("management: {{secret-key: '{hash}'}}\n{raw}")
     });
     let (base, server) = f.server().await;
-    for (method, retry) in [(wreq::Method::PUT, 2), (wreq::Method::PATCH, 1), (wreq::Method::PUT, 0)] {
+    for (method, retry) in [
+        (cliproxy_internal::net::Method::PUT, 2),
+        (cliproxy_internal::net::Method::PATCH, 1),
+        (cliproxy_internal::net::Method::PUT, 0),
+    ] {
         let (status, body) = call(
             &base,
             method,
@@ -5301,7 +5429,10 @@ async fn v0_setters_save_v8_files_in_the_latest_layout() {
 /// historical or canonical path keep the field's and its section's comments.
 #[tokio::test]
 async fn config_v8_field_updates_keep_comments() {
-    for method in [wreq::Method::PUT, wreq::Method::PATCH] {
+    for method in [
+        cliproxy_internal::net::Method::PUT,
+        cliproxy_internal::net::Method::PATCH,
+    ] {
         for path in [
             "oauth/providers/codex/response-steering",
             "upstream/codex/response-steering",
@@ -5344,7 +5475,7 @@ async fn v0_setters_keep_a_legacy_layout() {
         let (base, server) = f.server().await;
         let (status, text) = call(
             &base,
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "/v0/management/request-retry",
             r#"{"value":2}"#,
         )
@@ -5384,7 +5515,13 @@ async fn v0_setters_keep_a_legacy_layout() {
     let (base, server) = f.server().await;
     for retry in [2, 1, 0] {
         let body = format!(r#"{{"value":{retry}}}"#);
-        let (status, text) = call(&base, wreq::Method::PUT, "/v0/management/request-retry", &body).await;
+        let (status, text) = call(
+            &base,
+            cliproxy_internal::net::Method::PUT,
+            "/v0/management/request-retry",
+            &body,
+        )
+        .await;
         assert_eq!(status, 200, "{text}");
         let file = f.file();
         for absent in ["config-version:", "upstream:", "client:"] {
@@ -5437,7 +5574,7 @@ async fn v0_legacy_saves_expand_merges_and_hash_the_key() {
     assert!(excluded(&f));
     let (status, text) = call(
         &base,
-        wreq::Method::DELETE,
+        cliproxy_internal::net::Method::DELETE,
         "/v0/management/oauth-excluded-models?provider=codex",
         "",
     )
@@ -5456,7 +5593,7 @@ async fn v0_legacy_saves_expand_merges_and_hash_the_key() {
     let (base, server) = f.server().await;
     let (status, text) = call(
         &base,
-        wreq::Method::PATCH,
+        cliproxy_internal::net::Method::PATCH,
         "/v0/management/quota-exceeded/switch-project",
         r#"{"value":false}"#,
     )
@@ -5480,19 +5617,19 @@ async fn v0_legacy_saves_expand_merges_and_hash_the_key() {
     for (name, method, route, body) in [
         (
             "set",
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "/v0/management/request-retry",
             r#"{"value":2}"#,
         ),
         (
             "delete",
-            wreq::Method::DELETE,
+            cliproxy_internal::net::Method::DELETE,
             "/v0/management/oauth-excluded-models?provider=codex",
             "",
         ),
         (
             "keep",
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "/v0/management/oauth-excluded-models",
             r#"{"codex":["blocked-model"]}"#,
         ),
@@ -5525,9 +5662,14 @@ async fn v0_legacy_saves_expand_merges_and_hash_the_key() {
         let live = f.rt.config().management.secret_key.clone();
         assert!(bcrypt::verify("fake-management-only", &live).unwrap(), "{name}: {live}");
         assert_eq!(
-            call(&base, wreq::Method::GET, "/v0/management/request-retry", "")
-                .await
-                .0,
+            call(
+                &base,
+                cliproxy_internal::net::Method::GET,
+                "/v0/management/request-retry",
+                ""
+            )
+            .await
+            .0,
             200,
             "{name}"
         );
@@ -5555,14 +5697,15 @@ async fn siwc_only_codex_credentials_refresh_by_name_and_in_bulk() {
     let token_url = format!("http://{}/api/accounts/oauth/token", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let oauth = cliproxy_internal::providers::codex_oauth::CodexOAuth::with_endpoints(
-        wreq::Client::new(),
+        cliproxy_internal::net::Client::new(),
         "http://127.0.0.1:1",
         "",
         "",
     )
     .with_siwc_token_url(&token_url)
     .with_retry_delay(std::time::Duration::from_millis(1));
-    let codex = cliproxy_internal::providers::codex::CodexExecutor::with_client(wreq::Client::new(), oauth);
+    let codex =
+        cliproxy_internal::providers::codex::CodexExecutor::with_client(cliproxy_internal::net::Client::new(), oauth);
     let f = Fixture::from_yaml_with(
         "siwc-refresh",
         |auth, hash| {
@@ -5585,7 +5728,7 @@ async fn siwc_only_codex_credentials_refresh_by_name_and_in_bulk() {
     );
     let (base, server) = f.server().await;
     let refresh = |body: &'static str| {
-        let request = wreq::Client::new()
+        let request = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v8/management/credentials/refresh"))
             .bearer_auth("fake-management-only")
             .header("content-type", "application/json")
@@ -5677,7 +5820,7 @@ async fn siwc_only_codex_credentials_refresh_by_name_and_in_bulk() {
                 .find(|c| c.id.ends_with(name))
                 .unwrap();
         assert_eq!(loaded.metadata["siwc"]["expires_at"], saved["siwc"]["expires_at"]);
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!("{base}/v8/management/credentials/siwc/status?name={name}"))
             .bearer_auth("fake-management-only")
             .send()
@@ -5713,7 +5856,7 @@ async fn retired_quota_probe_refuses_load_upload_and_field_edits() {
     let auth = f.dir.join("auth");
     let unchanged = std::fs::read(auth.join("active.json")).unwrap();
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for value in [json!({"kind":"fake"}), Value::Null, json!(false)] {
         let response = client
             .post(format!("{base}/v8/management/credentials?name=uploaded.json"))
@@ -5755,22 +5898,40 @@ async fn retired_quota_probe_refuses_load_upload_and_field_edits() {
 async fn retired_plugin_routes_answer_gone_behind_the_guard() {
     let f = Fixture::new("plugins-removed");
     let (base, server) = f.server().await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (method, path) in [
-        (wreq::Method::GET, "/v8/management/plugins"),
-        (wreq::Method::DELETE, "/v8/management/plugins/acme"),
-        (wreq::Method::GET, "/v8/management/plugins/store"),
-        (wreq::Method::POST, "/v8/management/plugins/store/acme/install"),
-        (wreq::Method::POST, "/v8/management/plugins/acme/quota"),
-        (wreq::Method::GET, "/v0/management/plugins"),
-        (wreq::Method::PATCH, "/v0/management/plugins/acme/enabled"),
-        (wreq::Method::PUT, "/v0/management/plugins/acme/config"),
-        (wreq::Method::POST, "/v0/management/plugins/acme/quota/reset"),
-        (wreq::Method::GET, "/v0/management/plugin-store"),
-        (wreq::Method::POST, "/v0/management/plugin-store/acme/install"),
-        (wreq::Method::GET, "/v0/management/quota/providers"),
-        (wreq::Method::POST, "/v0/management/quota/fetch"),
-        (wreq::Method::POST, "/v0/management/quota/reset"),
+        (cliproxy_internal::net::Method::GET, "/v8/management/plugins"),
+        (cliproxy_internal::net::Method::DELETE, "/v8/management/plugins/acme"),
+        (cliproxy_internal::net::Method::GET, "/v8/management/plugins/store"),
+        (
+            cliproxy_internal::net::Method::POST,
+            "/v8/management/plugins/store/acme/install",
+        ),
+        (
+            cliproxy_internal::net::Method::POST,
+            "/v8/management/plugins/acme/quota",
+        ),
+        (cliproxy_internal::net::Method::GET, "/v0/management/plugins"),
+        (
+            cliproxy_internal::net::Method::PATCH,
+            "/v0/management/plugins/acme/enabled",
+        ),
+        (
+            cliproxy_internal::net::Method::PUT,
+            "/v0/management/plugins/acme/config",
+        ),
+        (
+            cliproxy_internal::net::Method::POST,
+            "/v0/management/plugins/acme/quota/reset",
+        ),
+        (cliproxy_internal::net::Method::GET, "/v0/management/plugin-store"),
+        (
+            cliproxy_internal::net::Method::POST,
+            "/v0/management/plugin-store/acme/install",
+        ),
+        (cliproxy_internal::net::Method::GET, "/v0/management/quota/providers"),
+        (cliproxy_internal::net::Method::POST, "/v0/management/quota/fetch"),
+        (cliproxy_internal::net::Method::POST, "/v0/management/quota/reset"),
     ] {
         let anonymous = client
             .request(method.clone(), format!("{base}{path}"))
@@ -5831,17 +5992,17 @@ async fn management_writes_refuse_a_plugins_section() {
     let before = f.file();
     for (method, path, body) in [
         (
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "/v8/management/config/plugins",
             r#"{"enabled":false}"#,
         ),
         (
-            wreq::Method::PATCH,
+            cliproxy_internal::net::Method::PATCH,
             "/v8/management/config",
             r#"{"plugins":{"enabled":true,"dir":"plugins"}}"#,
         ),
         (
-            wreq::Method::PUT,
+            cliproxy_internal::net::Method::PUT,
             "/v8/management/config.yaml",
             "config-version: 8\nplugins:\n  enabled: false\n",
         ),
@@ -5865,19 +6026,31 @@ async fn management_writes_refuse_a_plugins_section() {
 async fn v0_oauth_status_and_session_routes_answer_without_plugins() {
     let f = Fixture::new("v0-oauth-routes");
     let (base, server) = f.server().await;
-    let (status, body) = call(&base, wreq::Method::GET, "/v0/management/get-auth-status", "").await;
+    let (status, body) = call(
+        &base,
+        cliproxy_internal::net::Method::GET,
+        "/v0/management/get-auth-status",
+        "",
+    )
+    .await;
     assert_eq!((status, body.contains(r#""status":"ok""#)), (200, true), "{body}");
     let state = "a".repeat(64);
     let (status, body) = call(
         &base,
-        wreq::Method::GET,
+        cliproxy_internal::net::Method::GET,
         &format!("/v0/management/get-auth-status?state={state}"),
         "",
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("unknown or expired state"), "{body}");
-    let (status, body) = call(&base, wreq::Method::DELETE, "/v0/management/oauth-session", "").await;
+    let (status, body) = call(
+        &base,
+        cliproxy_internal::net::Method::DELETE,
+        "/v0/management/oauth-session",
+        "",
+    )
+    .await;
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("missing state"), "{body}");
     server.abort();
@@ -5919,7 +6092,7 @@ fn read_json(path: &std::path::Path) -> Value {
 async fn finish_login(f: &Fixture, base: &str, provider: &str, state: &str) {
     match provider {
         "claude" => {
-            let r: Value = wreq::Client::new()
+            let r: Value = cliproxy_internal::net::Client::new()
                 .post(format!("{base}/v8/management/oauth/callback"))
                 .json(&json!({"provider": "claude",
                     "redirect_url": format!("http://localhost:54545/callback?code=fake-code&state={state}")}))
@@ -6090,7 +6263,7 @@ async fn targeted_relogin_rejects_bad_targets_and_saves_nothing_when_cancelled()
     let get = |path: String| {
         let base = base.clone();
         async move {
-            let r = wreq::Client::new()
+            let r = cliproxy_internal::net::Client::new()
                 .get(format!("{base}/v8/management{path}"))
                 .bearer_auth("fake-management-only")
                 .send()
@@ -6127,7 +6300,7 @@ async fn targeted_relogin_rejects_bad_targets_and_saves_nothing_when_cancelled()
     }
     let started = oauth_get(&base, "/oauth/auth-url?name=work-claude.json").await;
     let state = started["state"].as_str().unwrap().to_owned();
-    let cancelled: Value = wreq::Client::new()
+    let cancelled: Value = cliproxy_internal::net::Client::new()
         .delete(format!("{base}/v8/management/oauth/session?state={state}"))
         .bearer_auth("fake-management-only")
         .send()
@@ -6137,7 +6310,7 @@ async fn targeted_relogin_rejects_bad_targets_and_saves_nothing_when_cancelled()
         .await
         .unwrap();
     assert_eq!(cancelled["status"], "ok", "{cancelled}");
-    let r = wreq::Client::new()
+    let r = cliproxy_internal::net::Client::new()
         .post(format!("{base}/v8/management/oauth/callback"))
         .json(&json!({"provider": "claude",
             "redirect_url": format!("http://localhost:54545/callback?code=fake-code&state={state}")}))

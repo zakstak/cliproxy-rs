@@ -99,7 +99,7 @@ async fn routed_images_never_select_a_free_codex_credential() {
         executors,
     ));
     let proxy = serve(cliproxy_internal::gateway::router(rt)).await;
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{proxy}/v1/images/generations"))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")

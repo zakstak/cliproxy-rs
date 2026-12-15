@@ -152,8 +152,8 @@ impl Fixture {
         }
     }
 
-    async fn request(&self, stream: bool) -> wreq::Response {
-        let client = wreq::Client::new();
+    async fn request(&self, stream: bool) -> cliproxy_internal::net::Response {
+        let client = cliproxy_internal::net::Client::new();
         let request = client
             .post(format!("{}/v1/messages", self.url))
             .body(format!("{{\"model\":\"claude-sonnet-5\",\"stream\":{stream}}}"))
@@ -430,7 +430,7 @@ async fn stopped_bootstrap_failure_skips_bootstrap_retries() {
             },
         ));
         let (url, proxy) = serve(router(rt)).await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{url}/v1/responses"))
             .body(r#"{"model":"gpt-5.5","stream":true,"input":"hi"}"#)
             .send()
@@ -557,7 +557,7 @@ async fn context_window_failure_reaches_the_client_as_its_own_code() {
             r#"{"model":"gpt-5.5","stream":true,"messages":[{"role":"user","content":"huge"}]}"#
         };
         let sent_sse = sse_copy.clone();
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{url}{path}"))
             .header("user-agent", ua)
             .header("content-type", "application/json")

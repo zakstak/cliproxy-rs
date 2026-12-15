@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::net::ws::message as up;
 use crate::providers::codex_live::{self as live, DialError, LiveSocket, LiveTarget, Sideband};
 use axum::Extension;
 use axum::extract::rejection::PathRejection;
@@ -19,7 +20,6 @@ use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use wreq::ws::message as up;
 
 use super::calls::{Claim, ClaimGuard};
 use super::http::{HANDSHAKE_HEADERS, copy_headers, header_text};
@@ -610,7 +610,7 @@ fn close_details(end: End) -> (u16, String) {
 }
 
 /// `relayWebsockets`.
-async fn relay(downstream: WebSocket, upstream: wreq::ws::WebSocket) {
+async fn relay(downstream: WebSocket, upstream: crate::net::ws::WebSocket) {
     let (mut down_tx, mut down_rx) = downstream.split();
     let (mut up_tx, mut up_rx) = upstream.split();
     let end = {
@@ -644,7 +644,7 @@ async fn relay(downstream: WebSocket, upstream: wreq::ws::WebSocket) {
                 let message = match message {
                     up::Message::Text(text) => ws::Message::Text(text.as_str().into()),
                     up::Message::Binary(data) => ws::Message::Binary(data),
-                    up::Message::Ping(_) | up::Message::Pong(_) => continue,
+                    up::Message::Ping(_) | up::Message::Pong(_) | up::Message::Frame(_) => continue,
                     up::Message::Close(frame) => {
                         return End::Closed(frame.map(|f| (u16::from(f.code), f.reason.as_str().to_owned())));
                     }

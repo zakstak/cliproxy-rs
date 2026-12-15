@@ -73,7 +73,7 @@ async fn upstream_loss_while_the_client_stalls_releases_the_session() {
     .await;
 
     let key = "stalled-client-session";
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .header("session_id", key)
         .send()
@@ -84,7 +84,10 @@ async fn upstream_loss_while_the_client_stalls_releases_the_session() {
         .unwrap();
     let create =
         r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":"hi"}]}"#;
-    socket.send(wreq::ws::message::Message::text(create)).await.unwrap();
+    socket
+        .send(crate::net::ws::message::Message::text(create))
+        .await
+        .unwrap();
 
     let started = Instant::now();
     let mut seen = false;
@@ -157,7 +160,7 @@ async fn steering_reader_cancels_the_turn_when_the_client_leaves() {
     ))))
     .await;
 
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -167,13 +170,16 @@ async fn steering_reader_cancels_the_turn_when_the_client_leaves() {
         .unwrap();
     let create =
         r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":"hi"}]}"#;
-    socket.send(wreq::ws::message::Message::text(create)).await.unwrap();
+    socket
+        .send(crate::net::ws::message::Message::text(create))
+        .await
+        .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(10), socket.next())
         .await
         .expect("the turn streams")
         .expect("a frame")
         .unwrap();
-    let wreq::ws::message::Message::Text(first) = first else {
+    let crate::net::ws::message::Message::Text(first) = first else {
         panic!("text frame: {first:?}");
     };
     assert!(first.contains("response.created"), "{first}");
@@ -200,8 +206,8 @@ async fn steering_reader_cancels_the_turn_when_the_client_leaves() {
 /// capture of each turn under the upgrade request's log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_log_records_the_websocket_timeline_and_each_turn() {
+    use crate::net::ws::message::{CloseFrame as WsClose, Message as WsMessage};
     use futures_util::StreamExt;
-    use wreq::ws::message::{CloseFrame as WsClose, Message as WsMessage};
     const CREATED: &str = r#"{"type":"response.created","response":{"id":"r1","output":[]}}"#;
     const COMPLETED: &str = r#"{"type":"response.completed","response":{"id":"r1","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#;
     let upstream = serve(axum::Router::new().fallback(|| async {
@@ -237,7 +243,7 @@ async fn request_log_records_the_websocket_timeline_and_each_turn() {
     );
     let proxy = serve(crate::gateway::request_logging::router(&management, router(rt))).await;
 
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -364,7 +370,7 @@ async fn a_client_close_cancels_a_stalled_steering_turn() {
         executors,
     ))))
     .await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -374,20 +380,25 @@ async fn a_client_close_cancels_a_stalled_steering_turn() {
         .unwrap();
     let create =
         r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":"hi"}]}"#;
-    socket.send(wreq::ws::message::Message::text(create)).await.unwrap();
+    socket
+        .send(crate::net::ws::message::Message::text(create))
+        .await
+        .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(10), socket.next())
         .await
         .expect("the turn streams")
         .expect("a frame")
         .unwrap();
-    assert!(matches!(first, wreq::ws::message::Message::Text(_)), "{first:?}");
+    assert!(matches!(first, crate::net::ws::message::Message::Text(_)), "{first:?}");
     // The client stops reading; the server's writes stall behind the full buffers.
     tokio::time::sleep(Duration::from_millis(500)).await;
     socket
-        .send(wreq::ws::message::Message::Close(Some(wreq::ws::message::CloseFrame {
-            code: 1000.into(),
-            reason: "bye".into(),
-        })))
+        .send(crate::net::ws::message::Message::Close(Some(
+            crate::net::ws::message::CloseFrame {
+                code: 1000.into(),
+                reason: "bye".into(),
+            },
+        )))
         .await
         .unwrap();
     let started = Instant::now();
@@ -471,7 +482,7 @@ async fn the_socket_closes_before_the_request_log_is_delivered() {
         },
     );
     let proxy = serve(crate::gateway::request_logging::router(&management, router(rt))).await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -480,7 +491,7 @@ async fn the_socket_closes_before_the_request_log_is_delivered() {
         .await
         .unwrap();
     socket
-        .send(wreq::ws::message::Message::text(
+        .send(crate::net::ws::message::Message::text(
             r#"{"type":"response.create","model":"gpt-fixture","input":[]}"#,
         ))
         .await
@@ -489,7 +500,7 @@ async fn the_socket_closes_before_the_request_log_is_delivered() {
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match socket.next().await {
-                Some(Ok(wreq::ws::message::Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(crate::net::ws::message::Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             }
         }
@@ -537,7 +548,7 @@ async fn logged_failure(status: u16, body: &'static str) -> (Vec<String>, String
         },
     );
     let proxy = serve(crate::gateway::request_logging::router(&management, router(rt))).await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -546,7 +557,7 @@ async fn logged_failure(status: u16, body: &'static str) -> (Vec<String>, String
         .await
         .unwrap();
     socket
-        .send(wreq::ws::message::Message::text(
+        .send(crate::net::ws::message::Message::text(
             r#"{"type":"response.create","model":"gpt-fixture","input":[]}"#,
         ))
         .await
@@ -554,8 +565,8 @@ async fn logged_failure(status: u16, body: &'static str) -> (Vec<String>, String
     let mut frames = Vec::new();
     while let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(10), socket.next()).await {
         match message {
-            wreq::ws::message::Message::Text(text) => frames.push(text.as_str().to_owned()),
-            wreq::ws::message::Message::Close(_) => break,
+            crate::net::ws::message::Message::Text(text) => frames.push(text.as_str().to_owned()),
+            crate::net::ws::message::Message::Close(_) => break,
             _ => {}
         }
     }
@@ -633,8 +644,8 @@ async fn request_log_records_terminal_error_delivery_and_disconnects() {
 /// error event is not a response part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_diagnostics_are_sanitized() {
+    use crate::net::ws::message::{CloseFrame as WsClose, Message as WsMessage};
     use futures_util::StreamExt;
-    use wreq::ws::message::{CloseFrame as WsClose, Message as WsMessage};
     const CREATED: &str = r#"{"type":"response.created","response":{"id":"r-http","output":[]}}"#;
     // Releases the bootstrap buffer, which holds `response.created`. Event lines close
     // each frame, as Codex sends them.
@@ -678,7 +689,7 @@ async fn interrupt_diagnostics_are_sanitized() {
         },
     );
     let proxy = serve(crate::gateway::request_logging::router(&management, router(rt))).await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -773,10 +784,10 @@ async fn interrupt_diagnostics_are_sanitized() {
     }
 }
 
-async fn read_text(socket: &mut wreq::ws::WebSocket) -> String {
+async fn read_text(socket: &mut crate::net::ws::WebSocket) -> String {
     use futures_util::StreamExt;
     match tokio::time::timeout(Duration::from_secs(10), socket.next()).await {
-        Ok(Some(Ok(wreq::ws::message::Message::Text(text)))) => text.as_str().to_owned(),
+        Ok(Some(Ok(crate::net::ws::message::Message::Text(text)))) => text.as_str().to_owned(),
         other => panic!("no text frame: {other:?}"),
     }
 }
@@ -788,8 +799,8 @@ async fn read_text(socket: &mut wreq::ws::WebSocket) -> String {
 /// the model's registered output limit since a881c036 and 0d18d3b3 (#75).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uninterrupted_claude_turns_send_masters_bytes() {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
-    use wreq::ws::message::Message as WsMessage;
     const FIRST: &str = r#"{"model":"claude-opus-5-5","max_tokens":128000,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"metadata":{"user_id":"2b35ba29f7cec38e9220a584fafaa8f9eb2a8d01350e9d1c3653ae728471c5bb"},"stream":true,"system":[{"type":"text","text":"be brief","cache_control":{"type":"ephemeral"}}]}"#;
     const SECOND: &str = r#"{"model":"claude-opus-5-5","max_tokens":128000,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":[{"type":"text","text":"again","cache_control":{"type":"ephemeral"}}]}],"metadata":{"user_id":"2b35ba29f7cec38e9220a584fafaa8f9eb2a8d01350e9d1c3653ae728471c5bb"},"stream":true,"system":[{"type":"text","text":"be brief","cache_control":{"type":"ephemeral"}}]}"#;
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -832,7 +843,7 @@ async fn uninterrupted_claude_turns_send_masters_bytes() {
     };
     let rt = Arc::new(crate::gateway::testing::runtime(cfg, credentials, executors));
     let proxy = serve(router(rt)).await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -903,7 +914,7 @@ impl crate::gateway::remote::RemoteDispatch for HomeGrant {
 /// execution session, not in the store, and still passes the interrupt's account check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_accepts_the_sessions_home_credential() {
-    use wreq::ws::message::Message as WsMessage;
+    use crate::net::ws::message::Message as WsMessage;
     const INTERRUPT: &str =
         r#"{"type":"response.interrupt","response_id":"r1","mode":"discard_partial_items","extension":"keep"}"#;
     let frames: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -962,7 +973,7 @@ async fn interrupt_accepts_the_sessions_home_credential() {
     }
     rt.set_remote_dispatch(Some(Arc::new(HomeGrant(home))));
     let proxy = serve(router(rt.clone())).await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -1027,8 +1038,8 @@ async fn written_log(dir: &std::path::Path) -> String {
 /// `failure` (after `shown`, events the client sees first). The client frames of that
 /// turn, the close as `close <code> <reason>` last.
 async fn pinned_continuation_failure(shown: &'static [&'static str], failure: &'static str) -> Vec<String> {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
-    use wreq::ws::message::Message as WsMessage;
     const FIRST: [&str; 2] = [
         r#"{"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}"#,
         r#"{"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#,
@@ -1073,7 +1084,7 @@ async fn pinned_continuation_failure(shown: &'static [&'static str], failure: &'
         executors,
     ))))
     .await;
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await
@@ -1081,7 +1092,7 @@ async fn pinned_continuation_failure(shown: &'static [&'static str], failure: &'
         .into_websocket()
         .await
         .unwrap();
-    let read = async |socket: &mut wreq::ws::WebSocket| {
+    let read = async |socket: &mut crate::net::ws::WebSocket| {
         let mut frames = Vec::new();
         loop {
             match tokio::time::timeout(Duration::from_secs(10), socket.next())
@@ -1162,8 +1173,8 @@ async fn pinned_continuation_later_quota_failure_asks_for_replay() {
 /// that reports the lost socket, so nothing can cancel the turn in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upstream_error_that_loses_the_socket_still_cools_the_credential() {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
-    use wreq::ws::message::Message as WsMessage;
     const CREATED: &str = r#"{"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}"#;
     const DELTA: &str = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hello"}"#;
     for failure in [
@@ -1199,7 +1210,7 @@ async fn an_upstream_error_that_loses_the_socket_still_cools_the_credential() {
         };
         let rt = Arc::new(crate::gateway::testing::runtime(cfg, credentials, executors));
         let proxy = serve(router(rt.clone())).await;
-        let mut socket = wreq::Client::new()
+        let mut socket = crate::net::Client::new()
             .websocket(format!("ws://{proxy}/v1/responses"))
             .send()
             .await
@@ -1245,8 +1256,8 @@ async fn removing_a_credential_closes_only_its_upstream_sockets() {
 }
 
 async fn removal_closes_only_its_sockets(section: &str) {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
-    use wreq::ws::message::Message as WsMessage;
     type Log = Arc<std::sync::Mutex<Vec<String>>>;
     let (dials, ended): (Log, Log) = Default::default();
     let upstream = {
@@ -1314,7 +1325,7 @@ async fn removal_closes_only_its_sockets(section: &str) {
     let rt = Arc::new(crate::gateway::testing::runtime(cfg, credentials, executors));
     let proxy = serve(router(rt.clone())).await;
     let connect = || async {
-        wreq::Client::new()
+        crate::net::Client::new()
             .websocket(format!("ws://{proxy}/v1/responses"))
             .send()
             .await
@@ -1323,7 +1334,7 @@ async fn removal_closes_only_its_sockets(section: &str) {
             .await
             .unwrap()
     };
-    async fn turn(socket: &mut wreq::ws::WebSocket, key: &str, previous: &str) {
+    async fn turn(socket: &mut crate::net::ws::WebSocket, key: &str, previous: &str) {
         let create = format!(
             r#"{{"type":"response.create","model":"gpt-{key}","previous_response_id":"{previous}","input":[{{"type":"message","role":"user","content":"hi"}}]}}"#
         );
@@ -1396,8 +1407,8 @@ async fn handshake_run(
     turns: usize,
     user_agent: Option<&'static str>,
 ) -> HandshakeRun {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
-    use wreq::ws::message::Message as WsMessage;
     type Log = Arc<std::sync::Mutex<Vec<String>>>;
     let dials: Arc<std::sync::Mutex<Vec<Option<String>>>> = Default::default();
     let models: Log = Default::default();
@@ -1459,7 +1470,7 @@ async fn handshake_run(
         executors,
     ))))
     .await;
-    let mut request = wreq::Client::new().websocket(format!("ws://{proxy}/v1/responses"));
+    let mut request = crate::net::Client::new().websocket(format!("ws://{proxy}/v1/responses"));
     if let Some(turn_state) = client_turn_state {
         request = request.header("x-codex-turn-state", turn_state);
     }
@@ -1674,9 +1685,9 @@ async fn handshake_metadata_precedes_a_preserved_context_window_failure() {
 /// saw, so its turn state never travels. With and without response steering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_over_turn_reports_only_the_serving_sockets_handshake() {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wreq::ws::message::Message as WsMessage;
     /// Retryable before anything was delivered: the attempt fails over.
     const UNAVAILABLE: &str =
         r#"{"type":"error","status":503,"error":{"type":"server_error","message":"try another"}}"#;
@@ -1744,7 +1755,7 @@ async fn a_failed_over_turn_reports_only_the_serving_sockets_handshake() {
             executors,
         ))))
         .await;
-        let mut socket = wreq::Client::new()
+        let mut socket = crate::net::Client::new()
             .websocket(format!("ws://{proxy}/v1/responses"))
             .send()
             .await
@@ -1855,9 +1866,9 @@ async fn the_omission_rule_compares_models_by_ascii_case_only() {
 /// With and without response steering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_attempt_never_donates_its_model_to_later_requests() {
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wreq::ws::message::Message as WsMessage;
     const UNAVAILABLE: &str =
         r#"{"type":"error","status":503,"error":{"type":"server_error","message":"try another"}}"#;
     type Log = Arc<std::sync::Mutex<Vec<(usize, String)>>>;
@@ -1940,7 +1951,7 @@ async fn a_failed_attempt_never_donates_its_model_to_later_requests() {
             executors,
         ))))
         .await;
-        let mut socket = wreq::Client::new()
+        let mut socket = crate::net::Client::new()
             .websocket(format!("ws://{proxy}/v1/responses"))
             .header("authorization", "Bearer client-key-SECRET")
             .send()
@@ -2013,8 +2024,8 @@ async fn a_failed_attempt_never_donates_its_model_to_later_requests() {
 mod committed_context_failure {
     use super::*;
     use crate::gateway::websocket::gate;
+    use crate::net::ws::message::Message as WsMessage;
     use futures_util::StreamExt;
-    use wreq::ws::message::Message as WsMessage;
 
     const CODEX_UA: &str = "codex_cli_rs/0.200.0 (Linux; x86_64) xterm";
 
@@ -2133,7 +2144,7 @@ mod committed_context_failure {
         };
         let rt = Arc::new(crate::gateway::testing::runtime(cfg, credentials, executors));
         let proxy = serve(router(rt.clone())).await;
-        let mut socket = wreq::Client::new()
+        let mut socket = crate::net::Client::new()
             .websocket(format!("ws://{proxy}/v1/responses"))
             .header("user-agent", CODEX_UA)
             .send()
@@ -2331,7 +2342,7 @@ async fn a_keyless_connection_follows_the_open_access_setting() {
 /// socket pool and response-ID state for its session are still released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_connection_releases_its_xai_session_state() {
-    use wreq::ws::message::Message as WsMessage;
+    use crate::net::ws::message::Message as WsMessage;
     // The upstream takes the turn's frame and never answers, so the turn stays open.
     let (received_tx, received) = tokio::sync::mpsc::unbounded_channel::<()>();
     let upstream = serve(axum::Router::new().fallback(move |ws: WebSocketUpgrade| {
@@ -2387,7 +2398,7 @@ async fn a_cancelled_connection_releases_its_xai_session_state() {
         }))
         .await
     };
-    let mut socket = wreq::Client::new()
+    let mut socket = crate::net::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
         .send()
         .await

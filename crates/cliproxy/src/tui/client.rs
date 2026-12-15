@@ -40,7 +40,7 @@ pub fn marshal_map(pairs: Vec<(&str, Value)>) -> String {
 pub struct Client {
     base_url: String,
     secret: Mutex<String>,
-    http: wreq::Client,
+    http: cliproxy_internal::net::Client,
 }
 
 impl Client {
@@ -68,7 +68,12 @@ impl Client {
     /// password in the URL shown as `***`.
     // ponytail: the transport cause is the OS error text ("Connection refused (os error
     // 111)") where Go prints its dialer's ("dial tcp ...: connect: connection refused").
-    async fn request(&self, method: wreq::Method, path: &str, body: Option<String>) -> Result<(u16, Vec<u8>), String> {
+    async fn request(
+        &self,
+        method: cliproxy_internal::net::Method,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<(u16, Vec<u8>), String> {
         let url = format!("{}{path}", self.base_url);
         let mut op = method.as_str().go_lower();
         op[..1].make_ascii_uppercase();
@@ -88,17 +93,14 @@ impl Client {
             let (mut with_auth, mut referer) = (!secret.is_empty(), None::<String>);
             let mut sent = 0;
             let res = loop {
-                // wreq turns URL userinfo into Basic auth; Go does so only when no
+                // The client turns URL userinfo into Basic auth; Go does so only when no
                 // Authorization header is set, so the Bearer key replaces it.
                 let mut target = current.clone();
                 if with_auth {
                     let _ = target.set_username("");
                     let _ = target.set_password(None);
                 }
-                let mut req = self
-                    .http
-                    .request(method.clone(), target.as_str())
-                    .redirect(wreq::redirect::Policy::none());
+                let mut req = self.http.request(method.clone(), target.as_str());
                 if with_auth {
                     req = req.header("Authorization", format!("Bearer {secret}"));
                 }
@@ -148,8 +150,8 @@ impl Client {
                 }
                 if status <= 303 {
                     body = None;
-                    if method != wreq::Method::GET && method != wreq::Method::HEAD {
-                        method = wreq::Method::GET;
+                    if method != cliproxy_internal::net::Method::GET && method != cliproxy_internal::net::Method::HEAD {
+                        method = cliproxy_internal::net::Method::GET;
                     }
                 }
                 if with_auth && !same_site(&initial, &next) {
@@ -187,7 +189,12 @@ impl Client {
     }
 
     /// Go `get`/`put`/`patch`: a status of 400 or more is `HTTP <code>: <body>`.
-    async fn checked(&self, method: wreq::Method, path: &str, body: Option<String>) -> Result<Vec<u8>, String> {
+    async fn checked(
+        &self,
+        method: cliproxy_internal::net::Method,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<Vec<u8>, String> {
         let (code, data) = self.request(method, path, body).await?;
         if code >= 400 {
             let text = String::from_utf8_lossy(cliproxy_internal::text::trim_space(&data)).into_owned();
@@ -198,7 +205,7 @@ impl Client {
 
     /// Go `getJSON`.
     pub async fn get_json(&self, path: &str) -> Result<Object, String> {
-        let data = self.checked(wreq::Method::GET, path, None).await?;
+        let data = self.checked(cliproxy_internal::net::Method::GET, path, None).await?;
         match serde_json::from_slice::<Value>(&data).map_err(|e| json_error(&data, &e))? {
             Value::Object(o) => Ok(o),
             Value::Null => Ok(Object::new()),
@@ -208,7 +215,9 @@ impl Client {
 
     /// Go `postJSON`: a failure is `HTTP <code>` only.
     async fn post_json(&self, path: &str, body: String) -> Result<(), String> {
-        let (code, _) = self.request(wreq::Method::POST, path, Some(body)).await?;
+        let (code, _) = self
+            .request(cliproxy_internal::net::Method::POST, path, Some(body))
+            .await?;
         if code >= 400 {
             return Err(format!("HTTP {code}"));
         }
@@ -217,7 +226,7 @@ impl Client {
 
     /// A DELETE whose failure is Go's `delete failed (HTTP <code>)`.
     async fn delete(&self, path: &str, failure: &str) -> Result<(), String> {
-        let (code, _) = self.request(wreq::Method::DELETE, path, None).await?;
+        let (code, _) = self.request(cliproxy_internal::net::Method::DELETE, path, None).await?;
         if code >= 400 {
             return Err(failure.replace("{code}", &code.to_string()));
         }
@@ -239,17 +248,25 @@ impl Client {
 
     pub async fn toggle_auth_file(&self, name: &str, disabled: bool) -> Result<(), String> {
         let body = marshal_map(vec![("name", name.into()), ("disabled", disabled.into())]);
-        self.checked(wreq::Method::PATCH, "/v0/management/auth-files/status", Some(body))
-            .await
-            .map(drop)
+        self.checked(
+            cliproxy_internal::net::Method::PATCH,
+            "/v0/management/auth-files/status",
+            Some(body),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn patch_auth_file_fields(&self, name: &str, mut fields: Vec<(&str, Value)>) -> Result<(), String> {
         fields.push(("name", name.into()));
         let body = marshal_map(fields);
-        self.checked(wreq::Method::PATCH, "/v0/management/auth-files/fields", Some(body))
-            .await
-            .map(drop)
+        self.checked(
+            cliproxy_internal::net::Method::PATCH,
+            "/v0/management/auth-files/fields",
+            Some(body),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn refresh_auth_file(&self, name: &str) -> Result<(), String> {
@@ -289,16 +306,24 @@ impl Client {
     /// `old` = `new` appends the key when it is absent and changes nothing when present.
     pub async fn add_api_key(&self, key: &str) -> Result<(), String> {
         let body = marshal_map(vec![("old", key.into()), ("new", key.into())]);
-        self.checked(wreq::Method::PATCH, "/v0/management/api-keys", Some(body))
-            .await
-            .map(drop)
+        self.checked(
+            cliproxy_internal::net::Method::PATCH,
+            "/v0/management/api-keys",
+            Some(body),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn edit_api_key(&self, index: usize, value: &str) -> Result<(), String> {
         let body = marshal_map(vec![("index", index.into()), ("value", value.into())]);
-        self.checked(wreq::Method::PATCH, "/v0/management/api-keys", Some(body))
-            .await
-            .map(drop)
+        self.checked(
+            cliproxy_internal::net::Method::PATCH,
+            "/v0/management/api-keys",
+            Some(body),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn delete_api_key(&self, index: usize) -> Result<(), String> {
@@ -332,9 +357,13 @@ impl Client {
     /// Go `PutBoolField`, `PutIntField` and `PutStringField`.
     pub async fn put_field(&self, path: &str, value: Value) -> Result<(), String> {
         let body = marshal_map(vec![("value", value)]);
-        self.checked(wreq::Method::PUT, &format!("/v0/management/{path}"), Some(body))
-            .await
-            .map(drop)
+        self.checked(
+            cliproxy_internal::net::Method::PUT,
+            &format!("/v0/management/{path}"),
+            Some(body),
+        )
+        .await
+        .map(drop)
     }
 
     /// The v0 OAuth callback submission (Go's `submitCallback`).
@@ -349,7 +378,7 @@ impl Client {
 }
 
 /// The innermost cause of a request error.
-fn cause(e: &wreq::Error) -> String {
+fn cause(e: &cliproxy_internal::net::Error) -> String {
     let mut cause: &dyn std::error::Error = e;
     while let Some(next) = cause.source() {
         cause = next;

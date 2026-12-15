@@ -318,7 +318,9 @@ async fn idle_connection_does_not_block_http() {
     let _idle = TcpStream::connect(s.addr).await.unwrap();
     let res = tokio::time::timeout(
         Duration::from_secs(3),
-        wreq::Client::new().get(format!("http://{}/healthz", s.addr)).send(),
+        cliproxy_internal::net::Client::new()
+            .get(format!("http://{}/healthz", s.addr))
+            .send(),
     )
     .await
     .expect("not blocked")
@@ -350,7 +352,7 @@ async fn failed_attempt_reaches_errors_subscribers() {
     auth(&mut conn).await;
     command(&mut conn, &["SUBSCRIBE", "errors"]).await;
     assert_eq!(pubsub(&mut conn).await.0, "subscribe");
-    let res = wreq::Client::new()
+    let res = cliproxy_internal::net::Client::new()
         .post(format!("http://{}/v1/messages", s.addr))
         .body(r#"{"model":"claude-sonnet-4-6","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#)
         .send()
@@ -460,7 +462,7 @@ async fn still_healthy(s: &Server) {
     auth(&mut conn).await;
     command(&mut conn, &["LPOP", "usage"]).await;
     assert_eq!(bulk(&mut conn).await, None);
-    let health = wreq::Client::new()
+    let health = cliproxy_internal::net::Client::new()
         .get(format!("http://{}/healthz", s.addr))
         .send()
         .await

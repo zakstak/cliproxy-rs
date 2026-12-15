@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     async fn ask_with_headers(base: &str, path: &str, body: Value) -> (u16, Option<String>, String) {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}{path}"))
             .header("authorization", "Bearer client-key")
             .json(&body)
@@ -1304,7 +1304,7 @@ mod tests {
     }
 
     async fn ask(base: &str, model: &str) -> (u16, String) {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/messages"))
             .header("authorization", "Bearer client-key")
             .json(
@@ -1856,7 +1856,7 @@ mod tests {
         })
         .await;
         let get = |path: &str, headers: &[(&str, &str)]| {
-            let mut request = wreq::Client::new().get(format!("{base}{path}"));
+            let mut request = cliproxy_internal::net::Client::new().get(format!("{base}{path}"));
             for (k, v) in headers {
                 request = request.header(*k, *v);
             }
@@ -2559,7 +2559,7 @@ mod tests {
             rt.remote_dispatch().is_some_and(|d| d.available())
         })
         .await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/alpha/search"))
             .header("authorization", "Bearer client-key")
             .json(&serde_json::json!({"id": "search-1", "model": "gpt-up", "query": "q"}))
@@ -2633,7 +2633,7 @@ mod tests {
         })
         .await;
         let search = tokio::spawn(async move {
-            let response = wreq::Client::new()
+            let response = cliproxy_internal::net::Client::new()
                 .post(format!("{base}/v1/alpha/search"))
                 .json(&serde_json::json!({"id": "search-1", "model": "gpt-up"}))
                 .send()
@@ -2723,7 +2723,7 @@ mod tests {
             rt.remote_dispatch().is_some_and(|d| d.available())
         })
         .await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/messages/count_tokens"))
             .header("authorization", "Bearer client-key")
             .header("x-session-id", "conv-count-1")
@@ -2803,7 +2803,7 @@ mod tests {
             rt.remote_dispatch().is_some_and(|d| d.available())
         })
         .await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/alpha/search"))
             .header("authorization", "Bearer client-key")
             .header("user-agent", "codex_cli_rs/0.50")
@@ -3006,8 +3006,8 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         cliproxy_internal::providers::codex::CodexExecutor::with_client(
-            wreq::Client::new(),
-            cliproxy_internal::providers::codex_oauth::CodexOAuth::new(wreq::Client::new()),
+            cliproxy_internal::net::Client::new(),
+            cliproxy_internal::providers::codex_oauth::CodexOAuth::new(cliproxy_internal::net::Client::new()),
         )
         .with_live_endpoints(
             format!("{base}/backend-api/codex/realtime/calls"),
@@ -3029,7 +3029,7 @@ mod tests {
     }
 
     async fn live_call(base: &str) -> (u16, String) {
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/realtime/calls"))
             .header("authorization", "Bearer client-key")
             .json(&serde_json::json!({"model": "gpt-realtime", "sdp": "v=0 offer"}))
@@ -3073,7 +3073,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!released("cred-live"), "the stored call keeps its pick");
 
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/realtime/calls/rtc_live1/hangup"))
             .header("authorization", "Bearer client-key")
             .send()
@@ -3188,8 +3188,8 @@ mod tests {
         (base, rt, shutdown, task)
     }
 
-    async fn ws_connect(base: &str) -> wreq::ws::WebSocket {
-        wreq::Client::new()
+    async fn ws_connect(base: &str) -> cliproxy_internal::net::ws::WebSocket {
+        cliproxy_internal::net::Client::new()
             .websocket(format!("ws{}/v1/responses", base.trim_start_matches("http")))
             .header("authorization", "Bearer client-key")
             .send()
@@ -3201,9 +3201,9 @@ mod tests {
     }
 
     /// Sends one turn and reads to its `response.completed`; any other end is the error.
-    async fn ws_turn(socket: &mut wreq::ws::WebSocket, frame: &str) -> Result<(), String> {
+    async fn ws_turn(socket: &mut cliproxy_internal::net::ws::WebSocket, frame: &str) -> Result<(), String> {
+        use cliproxy_internal::net::ws::message::Message;
         use futures_util::StreamExt;
-        use wreq::ws::message::Message;
         socket.send(Message::text(frame)).await.map_err(|e| e.to_string())?;
         loop {
             let next = tokio::time::timeout(Duration::from_secs(5), socket.next())
@@ -3212,6 +3212,9 @@ mod tests {
             match next {
                 Some(Ok(Message::Text(text))) if text.as_str().contains("response.completed") => return Ok(()),
                 Some(Ok(Message::Text(_))) => {}
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    return Err(format!("close {}: {}", u16::from(frame.code), frame.reason));
+                }
                 other => return Err(format!("{other:?}")),
             }
         }
@@ -3439,8 +3442,8 @@ mod tests {
             }
         });
         let codex = cliproxy_internal::providers::codex::CodexExecutor::with_client(
-            wreq::Client::new(),
-            cliproxy_internal::providers::codex_oauth::CodexOAuth::new(wreq::Client::new()),
+            cliproxy_internal::net::Client::new(),
+            cliproxy_internal::providers::codex_oauth::CodexOAuth::new(cliproxy_internal::net::Client::new()),
         )
         .with_live_endpoints(format!("{base}/backend-api/codex/realtime/calls"), ws_base);
         (codex, reached)
@@ -3473,7 +3476,7 @@ mod tests {
         let socket = tokio::spawn({
             let base = base.clone();
             async move {
-                let response = wreq::Client::new()
+                let response = cliproxy_internal::net::Client::new()
                     .get(format!("{base}/v1/realtime?model=gpt-realtime"))
                     .header("authorization", "Bearer client-key")
                     .header("connection", "Upgrade")
@@ -3537,7 +3540,7 @@ mod tests {
         .await;
         let (status, body) = live_call(&base).await;
         assert_eq!((status, body.as_str()), (401, "live denied"));
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!("{base}/v1/realtime?model=gpt-realtime"))
             .header("authorization", "Bearer client-key")
             .header("connection", "Upgrade")
@@ -4555,7 +4558,7 @@ mod tests {
             .await;
             assert_eq!(status, 200, "{body}");
             let created = rpops(&home).len();
-            let response = wreq::Client::new()
+            let response = cliproxy_internal::net::Client::new()
                 .get(format!("{base}/v1/videos/vid-pin"))
                 .header("authorization", "Bearer client-key")
                 .send()
@@ -4636,7 +4639,7 @@ mod tests {
         let upstream = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let oauth = cliproxy_internal::providers::oauth::OAuth::with_endpoints(
-            wreq::Client::new(),
+            cliproxy_internal::net::Client::new(),
             &format!("{upstream}/token"),
             &format!("{upstream}/profile"),
             &format!("{upstream}/roles"),
@@ -5558,7 +5561,7 @@ mod tests {
             let upstream = held_stream_upstream(close.clone()).await;
             let home = scripted("port: 0\nrequest-retry: 0\n", vec![accounted_pick("cred-1", &upstream)]).await;
             let (base, _rt, shutdown, task) = contract_node(&home).await;
-            let response = wreq::Client::new()
+            let response = cliproxy_internal::net::Client::new()
                 .post(format!("{base}/v1/chat/completions"))
                 .header("authorization", "Bearer client-key")
                 .json(
@@ -5693,7 +5696,7 @@ mod tests {
             rt.remote_dispatch().is_some_and(|d| d.available())
         })
         .await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .post(format!("{base}/v1/messages?key=query-client-key"))
             .json(&serde_json::json!({"model": "claude-x", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}))
             .send()
@@ -6049,7 +6052,7 @@ mod tests {
             rt.remote_dispatch().is_some_and(|d| d.available())
         })
         .await;
-        let response = wreq::Client::new()
+        let response = cliproxy_internal::net::Client::new()
             .get(format!("{base}/v1/ws"))
             .header("connection", "upgrade")
             .header("upgrade", "websocket")

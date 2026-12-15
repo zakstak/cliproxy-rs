@@ -148,7 +148,7 @@ async fn run(
 }
 
 fn executor() -> CodexExecutor {
-    CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
+    CodexExecutor::with_client(crate::net::Client::new(), CodexOAuth::new(crate::net::Client::new()))
 }
 
 /// The load error of a recorded case's config: a `codex-api-key` model marked
@@ -433,7 +433,7 @@ async fn refresh_uses_the_credential_proxy_before_the_global_one() {
     }
     let own = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let own_addr = own.local_addr().unwrap();
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), "http://token.invalid/oauth/token", "", "");
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), "http://token.invalid/oauth/token", "", "");
     let executor =
         CodexExecutor::with_transport(crate::providers::codex_tls::Transport::new(Default::default()), oauth);
     // The global proxy is a closed port: using it would fail the refresh.
@@ -464,9 +464,9 @@ async fn refresh_uses_the_credential_proxy_before_the_global_one() {
 async fn prepare_refreshes_when_due_and_keeps_a_valid_token_on_failure() {
     use crate::providers::codex_testkit::json;
     let mock = Mock::start().await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &format!("{}/oauth/token", mock.url), "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &format!("{}/oauth/token", mock.url), "", "")
         .with_retry_delay(std::time::Duration::from_millis(1));
-    let executor = CodexExecutor::with_client(wreq::Client::new(), oauth);
+    let executor = CodexExecutor::with_client(crate::net::Client::new(), oauth);
     let cfg = Config::default();
     let soon = (Utc::now() + chrono::TimeDelta::hours(2)).to_rfc3339();
     let gone = (Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339();
@@ -2454,10 +2454,10 @@ async fn refresh_partitions_schedule_independently_retain_success_and_retry_only
     const OUTER: &str = "/oauth/token";
     const SIWC: &str = "/api/accounts/oauth/token";
     let mock = Mock::start().await;
-    let oauth = CodexOAuth::with_endpoints(wreq::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
+    let oauth = CodexOAuth::with_endpoints(crate::net::Client::new(), &format!("{}{OUTER}", mock.url), "", "")
         .with_siwc_token_url(&format!("{}{SIWC}", mock.url))
         .with_retry_delay(std::time::Duration::from_millis(1));
-    let executor = CodexExecutor::with_client(wreq::Client::new(), oauth);
+    let executor = CodexExecutor::with_client(crate::net::Client::new(), oauth);
     let cfg = Config::default();
     let at = |minutes: i64| (Utc::now() + chrono::TimeDelta::minutes(minutes)).to_rfc3339();
     // Unique refresh tokens per case: results are single-flighted and retained.
@@ -3079,13 +3079,13 @@ impl AdmissionUpstream {
                         }
                     }
                     let _ended = Ended(ended);
-                    let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
-                    let mut tls = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-                    if std::pin::Pin::new(&mut tls).accept().await.is_err() {
+                    let Ok(handshake) = acceptor.accept(tcp).await else {
                         return;
-                    }
+                    };
                     seen.tls.fetch_add(1, SeqCst);
-                    if tls.ssl().selected_alpn_protocol() == Some(b"h2") {
+                    let h2 = handshake.alpn() == Some(b"h2");
+                    let mut tls = handshake.stream;
+                    if h2 {
                         let tapped = FrameTap {
                             inner: tls,
                             seen: seen.clone(),
@@ -3093,7 +3093,7 @@ impl AdmissionUpstream {
                             buffered: Vec::new(),
                             preface: 0,
                         };
-                        let Ok(mut conn) = http2::server::Builder::new()
+                        let Ok(mut conn) = h2::server::Builder::new()
                             .max_concurrent_streams(1)
                             .handshake::<_, Bytes>(tapped)
                             .await
@@ -3189,7 +3189,7 @@ impl AdmissionUpstream {
     fn executor(&self) -> CodexExecutor {
         let mut executor = CodexExecutor::new().unwrap();
         executor.transport = crate::providers::codex_tls::Transport::new(crate::providers::proxy::Hooks {
-            trust: Some(wreq::tls::trust::CertStore::from_pem_stack(self.ca.clone()).unwrap()),
+            trust: Some(crate::net::tls::CertStore::from_pem_stack(self.ca.clone()).unwrap()),
             resolve: vec![("chatgpt.com".into(), self.addr)],
         });
         executor

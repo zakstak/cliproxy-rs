@@ -446,10 +446,10 @@ async fn a_cancellation_neither_replays_nor_cools_the_credential() {
 }
 
 /// The next text frame a WebSocket client receives.
-async fn next_text(socket: &mut wreq::ws::WebSocket) -> String {
+async fn next_text(socket: &mut cliproxy_internal::net::ws::WebSocket) -> String {
     use futures_util::StreamExt;
     match timeout(BOUND, socket.next()).await {
-        Ok(Some(Ok(wreq::ws::message::Message::Text(text)))) => text.as_str().to_owned(),
+        Ok(Some(Ok(cliproxy_internal::net::ws::message::Message::Text(text)))) => text.as_str().to_owned(),
         other => panic!("no text frame: {other:?}"),
     }
 }
@@ -460,12 +460,12 @@ async fn next_text(socket: &mut wreq::ws::WebSocket) -> String {
 /// record, and no second upstream request.
 #[tokio::test]
 async fn a_websocket_turn_over_http_records_its_cancellation() {
-    use wreq::ws::message::Message;
+    use cliproxy_internal::net::ws::message::Message;
     const CREATE: &str = r#"{"type":"response.create","model":"gpt-5.5","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
     const INTERRUPT: &str = r#"{"type":"response.interrupt","response_id":"resp_1"}"#;
     for interrupt in [false, true] {
         let mut p = proxy(vec![Upstream::PartialStream]).await;
-        let mut socket = wreq::Client::new()
+        let mut socket = cliproxy_internal::net::Client::new()
             .websocket(format!("ws://{}/v1/responses", p.addr))
             .header("Authorization", "Bearer client-key")
             .send()

@@ -201,7 +201,7 @@ pub fn mint_url() -> String {
 /// at local mocks.
 #[derive(Clone)]
 pub struct MetaAuth {
-    client: wreq::Client,
+    client: crate::net::Client,
     device_url: String,
     token_url: String,
     mint_url: String,
@@ -212,7 +212,7 @@ pub struct MetaAuth {
 }
 
 impl MetaAuth {
-    pub fn new(client: wreq::Client) -> Self {
+    pub fn new(client: crate::net::Client) -> Self {
         Self {
             client,
             device_url: format!("{AUTH_HOST}/oidc/device/authorization/"),

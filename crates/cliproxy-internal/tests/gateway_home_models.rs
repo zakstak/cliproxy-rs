@@ -70,7 +70,7 @@ async fn serve(payload: &'static str) -> String {
 }
 
 async fn get(base: &str, path: &str, headers: &[(&str, &str)]) -> (u16, Value) {
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .get(format!("{base}{path}"))
         .header("authorization", "Bearer scoped-key");
     for (name, value) in headers {

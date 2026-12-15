@@ -14,11 +14,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use cliproxy_internal::config::Config;
 use cliproxy_internal::gateway::router;
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::providers::Executors;
 use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use wreq::ws::message::Message;
 
 static FIXTURE: LazyLock<Vec<Value>> = LazyLock::new(|| {
     serde_json::from_str::<Value>(include_str!("gateway/ws_fixtures/ws_inputs.json")).unwrap()["scenarios"]
@@ -707,7 +707,7 @@ async fn run_scenario(name: &str, scenario: &Value) -> Arc<cliproxy_internal::ru
     ));
     let proxy = serve(router(rt.clone())).await;
 
-    let mut request = wreq::Client::new().websocket(format!("ws://{proxy}/v1/responses"));
+    let mut request = cliproxy_internal::net::Client::new().websocket(format!("ws://{proxy}/v1/responses"));
     for (k, v) in scenario["client_headers"].as_object().into_iter().flatten() {
         request = request.header(k.as_str(), v.as_str().unwrap());
     }

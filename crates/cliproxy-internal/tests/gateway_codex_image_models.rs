@@ -144,7 +144,7 @@ async fn proxy(auth_dir: &AuthDir) -> (String, Seen) {
 }
 
 async fn post(url: String, content_type: &str, body: Vec<u8>) -> (u16, String) {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(url)
         .header("authorization", "Bearer client-key")
         .header("content-type", content_type)
@@ -157,7 +157,7 @@ async fn post(url: String, content_type: &str, body: Vec<u8>) -> (u16, String) {
 }
 
 async fn get(url: String) -> Value {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .get(url)
         .header("authorization", "Bearer client-key")
         .send()

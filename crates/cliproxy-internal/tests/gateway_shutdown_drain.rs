@@ -14,14 +14,14 @@ use std::time::Duration;
 use cliproxy_internal::config::Config;
 use cliproxy_internal::credential::Credential;
 use cliproxy_internal::gateway::listener::{Drain, Drained};
+use cliproxy_internal::net::ws::WebSocket;
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::providers::Executors;
 use cliproxy_internal::providers::claude::ClaudeExecutor;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
-use wreq::ws::WebSocket;
-use wreq::ws::message::Message;
 
 const CREATED: &str = r#"{"type":"response.created","response":{"id":"resp_1","object":"response","model":"grok-4.7","status":"in_progress","output":[]}}"#;
 const COMPLETED: &str = r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":"grok-4.7","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ready"}]}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}"#;
@@ -207,8 +207,8 @@ impl Proxy {
 
 /// Starts a streamed `/v1/responses` request and returns its response once headers
 /// arrived.
-async fn stream(addr: &str) -> wreq::Response {
-    let response = wreq::Client::new()
+async fn stream(addr: &str) -> cliproxy_internal::net::Response {
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("http://{addr}/v1/responses"))
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")
@@ -221,7 +221,7 @@ async fn stream(addr: &str) -> wreq::Response {
 }
 
 /// Reads a client body to its end, or until the connection fails.
-async fn rest(response: wreq::Response) -> String {
+async fn rest(response: cliproxy_internal::net::Response) -> String {
     let mut body = response.bytes_stream();
     let mut text = String::new();
     while let Some(Ok(chunk)) = body.next().await {
@@ -382,7 +382,7 @@ async fn a_video_download_finishes_during_the_drain() {
         }
     });
     let p = proxy(&xai_config(&upstream, 1), Vec::new(), false).await;
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .get(format!("http://{}/openai/v1/videos/drain-video-job/content", p.addr))
         .header("authorization", "Bearer client-key")
         .send()
@@ -403,7 +403,7 @@ async fn a_video_download_finishes_during_the_drain() {
 
 /// A Responses WebSocket client.
 async fn connect(addr: &str, codex: bool) -> WebSocket {
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .websocket(format!("ws://{addr}/v1/responses"))
         .header("authorization", "Bearer client-key");
     if codex {

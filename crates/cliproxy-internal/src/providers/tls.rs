@@ -1,11 +1,13 @@
 //! Claude transports (helps/utls_client.go, auth/claude/utls_transport.go).
 //!
-//! First-party Anthropic inference uses the deterministic Node/OpenSSL ClientHello
-//! with HTTP/1.1-only ALPN and a final pre_shared_key extension that stays silent
-//! until a session is cached. Clients are cached per effective proxy in a bounded
-//! 64-entry LRU, and each owns its own 32-entry TLS session cache, so resumption
-//! never crosses proxy boundaries. OAuth acquisition has its own compact profile.
-//! Every other origin uses Go's standard transport from [`crate::providers::proxy`].
+//! First-party Anthropic inference uses a client with HTTP/1.1-only ALPN and its own
+//! 32-entry TLS session cache; OAuth acquisition uses one with no ALPN extension (HTTP/1.1
+//! follows). Both speak this proxy's own rustls TLS: Go dials these origins with a
+//! uTLS ClientHello shaped like Node/OpenSSL, and cliproxy-rs no longer imitates any
+//! client's ClientHello (docs/DIFFERENCES-FROM-GO.md). Clients are cached per effective
+//! proxy and handshake bound in a bounded 64-entry LRU, and each owns its session cache,
+//! so resumption never crosses proxy boundaries. Every other origin uses Go's standard
+//! transport from [`crate::providers::proxy`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,15 +15,13 @@ use std::time::Duration;
 use crate::config::Config;
 
 use crate::providers::proxy::{Hooks, Proxy};
-use wreq::tls::session::LruTlsSessionCache;
-use wreq::tls::{AlpnProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion};
 
 pub(crate) const TRANSPORT_CACHE: usize = crate::providers::proxy::CACHE_CAPACITY;
 const SESSION_CACHE: usize = 32;
 
 pub(crate) struct Clients {
-    pub native: wreq::Client,
-    pub oauth: wreq::Client,
+    pub native: crate::net::Client,
+    pub oauth: crate::net::Client,
 }
 
 /// Process-wide transport cache. Construct once per executor set.
@@ -50,15 +50,15 @@ pub(crate) fn handshake_timeout(cfg: &Config) -> Option<Duration> {
     })
 }
 
-/// Bounds TLS establishment with `handshake`.
-// ponytail: wreq has no handshake-only hook, so the bound also covers DNS, the TCP connect
-// and a proxy CONNECT, which Go leaves unbounded; it never limits a request once its
-// connection is up. Upgrade path: a wreq connector hook around the TLS step.
-pub(crate) fn bound_handshake(builder: wreq::ClientBuilder, handshake: Option<Duration>) -> wreq::ClientBuilder {
-    match handshake {
-        Some(timeout) => builder.connect_timeout(timeout),
-        None => builder,
-    }
+/// Bounds each TLS handshake with `handshake`, as Go's `TLSHandshakeTimeout` does: the
+/// handshake with the origin and with an `https://` proxy. DNS, the TCP connect and a
+/// proxy's `CONNECT` answer stay unbounded, as in Go, and a request whose connection is
+/// up is never limited by it.
+pub(crate) fn bound_handshake(
+    builder: crate::net::ClientBuilder,
+    handshake: Option<Duration>,
+) -> crate::net::ClientBuilder {
+    builder.tls_handshake_timeout(handshake)
 }
 
 impl Transport {
@@ -72,7 +72,7 @@ impl Transport {
     /// Clients for `proxy`, most recently used first; evicts the least recently used.
     /// `handshake` bounds the native client's TLS establishment ([`handshake_timeout`]);
     /// the OAuth profile is not Go's shared uTLS client and ignores it.
-    pub(crate) fn clients(&self, proxy: &Proxy, handshake: Option<Duration>) -> wreq::Result<Arc<Clients>> {
+    pub(crate) fn clients(&self, proxy: &Proxy, handshake: Option<Duration>) -> crate::net::Result<Arc<Clients>> {
         let mut cache = self.cache.lock().expect("transport cache");
         if let Some(i) = cache.iter().position(|((p, h), _)| p == proxy && *h == handshake) {
             let entry = cache.remove(i);
@@ -89,23 +89,25 @@ impl Transport {
         Ok(clients)
     }
 
-    fn build(&self, profile: Profile, proxy: &Proxy, handshake: Option<Duration>) -> wreq::Result<wreq::Client> {
-        let mut builder = bound_handshake(
-            wreq::Client::builder().redirect(wreq::redirect::Policy::none()),
-            handshake,
-        );
-        builder = match profile {
+    fn build(
+        &self,
+        profile: Profile,
+        proxy: &Proxy,
+        handshake: Option<Duration>,
+    ) -> crate::net::Result<crate::net::Client> {
+        let builder = bound_handshake(crate::net::Client::builder(), handshake);
+        let builder = match profile {
             // Inference requests are timed for the usage record.
             Profile::Native => crate::providers::proxy::watch_connections(builder)
                 .http1_only()
-                .tls_options(options(false))
-                .tls_session_cache(LruTlsSessionCache::new(SESSION_CACHE)),
+                .alpn(&[b"http/1.1"])
+                .tls_session_cache(SESSION_CACHE),
             // No ALPN extension on the compact OAuth hello; HTTP/1.1 follows.
-            Profile::OAuth => builder.tls_options(options(true)),
+            Profile::OAuth => builder.http1_only().alpn(&[]),
         };
         // uTLS dialers never inherit environment proxies; an unusable proxy is logged
         // by Go and dialled as if none were configured.
-        proxy.apply(self.hooks.apply(builder), false)?.build()
+        proxy.apply(self.hooks.apply(builder), false).build()
     }
 }
 
@@ -113,41 +115,6 @@ impl Transport {
 enum Profile {
     Native,
     OAuth,
-}
-
-pub(crate) fn options(oauth: bool) -> TlsOptions {
-    // The cipher order is shared by both Go profiles; preserve the TLS 1.3 prefix.
-    let ciphers = concat!(
-        "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:",
-        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:",
-        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:",
-        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:",
-        "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:",
-        "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:",
-        "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
-    );
-    let extensions: Vec<ExtensionType> = if oauth {
-        [0, 23, 65281, 10, 11, 35, 13, 51, 45, 43, 21, 41]
-            .into_iter()
-            .map(Into::into)
-            .collect()
-    } else {
-        [0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 21, 41]
-            .into_iter()
-            .map(Into::into)
-            .collect()
-    };
-    TlsOptions::builder()
-        .min_tls_version(TlsVersion::TLS_1_2).max_tls_version(TlsVersion::TLS_1_3)
-        .cipher_list(ciphers).preserve_tls13_cipher_list(true)
-        .curves_list("X25519:P-256:P-384")
-        .sigalgs_list("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1")
-        .key_shares(vec![KeyShare::X25519])
-        .grease_enabled(false).permute_extensions(false).extension_permutation(extensions)
-        .alpn_protocols(if oauth { Vec::new() } else { vec![AlpnProtocol::HTTP1] })
-        .enable_ocsp_stapling(!oauth).enable_signed_cert_timestamps(!oauth)
-        .session_ticket(true).pre_shared_key(true).psk_dhe_ke(true).renegotiation(true)
-        .build()
 }
 
 #[cfg(test)]
@@ -269,7 +236,7 @@ mod tests {
         let host = "claude-reuse.test";
         let (ca, addr, accepted) = crate::providers::test_tls::counting_upstream(host, b"\x08http/1.1").await;
         let transport = Transport::new(Hooks {
-            trust: Some(wreq::tls::trust::CertStore::from_pem_stack(ca).unwrap()),
+            trust: Some(crate::net::tls::CertStore::from_pem_stack(ca).unwrap()),
             resolve: vec![(host.into(), addr)],
         });
         let url = format!("https://{host}:{}/v1/messages", addr.port());
@@ -279,6 +246,54 @@ mod tests {
             assert_eq!(response.bytes().await.unwrap(), "ok");
         }
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "connections");
+    }
+
+    /// Each proxy's native client resumes its own TLS sessions: a second connection
+    /// through the same client resumes, while the first connection of another proxy's
+    /// client is a full handshake, so no session crosses proxy clients.
+    #[tokio::test]
+    async fn tls_sessions_resume_only_within_one_proxy_client() {
+        use tokio::io::AsyncWriteExt;
+        let host = "claude-resume.test";
+        let server = crate::net::tls::testing::Server::new(&[host.to_owned()], &[b"http/1.1"]);
+        let ca = server.ca_pem();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let seen = kinds.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let Ok(tls) = server.accept(tcp).await else {
+                    continue;
+                };
+                seen.lock().unwrap().push(tls.stream.get_ref().1.handshake_kind());
+                let mut io = tokio::io::BufReader::new(tls.stream);
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(io.read_u8().await.unwrap());
+                }
+                let mut body = [0u8; 2];
+                io.read_exact(&mut body).await.unwrap();
+                let mut stream = io.into_inner();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await
+                    .unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        let transport = Transport::new(Hooks {
+            trust: Some(crate::net::tls::CertStore::from_pem_stack(ca).unwrap()),
+            resolve: vec![(host.into(), addr)],
+        });
+        let url = format!("https://{host}:{}/v1/messages", addr.port());
+        for proxy in [Proxy::Inherit, Proxy::Inherit, Proxy::Direct] {
+            let clients = transport.clients(&proxy, None).unwrap();
+            let response = clients.native.post(&url).body("{}").send().await.unwrap();
+            assert_eq!(response.bytes().await.unwrap(), "ok");
+        }
+        use rustls::HandshakeKind::{Full, Resumed};
+        assert_eq!(*kinds.lock().unwrap(), [Some(Full), Some(Resumed), Some(Full)]);
     }
 
     /// A peer that accepts the connection and reads the ClientHello but never answers

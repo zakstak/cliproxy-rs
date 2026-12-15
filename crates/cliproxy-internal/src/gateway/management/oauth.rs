@@ -412,12 +412,12 @@ fn global_proxy(state: &Management) -> Proxy {
 
 /// The client for login traffic: the global proxy (else the environment's proxies);
 /// local endpoints in tests.
-pub(super) fn login_client(state: &Management) -> wreq::Client {
+pub(super) fn login_client(state: &Management) -> crate::net::Client {
     client_for(state, &global_proxy(state))
 }
 
 /// The client for a login through `proxy`; local endpoints in tests.
-fn client_for(state: &Management, proxy: &Proxy) -> wreq::Client {
+fn client_for(state: &Management, proxy: &Proxy) -> crate::net::Client {
     if state.login_base.is_some() {
         return state.clients.get(&Proxy::Direct);
     }

@@ -286,7 +286,7 @@ async fn session_inputs_obey_transport_identity_transcript_compaction_tool_and_u
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let executor = XaiExecutor::with_client(wreq::Client::new());
+        let executor = XaiExecutor::with_client(crate::net::Client::new());
         let cfg = Config::default();
         let session = scenario["session"].as_str().unwrap();
         let credentials: HashMap<String, Credential> = scenario["auths"]
@@ -1027,7 +1027,7 @@ async fn terminal_error_survives_a_full_queue() {
     shared.lock().unwrap().turn = Some(turn.clone());
     let attrs = serde_json::json!({"api_key": "sk-fake", "base_url": "http://UPSTREAM/v1", "websockets": "true"});
     let credential = credential("auth-a", &attrs, &addr);
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let session = ExecSession {
         id: "sess-full".into(),
         continuation: false,
@@ -1117,7 +1117,7 @@ async fn upstream_frames_reach_the_websocket_observer() {
     shared.lock().unwrap().turn = Some(turn.clone());
     let attrs = serde_json::json!({"api_key": "sk-fake", "base_url": "http://UPSTREAM/v1", "websockets": "true"});
     let credential = credential("auth-a", &attrs, &addr);
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let session = ExecSession {
         id: "sess-observe".into(),
         continuation: false,
@@ -1190,7 +1190,7 @@ async fn dial_failure_omits_the_url() {
         format!("ws://127.0.0.1:{port}/v1/responses?key=placeholder-query-value"),
         &Config::default(),
     );
-    let client = wreq::Client::builder().no_proxy().build().unwrap();
+    let client = crate::net::Client::builder().no_proxy().build().unwrap();
     let Err(Dial::Failed(error)) = dial_once(&client, &target, &HeaderMap::new()).await else {
         panic!("a dial the peer closed did not fail as a transport error");
     };
@@ -1220,7 +1220,7 @@ fn websockets_enabled_for_config_api_key() {
 /// a retained socket is the request-scoped replay signal and no upstream attempt.
 #[tokio::test]
 async fn missing_required_session_is_replay_without_attempt() {
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let attrs = serde_json::json!({"api_key": "xai-key", "websockets": "true", "base_url": "http://127.0.0.1:9/v1"});
     let credential = credential("xai-required-session", &attrs, "");
     let session = ExecSession {
@@ -1270,7 +1270,7 @@ async fn rejected_handshake_is_an_upstream_attempt() {
     let attrs =
         serde_json::json!({"base_url": "http://UPSTREAM/v1", "websockets": "true", "access_token": "xai-token"});
     let credential = credential("xai-auth-free-usage", &attrs, &addr);
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let turn = serde_json::json!({"payload": r#"{"model":"grok-4.3","input":"hello"}"#});
     let session = ExecSession {
         id: "sess-attempt".into(),
@@ -1372,7 +1372,7 @@ async fn caller_user_agent_on_websocket() {
             req.headers.insert("user-agent", caller.parse().unwrap());
             req.headers.append("user-agent", "second-client/9.0".parse().unwrap());
         }
-        let executor = XaiExecutor::with_client(wreq::Client::new());
+        let executor = XaiExecutor::with_client(crate::net::Client::new());
         // A private auth-dir that is never created: a WebSocket turn reads no logins.
         let cfg = Config {
             auth_dir: std::env::temp_dir().join(format!("cpa-xai-ws-ua-{}", std::process::id())),
@@ -1646,7 +1646,7 @@ async fn ping_is_answered_while_the_writer_is_held() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let attrs = serde_json::json!({"api_key": "xai-key", "base_url": "http://UPSTREAM/v1", "websockets": "true"});
     let credential = credential("xai-ping", &attrs, &addr);
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let session = ExecSession {
         id: "test-xai-keepalive".into(),
         continuation: false,
@@ -1776,7 +1776,7 @@ fn upstream_previous(shared: &Shared) -> Vec<String> {
 #[tokio::test]
 async fn a_global_proxy_reload_keeps_the_open_socket() {
     let (shared, addr, server) = repeating_upstream().await;
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let attrs = serde_json::json!({"api_key": "xai-key", "websockets": "true", "base_url": "http://UPSTREAM/v1"});
     let credential = credential("xai-reload", &attrs, &addr);
     // Nothing listens on port 1: a dial through this proxy fails.
@@ -1825,7 +1825,7 @@ async fn a_global_proxy_reload_keeps_the_open_socket() {
 #[tokio::test]
 async fn a_removal_during_a_turn_keeps_the_replacement_sessions_ids() {
     let (shared, addr, server) = repeating_upstream().await;
-    let executor = Arc::new(XaiExecutor::with_client(wreq::Client::new()));
+    let executor = Arc::new(XaiExecutor::with_client(crate::net::Client::new()));
     let attrs = serde_json::json!({"api_key": "xai-key", "websockets": "true", "base_url": "http://UPSTREAM/v1"});
     let credential = credential("xai-removed", &attrs, &addr);
     let (session, cfg) = ("xai-race-session", Config::default());
@@ -1907,7 +1907,7 @@ async fn upstream_frames(shared: &Shared, n: usize) {
 #[tokio::test]
 async fn id_state_is_keyed_by_the_connection_not_the_prompt_cache_key() {
     let (_shared, addr, server) = repeating_upstream().await;
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let credential = xai_ws_credential("xai-cache-key", &addr);
     let cfg = Config::default();
     let shared_key = |session: &str| {
@@ -1939,7 +1939,7 @@ async fn id_state_is_keyed_by_the_connection_not_the_prompt_cache_key() {
 #[tokio::test]
 async fn a_cancelled_turn_keeps_the_connections_state_until_it_closes() {
     let (shared, addr, server) = scripted_upstream(&[true, true, false, true]).await;
-    let executor = Arc::new(XaiExecutor::with_client(wreq::Client::new()));
+    let executor = Arc::new(XaiExecutor::with_client(crate::net::Client::new()));
     let credential = xai_ws_credential("xai-cancel", &addr);
     let (session, cfg) = ("conn-cancel", Config::default());
     turn_with(&executor, &credential, session, "", &cfg, false)
@@ -1997,7 +1997,7 @@ async fn a_cancelled_turn_keeps_the_connections_state_until_it_closes() {
 #[tokio::test]
 async fn a_credential_removal_drops_only_its_connections_state() {
     let (_shared, addr, server) = repeating_upstream().await;
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let cfg = Config::default();
     for (id, session) in [("xai-removed", "conn-removed"), ("xai-kept", "conn-kept")] {
         turn_with(&executor, &xai_ws_credential(id, &addr), session, "", &cfg, false)
@@ -2080,7 +2080,7 @@ async fn ttft_is_marked_at_the_first_output_message() {
     shared.lock().unwrap().turn = Some(turn.clone());
     let attrs = serde_json::json!({"api_key": "sk-fake", "base_url": "http://UPSTREAM/v1", "websockets": "true"});
     let credential = credential("auth-a", &attrs, &addr);
-    let executor = XaiExecutor::with_client(wreq::Client::new());
+    let executor = XaiExecutor::with_client(crate::net::Client::new());
     let session = ExecSession {
         id: "sess-ttft".into(),
         continuation: false,

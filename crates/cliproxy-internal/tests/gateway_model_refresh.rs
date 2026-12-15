@@ -187,8 +187,13 @@ async fn start_env(name: &str, sources: [&str; 2], local_model: bool, credential
     Env { rt, addr, dir }
 }
 
-async fn send(env: &Env, method: wreq::Method, path: &str, key: Option<&str>) -> (u16, Value, String) {
-    let mut request = wreq::Client::new().request(method, format!("http://{}{path}", env.addr));
+async fn send(
+    env: &Env,
+    method: cliproxy_internal::net::Method,
+    path: &str,
+    key: Option<&str>,
+) -> (u16, Value, String) {
+    let mut request = cliproxy_internal::net::Client::new().request(method, format!("http://{}{path}", env.addr));
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
@@ -199,7 +204,7 @@ async fn send(env: &Env, method: wreq::Method, path: &str, key: Option<&str>) ->
 }
 
 async fn refresh(env: &Env, route: &str) -> (u16, Value, String) {
-    send(env, wreq::Method::POST, route, Some(MANAGEMENT_KEY)).await
+    send(env, cliproxy_internal::net::Method::POST, route, Some(MANAGEMENT_KEY)).await
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -268,7 +273,7 @@ async fn refresh_routes_are_guarded_and_publish_every_retained_catalog() {
     // No key, and a wrong key: refused before anything is read (three of the five
     // failures before a ban).
     for (route, key) in [(ROUTES[0], None), (ROUTES[1], Some("wrong-key")), (ROUTES[1], None)] {
-        let (status, _, text) = send(&env, wreq::Method::POST, route, key).await;
+        let (status, _, text) = send(&env, cliproxy_internal::net::Method::POST, route, key).await;
         assert_eq!(status, 401, "{route} {key:?}: {text}");
     }
     assert_eq!(mock.hits(), (1, 1), "an unauthorized request read a catalog");
@@ -386,7 +391,13 @@ async fn refresh_routes_are_guarded_and_publish_every_retained_catalog() {
     );
 
     // A GET is still the `refresh` channel of the model definitions, as gin routes it.
-    let (status, body, text) = send(&env, wreq::Method::GET, ROUTES[0], Some(MANAGEMENT_KEY)).await;
+    let (status, body, text) = send(
+        &env,
+        cliproxy_internal::net::Method::GET,
+        ROUTES[0],
+        Some(MANAGEMENT_KEY),
+    )
+    .await;
     assert_eq!(
         (status, body),
         (400, json!({"channel": "refresh", "error": "unknown channel"})),
@@ -589,7 +600,13 @@ async fn a_bounded_cooldown_relists_its_models_once_the_bound_ends() {
     let env = start_env("cooldown", ["", ""], false, &["c.json"]).await;
     let id = credential(&env.dir, "c.json").id;
     let listed = || async {
-        let (status, body, text) = send(&env, wreq::Method::GET, "/v1/models", Some(CLIENT_KEY)).await;
+        let (status, body, text) = send(
+            &env,
+            cliproxy_internal::net::Method::GET,
+            "/v1/models",
+            Some(CLIENT_KEY),
+        )
+        .await;
         assert_eq!(status, 200, "{text}");
         body["data"]
             .as_array()
@@ -679,7 +696,13 @@ async fn source_replacement(started: bool) {
     }
     mock.release();
     let report = old.await;
-    let (status, listing, _) = send(&env, wreq::Method::GET, "/v1/models", Some(CLIENT_KEY)).await;
+    let (status, listing, _) = send(
+        &env,
+        cliproxy_internal::net::Method::GET,
+        "/v1/models",
+        Some(CLIENT_KEY),
+    )
+    .await;
     assert_eq!(status, 200);
     let stale_listed = listing["data"]
         .as_array()
@@ -731,7 +754,13 @@ async fn client_listing_after_credential_replacement() {
     let new_model = static_ids("xai")[0].clone();
     assert!(env.rt.registry().client_model(&new.id, &new_model).is_some());
     assert!(env.rt.registry().client_model(&old.id, &some).is_none());
-    let (status, listing, _) = send(&env, wreq::Method::GET, "/v1/models", Some(CLIENT_KEY)).await;
+    let (status, listing, _) = send(
+        &env,
+        cliproxy_internal::net::Method::GET,
+        "/v1/models",
+        Some(CLIENT_KEY),
+    )
+    .await;
     assert_eq!(status, 200);
     let ids: Vec<&str> = listing["data"]
         .as_array()
@@ -745,7 +774,13 @@ async fn client_listing_after_credential_replacement() {
         "removed credential resurrected on client listing"
     );
     env.rt.store().reconcile(vec![]);
-    let (status, listing, _) = send(&env, wreq::Method::GET, "/v1/models", Some(CLIENT_KEY)).await;
+    let (status, listing, _) = send(
+        &env,
+        cliproxy_internal::net::Method::GET,
+        "/v1/models",
+        Some(CLIENT_KEY),
+    )
+    .await;
     assert_eq!(status, 200);
     assert!(listing["data"].as_array().unwrap().is_empty());
     cliproxy_internal::catalog::refresh_catalog(EMBEDDED).unwrap();

@@ -3,7 +3,7 @@
 //! their fixed texts.
 //!
 //! Each diagnostic reads `<kind>: <detail>`. The kind comes only from typed evidence
-//! (wreq's classification, an `io::ErrorKind`, a BoringSSL error, tungstenite's error
+//! (the HTTP client's classification, an `io::ErrorKind`, a rustls error, tungstenite's error
 //! variant, the inflating layer's own error type, or the local timer that fired); a
 //! failure without such evidence is `unclassified`, with the library's text as the
 //! detail. Library texts can embed URLs and header values: the request log redacts the
@@ -36,7 +36,7 @@ fn next<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a (dyn StdError + '
 }
 
 /// The chain's texts joined with `: `, skipping a text an outer error already includes
-/// (wreq appends its source to its own text).
+/// (a library may append its source to its own text).
 fn text(error: &(dyn StdError + 'static)) -> String {
     let mut out = String::new();
     for e in chain(error) {
@@ -56,7 +56,7 @@ fn text(error: &(dyn StdError + 'static)) -> String {
 fn evidence(error: &(dyn StdError + 'static)) -> Option<String> {
     let mut io_kind = None;
     for e in chain(error) {
-        if e.is::<btls::ssl::Error>() || e.is::<btls::error::ErrorStack>() {
+        if e.is::<rustls::Error>() {
             return Some("tls".into());
         }
         match e.downcast_ref::<LayerError>() {
@@ -84,7 +84,7 @@ fn labelled(kind: &str, detail: &str) -> Diagnostic {
 }
 
 /// A dial that got no HTTP response.
-pub(crate) fn dial(error: &wreq::Error) -> Diagnostic {
+pub(crate) fn dial(error: &crate::net::Error) -> Diagnostic {
     let found = evidence(error);
     let io = found.as_deref().filter(|k| k.starts_with("io (")).map(|k| &k[3..]);
     let kind = if error.is_dns() {

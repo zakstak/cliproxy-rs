@@ -54,10 +54,7 @@ pub(crate) async fn latest_version(State(state): State<Arc<Management>>) -> Resp
             .and_then(serde_yaml_ng::Value::as_str)
             .unwrap_or_default(),
     );
-    let client = match proxy
-        .apply(wreq::Client::builder().redirect(wreq::redirect::Policy::none()), true)
-        .and_then(wreq::ClientBuilder::build)
-    {
+    let client = match proxy.apply(crate::net::Client::builder(), true).build() {
         Ok(client) => client,
         Err(_) => return gateway("request_failed", "Could not create the release client.".into()),
     };

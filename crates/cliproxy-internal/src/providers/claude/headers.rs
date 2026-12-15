@@ -128,7 +128,9 @@ pub(crate) const MESSAGES_ORDER: &[&str] = &[
     "Content-Length",
 ];
 
-/// Wire casing Claude Code uses where Go canonicalization differs.
+/// Wire casing Claude Code uses where Go canonicalization differs. The HTTP/1.1 writer
+/// spells every name in title case ([`crate::net`]'s ponytail), so this casing reaches
+/// the request log and the order lookup, not the wire.
 const WIRE_CASING: &[(&str, &str)] = &[
     ("X-Stainless-Os", "X-Stainless-OS"),
     ("Anthropic-Beta", "anthropic-beta"),

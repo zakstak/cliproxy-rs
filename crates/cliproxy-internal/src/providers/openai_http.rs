@@ -16,11 +16,11 @@ pub(crate) use crate::providers::proxy::{GoHeaders, Upstream};
 pub(crate) struct Clients(GoClients);
 
 impl Clients {
-    pub(crate) fn new(default: wreq::Client) -> Self {
+    pub(crate) fn new(default: crate::net::Client) -> Self {
         Self(GoClients::with_default(default))
     }
 
-    pub(crate) fn for_credential(&self, credential: &Credential, cfg: &Config) -> wreq::Client {
+    pub(crate) fn for_credential(&self, credential: &Credential, cfg: &Config) -> crate::net::Client {
         self.0.get(&Proxy::effective(credential, cfg))
     }
 }
@@ -33,7 +33,7 @@ impl Default for Clients {
 
 /// Go `http.Client.Do` for one POST, redirects included.
 pub(crate) async fn send(
-    client: &wreq::Client,
+    client: &crate::net::Client,
     url: &str,
     headers: GoHeaders,
     body: Bytes,

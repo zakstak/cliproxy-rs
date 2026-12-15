@@ -13,11 +13,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cliproxy_internal::config::Config;
 use cliproxy_internal::gateway::router;
+use cliproxy_internal::net::ws::message::Message;
 use cliproxy_internal::providers::Executors;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use wreq::ws::message::Message;
 
 const CODEX_UA: &str = "codex_cli_rs/0.150.0 (Linux; x86_64)";
 const MODEL: &str = "gpt-fixture";
@@ -260,10 +260,11 @@ async fn proxy_with(keys: &[(&str, bool)], extra: &str) -> Proxy {
     }
 }
 
-type Socket = wreq::ws::WebSocket;
+type Socket = cliproxy_internal::net::ws::WebSocket;
 
 async fn connect(proxy: &Proxy, codex: bool) -> Socket {
-    let mut request = wreq::Client::new().websocket(format!("ws://{}/backend-api/codex/responses", proxy.addr));
+    let mut request =
+        cliproxy_internal::net::Client::new().websocket(format!("ws://{}/backend-api/codex/responses", proxy.addr));
     if codex {
         request = request
             .header("user-agent", CODEX_UA)

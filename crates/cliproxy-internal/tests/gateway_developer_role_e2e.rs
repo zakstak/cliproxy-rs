@@ -163,7 +163,7 @@ async fn proxy(auth_dir: &AuthDir) -> (String, Calls, Calls) {
 }
 
 async fn post(url: String, body: &Value) -> (u16, String) {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(url)
         .header("authorization", "Bearer client-key")
         .header("content-type", "application/json")

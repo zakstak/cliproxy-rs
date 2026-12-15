@@ -1406,7 +1406,7 @@ impl XaiExecutor {
 // ponytail: Go returns `xaiStatusErr(101, body)` for a 101 gorilla refuses; this keeps the
 // plain handshake error, since a 101 status error has no sensible client response.
 async fn dial(
-    client: &wreq::Client,
+    client: &crate::net::Client,
     target: &Target,
     headers: &HeaderMap,
     capture: &WsCapture,
@@ -1456,7 +1456,7 @@ struct Rejection {
 const BAD_HANDSHAKE: &str = "websocket: bad handshake";
 
 async fn dial_once(
-    client: &wreq::Client,
+    client: &crate::net::Client,
     target: &Target,
     headers: &HeaderMap,
 ) -> Result<(codex_ws::WebSocket, HeaderMap), Dial> {
@@ -1469,7 +1469,7 @@ async fn dial_once(
         let mut res = builder
             .send()
             .await
-            // wreq's error text includes the URL, and a configured base-url can carry a key
+            // The client's error text includes the URL, and a configured base-url can carry a key
             // in its query; the error reaches the client and the request log.
             .map_err(|e| {
                 Dial::Failed(plain(format!(
@@ -1480,7 +1480,10 @@ async fn dial_once(
         let status = res.status().as_u16();
         let handshake = res.headers().clone();
         if status != 101 {
-            let inner = std::mem::replace(&mut *res, wreq::Response::from(http::Response::new(Vec::<u8>::new())));
+            let inner = std::mem::replace(
+                &mut *res,
+                crate::net::Response::from(http::Response::new(Vec::<u8>::new())),
+            );
             let mut body = Vec::new();
             let mut stream = inner.bytes_stream();
             while let Some(Ok(chunk)) = stream.next().await {

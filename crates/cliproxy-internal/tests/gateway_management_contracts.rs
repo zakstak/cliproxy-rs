@@ -633,7 +633,7 @@ mod access {
             json!({"allow_remote":true,"secret":"synthetic-secret","trusted":["127.0.0.0/8"]}),
             forwarded_ban,
         ));
-        let client = wreq::Client::new();
+        let client = cliproxy_internal::net::Client::new();
         for (name, scenario, steps) in cases {
             let dir = std::env::temp_dir().join(format!("cpa-access-policy-{name}-{}", std::process::id()));
             let (base, server) = serve(state(&dir, &scenario)).await;
@@ -642,7 +642,7 @@ mod access {
                     .get(format!("{base}/v8/management/config"))
                     .header("X-Test-Peer", step.peer);
                 for (key, value) in step.headers {
-                    request = request.header(key, wreq::header::HeaderValue::from_bytes(value.as_bytes()).unwrap());
+                    request = request.header(key, http::HeaderValue::from_bytes(value.as_bytes()).unwrap());
                 }
                 let response = request.send().await.unwrap();
                 let status = response.status().as_u16();
@@ -678,10 +678,7 @@ mod routes {
         let dir = std::env::temp_dir().join(format!("cpa-management-routes-{}", std::process::id()));
         let state = super::access::state(&dir, &json!({"secret":"synthetic-secret","allow_remote":false}));
         let (base, server) = super::access::serve(state).await;
-        let client = wreq::Client::builder()
-            .redirect(wreq::redirect::Policy::none())
-            .build()
-            .unwrap();
+        let client = cliproxy_internal::net::Client::builder().build().unwrap();
         for (method, path, key, peer, status, version) in [
             ("GET", "/v8/management/unknown", None, "127.0.0.1:1", 404, false),
             (
@@ -821,7 +818,7 @@ mod routes {
     #[tokio::test]
     async fn management_availability_changes_on_reload_with_environment_override() {
         let hash = bcrypt::hash("synthetic-secret", 4).unwrap();
-        let client = wreq::Client::new();
+        let client = cliproxy_internal::net::Client::new();
         for (name, seed, key, initial_status, after_status) in [
             ("none", json!({"allow_remote":false}), "synthetic-secret", 404, 404),
             (
@@ -910,7 +907,7 @@ mod config_contract {
         pub(super) path: std::path::PathBuf,
         pub(super) base: String,
         task: tokio::task::JoinHandle<()>,
-        pub(super) client: wreq::Client,
+        pub(super) client: cliproxy_internal::net::Client,
         pub(super) runtime: Arc<cliproxy_internal::runtime::Runtime>,
     }
 
@@ -962,7 +959,7 @@ mod config_contract {
                 path,
                 base,
                 task,
-                client: wreq::Client::new(),
+                client: cliproxy_internal::net::Client::new(),
                 runtime,
             }
         }

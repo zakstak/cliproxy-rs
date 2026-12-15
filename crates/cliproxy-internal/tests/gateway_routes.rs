@@ -177,8 +177,8 @@ async fn proxy(config: &str, credentials: Vec<Credential>) -> Proxy {
     Proxy { url, seen, rt }
 }
 
-async fn post(url: &str, path: &str, body: &str) -> (u16, wreq::header::HeaderMap, String) {
-    let res = wreq::Client::new()
+async fn post(url: &str, path: &str, body: &str) -> (u16, http::HeaderMap, String) {
+    let res = cliproxy_internal::net::Client::new()
         .post(format!("{url}{path}"))
         .header("authorization", "Bearer client-key")
         .body(body.to_owned())
@@ -264,7 +264,7 @@ async fn nonstream_keepalive_commits_before_a_held_upstream_finishes() {
         ("fake-held-bad", "/v1/messages", "slow_error"),
     ] {
         let p = proxy(every_second, vec![oauth("a.json", token, serde_json::json!({}))]).await;
-        let res = wreq::Client::new()
+        let res = cliproxy_internal::net::Client::new()
             .post(format!("{}{path}", p.url))
             .header("authorization", "Bearer client-key")
             .body(body.clone())
@@ -311,22 +311,22 @@ async fn nonstream_keepalive_commits_before_a_held_upstream_finishes() {
 #[tokio::test]
 async fn unmatched_methods_have_no_route_and_matched_routes_require_authentication() {
     let p = proxy("", vec![oauth("a.json", "fake-ok", serde_json::json!({}))]).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (method, path) in [
-        (wreq::Method::GET, "/v1/chat/completions"),
-        (wreq::Method::PUT, "/v1/models"),
-        (wreq::Method::DELETE, "/v1/messages"),
-        (wreq::Method::HEAD, "/v1/models"),
-        (wreq::Method::HEAD, "/v1/models/gpt-5"),
-        (wreq::Method::POST, "/v1/models/gpt-5"),
-        (wreq::Method::HEAD, "/"),
-        (wreq::Method::POST, "/healthz"),
+        (cliproxy_internal::net::Method::GET, "/v1/chat/completions"),
+        (cliproxy_internal::net::Method::PUT, "/v1/models"),
+        (cliproxy_internal::net::Method::DELETE, "/v1/messages"),
+        (cliproxy_internal::net::Method::HEAD, "/v1/models"),
+        (cliproxy_internal::net::Method::HEAD, "/v1/models/gpt-5"),
+        (cliproxy_internal::net::Method::POST, "/v1/models/gpt-5"),
+        (cliproxy_internal::net::Method::HEAD, "/"),
+        (cliproxy_internal::net::Method::POST, "/healthz"),
         // Only Claude Code's HEAD probe is registered on `/api/hello` (#232).
-        (wreq::Method::GET, "/api/hello"),
-        (wreq::Method::POST, "/api/hello"),
-        (wreq::Method::HEAD, "/api/hello/"),
-        (wreq::Method::HEAD, "/api/nothing"),
-        (wreq::Method::GET, "/v2/nothing"),
+        (cliproxy_internal::net::Method::GET, "/api/hello"),
+        (cliproxy_internal::net::Method::POST, "/api/hello"),
+        (cliproxy_internal::net::Method::HEAD, "/api/hello/"),
+        (cliproxy_internal::net::Method::HEAD, "/api/nothing"),
+        (cliproxy_internal::net::Method::GET, "/v2/nothing"),
     ] {
         let res = client
             .request(method.clone(), format!("{}{path}", p.url))
@@ -345,8 +345,8 @@ async fn unmatched_methods_have_no_route_and_matched_routes_require_authenticati
     }
     // NoRoute runs no group middleware: no client key is asked for.
     for (method, path) in [
-        (wreq::Method::GET, "/v2/nothing"),
-        (wreq::Method::GET, "/v1/chat/completions"),
+        (cliproxy_internal::net::Method::GET, "/v2/nothing"),
+        (cliproxy_internal::net::Method::GET, "/v1/chat/completions"),
     ] {
         let res = client
             .request(method.clone(), format!("{}{path}", p.url))
@@ -363,7 +363,10 @@ async fn unmatched_methods_have_no_route_and_matched_routes_require_authenticati
             "{path}: matched routes still require the key"
         );
     }
-    for (method, path) in [(wreq::Method::HEAD, "/healthz"), (wreq::Method::GET, "/v1/models")] {
+    for (method, path) in [
+        (cliproxy_internal::net::Method::HEAD, "/healthz"),
+        (cliproxy_internal::net::Method::GET, "/v1/models"),
+    ] {
         let res = client
             .request(method.clone(), format!("{}{path}", p.url))
             .header("authorization", "Bearer client-key")
@@ -380,7 +383,7 @@ async fn unmatched_methods_have_no_route_and_matched_routes_require_authenticati
 #[tokio::test]
 async fn claude_code_startup_probe_gets_an_empty_200() {
     let p = proxy("", Vec::new()).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for key in [None, Some("Bearer client-key"), Some("Bearer wrong-key")] {
         let mut request = client.head(format!("{}/api/hello", p.url));
         if let Some(key) = key {
@@ -629,7 +632,7 @@ async fn anthropic_model_list_cloaking_reads_the_shared_setting() {
             revision: 0,
         };
         let p = proxy(config, vec![key]).await;
-        let models: Value = wreq::Client::new()
+        let models: Value = cliproxy_internal::net::Client::new()
             .get(format!("{}/v1/models", p.url))
             .header("authorization", "Bearer client-key")
             .header("anthropic-version", "2023-06-01")
@@ -691,7 +694,7 @@ async fn config_models_alias_and_force_mapping_reach_upstream_and_client() {
     let reply: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(reply["model"], "friendly", "force-mapping rewrites the response model");
     // The registry lists the alias and its prefixed copy, not the upstream name.
-    let models: Value = wreq::Client::new()
+    let models: Value = cliproxy_internal::net::Client::new()
         .get(format!("{}/v1/models", p.url))
         .header("authorization", "Bearer client-key")
         .send()
@@ -721,7 +724,7 @@ async fn config_models_alias_and_force_mapping_reach_upstream_and_client() {
 #[tokio::test]
 async fn discovery_health_and_error_routes_keep_their_public_contracts() {
     let p = proxy("", vec![oauth("a.json", "fake-ok", serde_json::json!({}))]).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let head = client.head(format!("{}/healthz", p.url)).send().await.unwrap();
     assert_eq!(head.status().as_u16(), 200);
     assert_eq!(head.text().await.unwrap(), "");
@@ -853,7 +856,7 @@ async fn expired_token_is_used_then_refreshed_once_after_401() {
     let mut credential = Credential::from_file(&dir, &path, metadata.as_object().unwrap().clone()).unwrap();
     credential.attributes.insert("base_url".into(), upstream_url.clone());
     let oauth = cliproxy_internal::providers::oauth::OAuth::with_endpoints(
-        wreq::Client::new(),
+        cliproxy_internal::net::Client::new(),
         &format!("{upstream_url}/token"),
         &format!("{upstream_url}/profile"),
         &format!("{upstream_url}/roles"),
@@ -911,7 +914,7 @@ async fn a_siwc_map_never_refreshes_a_claude_credential_after_401() {
     let mut credential = Credential::from_file(&dir, &path, metadata.as_object().unwrap().clone()).unwrap();
     credential.attributes.insert("base_url".into(), upstream_url.clone());
     let oauth = cliproxy_internal::providers::oauth::OAuth::with_endpoints(
-        wreq::Client::new(),
+        cliproxy_internal::net::Client::new(),
         &format!("{upstream_url}/token"),
         &format!("{upstream_url}/profile"),
         &format!("{upstream_url}/roles"),
@@ -1129,7 +1132,7 @@ async fn bootstrap_retries_rerun_a_stream_that_broke_before_its_first_payload() 
 #[tokio::test]
 async fn responses_have_consistent_entity_framing_and_head_is_bodiless() {
     let (url, _, _) = scripted_proxy("", &["fake-a"], vec![json_reply()]).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let res = client
         .get(format!("{url}/v1/models"))
         .header("authorization", "Bearer client-key")
@@ -1179,7 +1182,7 @@ async fn route_metadata_uses_stable_low_cardinality_templates() {
         .route("/v1/videos/{request_id}", axum::routing::post(echo))
         .route("/v1/images/generations", axum::routing::post(echo));
     let url = serve(app).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     for (path, expected) in [
         ("/v1/assets/nested/item", "/v1/assets/*action"),
         ("/v1/videos/abc", "/v1/videos/:request_id"),
@@ -1391,7 +1394,7 @@ async fn responses_route_prepares_codex_orphan_delegation() {
     let input = r#"[{"type":"function_call","call_id":"c1","name":"create_thread","namespace":"codex_app","arguments":"{}"},{"type":"function_call_output","call_id":"c1","name":"create_thread","namespace":"codex_app","output":"paired"},{"type":"function_call_output","call_id":"c1","name":"create_thread","namespace":"codex_app","output":"second <one>"}]"#;
     let body = format!(r#"{{"model":"{MODEL}","input":{input}}}"#);
     let send = |url: String, body: String| async move {
-        let res = wreq::Client::new()
+        let res = cliproxy_internal::net::Client::new()
             .post(format!("{url}/v1/responses"))
             .header("authorization", "Bearer client-key")
             .header("x-openai-subagent", "collab_spawn")

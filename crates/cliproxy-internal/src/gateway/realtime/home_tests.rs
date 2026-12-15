@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use crate::credential::Credential;
 use crate::execution::{ExecError, FailureScope};
+use crate::net::ws::message::Message;
 use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use futures_util::future::BoxFuture;
 use tokio::sync::Notify;
-use wreq::ws::message::Message;
 
 use super::relay::{CloseHandler, Hold, MediaRelay, MediaSession, NewSession, RelayError, Route};
 use super::*;
@@ -208,8 +208,8 @@ async fn start_rt(
     );
     let upstream_url = serve(upstream).await;
     let executor = crate::providers::codex::CodexExecutor::with_client(
-        wreq::Client::new(),
-        crate::providers::codex_oauth::CodexOAuth::new(wreq::Client::new()),
+        crate::net::Client::new(),
+        crate::providers::codex_oauth::CodexOAuth::new(crate::net::Client::new()),
     )
     .with_live_endpoints(
         format!("{upstream_url}/calls"),
@@ -246,11 +246,11 @@ async fn start_rt(
 const BOUNDARY: &str = "home-live-boundary";
 const HOUR: Duration = Duration::from_secs(3600);
 
-async fn post_live(proxy: &str, model: &str) -> wreq::Response {
+async fn post_live(proxy: &str, model: &str) -> crate::net::Response {
     let body = format!(
         "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"sdp\"\r\n\r\nv=0\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"session\"\r\n\r\n{{\"model\":\"{model}\"}}\r\n--{BOUNDARY}--\r\n"
     );
-    wreq::Client::new()
+    crate::net::Client::new()
         .post(format!("{proxy}/v1/live"))
         .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
         .body(body)
@@ -260,8 +260,8 @@ async fn post_live(proxy: &str, model: &str) -> wreq::Response {
 }
 
 /// Opens a WebSocket through the proxy and checks one echo.
-async fn open_socket(proxy: &str, path: &str) -> wreq::ws::WebSocket {
-    let response = wreq::Client::new()
+async fn open_socket(proxy: &str, path: &str) -> crate::net::ws::WebSocket {
+    let response = crate::net::Client::new()
         .websocket(format!("ws{}{path}", proxy.trim_start_matches("http")))
         .send()
         .await
@@ -315,7 +315,7 @@ async fn live_model_goes_to_home_and_the_call_holds_its_credential() {
     assert_eq!(call.model, "future-live-model");
 
     // The hangup uses the held credential; ending the call ends the selection.
-    let hangup = wreq::Client::new()
+    let hangup = crate::net::Client::new()
         .post(format!("{proxy}/v1/realtime/calls/call-123/hangup"))
         .send()
         .await
@@ -621,7 +621,7 @@ async fn direct_websocket_holds_its_selection_while_open() {
     assert_eq!(seen.lock().unwrap()[0].1, "Bearer home-codex-live-token");
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(home.log().is_empty(), "held while the socket is open");
-    socket.send(Message::close(None)).await.unwrap();
+    socket.send(Message::Close(None)).await.unwrap();
     drop(socket);
     eventually("the closed socket released its selection", || {
         home.log() == ["home-codex-live"]
@@ -633,7 +633,7 @@ async fn direct_websocket_holds_its_selection_while_open() {
 async fn a_failed_direct_dial_releases_its_selection() {
     let home = FakeHome::with(vec![live_credential()]);
     let (proxy, _, _) = start(home.clone(), None, HOUR, None).await;
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .websocket(format!(
             "ws{}/v1/realtime?model=fail-model",
             proxy.trim_start_matches("http")
@@ -661,7 +661,7 @@ async fn sideband_uses_the_held_home_credential() {
     assert!(dial.0.ends_with("/call-123"), "{dial:?}");
     assert_eq!(dial.1, "Bearer home-codex-live-token");
     assert!(home.log().is_empty());
-    socket.send(Message::close(None)).await.unwrap();
+    socket.send(Message::Close(None)).await.unwrap();
     drop(socket);
     eventually("the finished sideband ended the call and its selection", || {
         live.calls.peek("call-123").is_none() && home.log() == ["home-codex-live"]
@@ -676,7 +676,7 @@ async fn sideband_refuses_a_call_whose_selection_ended() {
     let (proxy, live, _) = start(home.clone(), Some("/v1/live/call-123"), HOUR, None).await;
     assert_eq!(post_live(&proxy, "gpt-live-1-codex").await.status().as_u16(), 201);
     drop(live.calls.peek("call-123").unwrap().home.as_ref().unwrap().end());
-    let response = wreq::Client::new()
+    let response = crate::net::Client::new()
         .get(format!("{proxy}/v1/live/call-123"))
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")
@@ -721,7 +721,7 @@ async fn sideband_without_a_held_selection_picks_pinned() {
     );
     assert_eq!(seen.lock().unwrap().last().unwrap().1, "Bearer pinned-oauth-token");
     assert!(home.log().is_empty(), "held while the sideband runs");
-    socket.send(Message::close(None)).await.unwrap();
+    socket.send(Message::Close(None)).await.unwrap();
     drop(socket);
     eventually("the sideband's pick ended with it", || home.log() == ["pinned-oauth"]).await;
 }
@@ -764,7 +764,7 @@ async fn a_hangup_pick_ends_after_the_call_media_closed() {
             ..calls::Call::default()
         },
     );
-    let hangup = wreq::Client::new()
+    let hangup = crate::net::Client::new()
         .post(format!("{proxy}/v1/realtime/calls/call-plain/hangup"))
         .send()
         .await
@@ -803,7 +803,7 @@ async fn a_sideband_pick_ends_after_the_call_media_closed() {
     );
     let mut socket = open_socket(&proxy, "/v1/live/call-plain").await;
     assert_eq!(home.requests().len(), 1);
-    socket.send(Message::close(None)).await.unwrap();
+    socket.send(Message::Close(None)).await.unwrap();
     drop(socket);
     eventually("the sideband ended the call", || {
         live.calls.peek("call-plain").is_none() && home.log() == ["media_closed"]
@@ -883,7 +883,7 @@ async fn home_unauthorized_records_carry_the_home_client_key() {
     // Call creation.
     assert_eq!(post_live(&proxy, "gpt-live-1-codex").await.status().as_u16(), 401);
     // The direct socket's dial.
-    let dial = wreq::Client::new()
+    let dial = crate::net::Client::new()
         .websocket(format!(
             "ws{}/v1/realtime?model=gpt-realtime",
             proxy.trim_start_matches("http")
@@ -905,7 +905,7 @@ async fn home_unauthorized_records_carry_the_home_client_key() {
     let (proxy, _, _, rt) = start_rt(home, Some("/v1/live/unauth-call"), HOUR, None).await;
     rt.usage_queue().configure(true, &usage);
     assert_eq!(post_live(&proxy, "gpt-live-1-codex").await.status().as_u16(), 201);
-    let hangup = wreq::Client::new()
+    let hangup = crate::net::Client::new()
         .post(format!("{proxy}/v1/realtime/calls/unauth-call/hangup"))
         .send()
         .await

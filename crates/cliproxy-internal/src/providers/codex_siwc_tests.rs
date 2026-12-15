@@ -104,7 +104,7 @@ fn binding_replaces_only_the_siwc_partition_and_enable_flag() {
 }
 
 async fn oauth(mock: &Mock) -> CodexOAuth {
-    CodexOAuth::new(wreq::Client::new()).with_siwc_token_url(&format!("{}/api/accounts/oauth/token", mock.url))
+    CodexOAuth::new(crate::net::Client::new()).with_siwc_token_url(&format!("{}/api/accounts/oauth/token", mock.url))
 }
 
 #[tokio::test]

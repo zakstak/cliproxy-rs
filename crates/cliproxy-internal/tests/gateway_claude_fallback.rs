@@ -124,7 +124,7 @@ async fn proxy(
 }
 
 async fn post(url: &str, path: &str, body: Value) -> (u16, Vec<u8>) {
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{url}{path}"))
         .header("x-api-key", "client-key")
         .header("authorization", "Bearer client-key")

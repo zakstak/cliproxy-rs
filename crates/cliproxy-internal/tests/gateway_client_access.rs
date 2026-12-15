@@ -45,7 +45,7 @@ impl Drop for Server {
 
 struct Reply {
     status: u16,
-    headers: wreq::header::HeaderMap,
+    headers: http::HeaderMap,
     body: String,
 }
 
@@ -114,7 +114,8 @@ async fn serve(extra: &str) -> Server {
 }
 
 async fn send(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
-    let mut req = wreq::Client::new().request(method.parse().unwrap(), format!("{}{path}", server.base));
+    let mut req =
+        cliproxy_internal::net::Client::new().request(method.parse().unwrap(), format!("{}{path}", server.base));
     for (name, value) in headers {
         req = req.header(*name, *value);
     }

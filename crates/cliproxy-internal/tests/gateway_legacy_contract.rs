@@ -79,10 +79,13 @@ async fn v0_aliases_match_v8_and_lists_carry_live_auth_indexes() {
     let yaml = "config-version: 8\nmanagement:\n  secret-key: '$HASH'\napi-keys:\n  claude:\n    - name: g\n      keys: [{api-key: fake-g1}, {api-key: fake-g2}]\n  codex:\n    - name: v\n      base-url: http://127.0.0.1:9/v1\n      keys: [{api-key: fake-v1}]\n";
     std::fs::write(&path, with_auth_dir(&yaml.replace("$HASH", &hash), &dir)).unwrap();
     let (base, server) = serve(&path).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let get = |method: &str, path: &str| {
         client
-            .request(method.parse::<wreq::Method>().unwrap(), format!("{base}{path}"))
+            .request(
+                method.parse::<cliproxy_internal::net::Method>().unwrap(),
+                format!("{base}{path}"),
+            )
             .bearer_auth("fake-secret")
             .send()
     };
@@ -180,7 +183,7 @@ async fn v0_writes_preserve_comments_and_report_failed_saves() {
     );
     std::fs::write(&path, with_auth_dir(&yaml, &dir)).unwrap();
     let (base, server) = serve(&path).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let send = |method: &str, route: &str, body: &str| {
         client
             .request(method.parse().unwrap(), format!("{base}/v0/management{route}"))
@@ -239,7 +242,7 @@ async fn v0_yaml_upload_validates_before_replacing_hashes_keys_and_reloads_acces
     let yaml = format!("config-version: 8\nmanagement:\n  secret-key: '{hash}'\n");
     std::fs::write(&path, with_auth_dir(&yaml, &dir)).unwrap();
     let (base, server) = serve(&path).await;
-    let client = wreq::Client::new();
+    let client = cliproxy_internal::net::Client::new();
     let put = |body: &str| {
         client
             .put(format!("{base}/v0/management/config.yaml"))
@@ -304,7 +307,7 @@ struct ContractHarness {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
     base: String,
-    client: wreq::Client,
+    client: cliproxy_internal::net::Client,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -334,7 +337,7 @@ impl ContractHarness {
             dir,
             path,
             base,
-            client: wreq::Client::new(),
+            client: cliproxy_internal::net::Client::new(),
             server,
         }
     }
@@ -343,7 +346,7 @@ impl ContractHarness {
         let response = self
             .client
             .request(
-                method.parse::<wreq::Method>().unwrap(),
+                method.parse::<cliproxy_internal::net::Method>().unwrap(),
                 format!("{}/v0/management{route}", self.base),
             )
             .bearer_auth("fake-secret")

@@ -137,7 +137,7 @@ async fn post_to(url: &str, path: &str, session: Option<&str>) -> Reply {
 
 async fn post_model(url: &str, path: &str, model: &str, session: Option<&str>) -> Reply {
     let body = json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    let mut request = wreq::Client::new()
+    let mut request = cliproxy_internal::net::Client::new()
         .post(format!("{url}{path}"))
         .header("x-api-key", "client-key")
         .header("content-type", "application/json");

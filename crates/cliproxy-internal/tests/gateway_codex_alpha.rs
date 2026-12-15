@@ -55,8 +55,11 @@ async fn alpha_search_uses_policy_eligible_credential_and_passes_upstream_throug
         )
         .with_state(seen.clone());
     let upstream_url = serve(upstream).await;
-    let executor = CodexExecutor::with_client(wreq::Client::new(), CodexOAuth::new(wreq::Client::new()))
-        .with_alpha_base_url(format!("{upstream_url}/backend-api/codex"));
+    let executor = CodexExecutor::with_client(
+        cliproxy_internal::net::Client::new(),
+        CodexOAuth::new(cliproxy_internal::net::Client::new()),
+    )
+    .with_alpha_base_url(format!("{upstream_url}/backend-api/codex"));
     let credentials = vec![
         // An API key without alpha-search would be picked first by round-robin order.
         credential(
@@ -90,7 +93,7 @@ async fn alpha_search_uses_policy_eligible_credential_and_passes_upstream_throug
     ));
     let proxy = serve(router(rt)).await;
     // Go selects with the route model: no credential registers this one (auth_not_found).
-    let unknown = wreq::Client::new()
+    let unknown = cliproxy_internal::net::Client::new()
         .post(format!("{proxy}/backend-api/codex/alpha/search"))
         // Duplicate `id` must not hide the model from selection (Go keeps both fields).
         .body(r#"{"id":"s-1","id":"s-1","model":"gpt-5.4","query":"q"}"#)
@@ -103,7 +106,7 @@ async fn alpha_search_uses_policy_eligible_credential_and_passes_upstream_throug
         r#"{"error":"auth_not_found: no auth available"}"#
     );
     assert!(seen.lock().unwrap().is_empty());
-    let response = wreq::Client::new()
+    let response = cliproxy_internal::net::Client::new()
         .post(format!("{proxy}/backend-api/codex/alpha/search"))
         .header("user-agent", "codex_cli_rs/0.150.0")
         .header("version", "0.150.0")
