@@ -129,7 +129,7 @@ pub(crate) struct Dialer {
     pub(crate) tls: Arc<rustls::ClientConfig>,
     /// TLS to an `https://` proxy: the same trust, no ALPN.
     pub(crate) proxy_tls: Arc<rustls::ClientConfig>,
-    /// Bounds each TLS handshake (`requests.tls-handshake-timeout-seconds`).
+    /// Bounds the whole setup of each connection (`requests.tls-handshake-timeout-seconds`).
     pub(crate) handshake_timeout: Option<Duration>,
 }
 
@@ -158,28 +158,36 @@ impl Service<Uri> for DialService {
 }
 
 impl Dialer {
+    /// One connection. With a bound ([`Self::handshake_timeout`]) the whole setup
+    /// shares one deadline, as wreq's connect timeout did: DNS and TCP, the proxy's
+    /// setup (TCP, TLS, the `CONNECT` or SOCKS exchange) and the TLS handshake. A missed
+    /// deadline is reported for the step it stopped (connect, proxy or TLS).
     async fn dial(&self, dst: Uri) -> Result<Conn, BoxError> {
+        let deadline = self.handshake_timeout.map(|bound| tokio::time::Instant::now() + bound);
         let host = dst.host().ok_or("URL has no host")?.to_owned();
         let https = dst.scheme_str() == Some("https");
         let stream: Box<dyn Io> = match self.proxies.intercept(&dst) {
-            None => Box::new(self.tcp.clone().call(dst.clone()).await?.into_inner()),
+            None => {
+                let tcp = by(deadline, self.tcp.clone().call(dst.clone()), |_| {
+                    Box::new(TimedOut) as BoxError
+                })
+                .await?;
+                Box::new(tcp.into_inner())
+            }
             Some(intercept) => {
-                let setup = self.through_proxy(&intercept, &dst, https);
-                // With a handshake bound, the proxy's own setup (its TCP connect, TLS,
-                // and the CONNECT or SOCKS exchange) is bounded too, as wreq's connect
-                // timeout bounded it: a proxy that accepts and never answers fails.
-                match self.handshake_timeout {
-                    Some(bound) => tokio::time::timeout(bound, setup)
-                        .await
-                        .unwrap_or_else(|_| Err(proxy_error(TimedOut)))?,
-                    None => setup.await?,
-                }
+                by(deadline, self.through_proxy(&intercept, &dst, https), |_| {
+                    proxy_error(TimedOut)
+                })
+                .await?
             }
         };
         if !https {
             return Ok(Conn { io: stream, h2: false });
         }
-        let tls = self.handshake(self.tls.clone(), &host, stream).await?;
+        let tls = by(deadline, self.handshake(self.tls.clone(), &host, stream), |_| {
+            Box::new(Tls(Box::new(TimedOut))) as BoxError
+        })
+        .await?;
         let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok(Conn { io: Box::new(tls), h2 })
     }
@@ -227,14 +235,13 @@ impl Dialer {
         host: &str,
         stream: Box<dyn Io>,
     ) -> Result<tokio_rustls::client::TlsStream<Box<dyn Io>>, BoxError> {
-        handshake(config, host, stream, self.handshake_timeout).await
+        handshake(config, host, stream).await
     }
 
     fn proxy_stream(&self) -> ProxyStream {
         ProxyStream {
             tcp: self.tcp.clone(),
             tls: self.proxy_tls.clone(),
-            handshake_timeout: self.handshake_timeout,
         }
     }
 
@@ -268,23 +275,32 @@ fn proxy_error(e: impl Into<BoxError>) -> BoxError {
     Box::new(ProxyConnect(e.into()))
 }
 
-/// The TLS handshake over `stream`, bounded by `timeout`.
+/// `step`, failing with `late()` once `deadline` passes.
+async fn by<T, E: Into<BoxError>>(
+    deadline: Option<tokio::time::Instant>,
+    step: impl Future<Output = Result<T, E>>,
+    late: impl FnOnce(tokio::time::error::Elapsed) -> BoxError,
+) -> Result<T, BoxError> {
+    match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, step).await {
+            Ok(result) => result.map_err(Into::into),
+            Err(elapsed) => Err(late(elapsed)),
+        },
+        None => step.await.map_err(Into::into),
+    }
+}
+
+/// The TLS handshake over `stream`.
 pub(crate) async fn handshake(
     config: Arc<rustls::ClientConfig>,
     host: &str,
     stream: Box<dyn Io>,
-    timeout: Option<Duration>,
 ) -> Result<tokio_rustls::client::TlsStream<Box<dyn Io>>, BoxError> {
     let name = super::tls::server_name(host).map_err(|e| Box::new(Tls(Box::new(e))) as BoxError)?;
-    let connecting = tokio_rustls::TlsConnector::from(config).connect(name, stream);
-    let result = match timeout {
-        Some(timeout) => match tokio::time::timeout(timeout, connecting).await {
-            Ok(result) => result,
-            Err(_) => return Err(Box::new(Tls(Box::new(TimedOut)))),
-        },
-        None => connecting.await,
-    };
-    result.map_err(|e| Box::new(Tls(Box::new(e))) as BoxError)
+    tokio_rustls::TlsConnector::from(config)
+        .connect(name, stream)
+        .await
+        .map_err(|e| Box::new(Tls(Box::new(e))) as BoxError)
 }
 
 /// The connection to a proxy itself: TCP, then TLS for an `https://` proxy.
@@ -292,7 +308,6 @@ pub(crate) async fn handshake(
 struct ProxyStream {
     tcp: HttpConnector<Resolve>,
     tls: Arc<rustls::ClientConfig>,
-    handshake_timeout: Option<Duration>,
 }
 
 impl Service<Uri> for ProxyStream {
@@ -312,7 +327,7 @@ impl Service<Uri> for ProxyStream {
                 return Ok(TokioIo::new(tcp));
             }
             let host = proxy.host().ok_or("proxy URL has no host")?;
-            let tls = handshake(this.tls, host, tcp, this.handshake_timeout).await?;
+            let tls = handshake(this.tls, host, tcp).await?;
             Ok(TokioIo::new(Box::new(tls) as Box<dyn Io>))
         })
     }

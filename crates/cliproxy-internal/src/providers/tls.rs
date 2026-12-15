@@ -50,12 +50,10 @@ pub(crate) fn handshake_timeout(cfg: &Config) -> Option<Duration> {
     })
 }
 
-/// Bounds connection setup with `handshake`: each TLS handshake, as Go's
-/// `TLSHandshakeTimeout` does (with the origin and with an `https://` proxy), and, through
-/// a proxy, the proxy's whole setup (its TCP connect, TLS and the `CONNECT` or SOCKS
-/// exchange), as wreq's connect timeout did. A direct connection's DNS lookup and TCP
-/// connect stay unbounded, as in Go, and a request whose connection is up is never
-/// limited by it.
+/// Bounds the whole setup of each new connection with `handshake`, as this proxy's
+/// connect timeout did before rustls: DNS, the TCP connect, a proxy's setup (TCP, TLS,
+/// `CONNECT` or SOCKS) and the TLS handshake. Go bounds only the TLS handshake
+/// (`TLSHandshakeTimeout`). A request whose connection is up is never limited by it.
 pub(crate) fn bound_handshake(
     builder: crate::net::ClientBuilder,
     handshake: Option<Duration>,

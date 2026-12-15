@@ -528,8 +528,9 @@ impl ClientBuilder {
     /// The proxies curl's environment variables name (`HTTP_PROXY`, `HTTPS_PROXY`,
     /// `ALL_PROXY`, `NO_PROXY`, upper or lower case), as wreq and reqwest read them by
     /// default: http, https, socks4, socks4a, socks5 and socks5h, a portless one on its
-    /// scheme's port (SOCKS: 1080). Go's own environment rules are
-    /// [`crate::providers::proxy`]'s.
+    /// scheme's port (SOCKS: 1080). A variable with another scheme or no host is
+    /// ignored, as wreq 6.0.0-rc.31's reader (`proxy/matcher.rs` `parse_env_uri`)
+    /// ignored it. Go's own environment rules are [`crate::providers::proxy`]'s.
     pub fn system_proxy(mut self) -> Self {
         self.proxy = ProxySetting::System;
         self
@@ -586,9 +587,9 @@ impl ClientBuilder {
         self
     }
 
-    /// Bounds each TLS handshake, to the origin and to an `https://` proxy, and the
-    /// whole setup of a proxied connection (TCP to the proxy, its TLS, and the `CONNECT`
-    /// or SOCKS exchange). A direct connection's DNS lookup and TCP connect are not
+    /// Bounds the whole setup of each new connection with one deadline, as wreq's
+    /// connect timeout did: DNS, the TCP connect, a proxy's setup (TCP, TLS, `CONNECT`
+    /// or SOCKS) and the TLS handshake. Requests on an established connection are never
     /// bounded by it.
     pub fn tls_handshake_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.handshake_timeout = timeout.into();

@@ -661,134 +661,6 @@ mod tests {
         reply.len() >= 9 && reply[3] == 4
     }
 
-    /// One DER element: `tag`, its definite length, `content`.
-    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag];
-        let len = content.len();
-        if len < 0x80 {
-            out.push(len as u8);
-        } else {
-            let bytes: Vec<u8> = len.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
-            out.push(0x80 | bytes.len() as u8);
-            out.extend_from_slice(&bytes);
-        }
-        out.extend_from_slice(content);
-        out
-    }
-
-    fn pem(label: &str, der: &[u8]) -> String {
-        use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(der);
-        let lines: Vec<&str> = encoded
-            .as_bytes()
-            .chunks(64)
-            .map(|c| std::str::from_utf8(c).unwrap())
-            .collect();
-        format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
-    }
-
-    /// A self-signed ECDSA P-521 certificate for `127.0.0.1` (rcgen cannot make one on
-    /// ring), and its key: (certificate PEM, PKCS#8 key PEM, SEC1 key PEM, key).
-    fn p521_certificate() -> (String, String, String, p521::SecretKey) {
-        use p521::ecdsa::signature::Signer as _;
-        use p521::pkcs8::{EncodePrivateKey, EncodePublicKey};
-        let secret = p521::SecretKey::random(&mut p521::elliptic_curve::rand_core::OsRng);
-        let spki = secret.public_key().to_public_key_der().unwrap();
-        // ecdsa-with-SHA512, and the name CN=127.0.0.1.
-        let algorithm = der(0x30, &der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04]));
-        let cn = [der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, b"127.0.0.1")].concat();
-        let name = der(0x30, &der(0x31, &der(0x30, &cn)));
-        let validity = der(
-            0x30,
-            &[der(0x17, b"250101000000Z"), der(0x17, b"491231235959Z")].concat(),
-        );
-        // subjectAltName: IP 127.0.0.1.
-        let san = der(0x30, &der(0x87, &[127, 0, 0, 1]));
-        let extension = der(0x30, &[der(0x06, &[0x55, 0x1d, 0x11]), der(0x04, &san)].concat());
-        let tbs = der(
-            0x30,
-            &[
-                der(0xa0, &der(0x02, &[2])),
-                der(0x02, &[0x2a]),
-                algorithm.clone(),
-                name.clone(),
-                validity,
-                name,
-                spki.as_bytes().to_vec(),
-                der(0xa3, &der(0x30, &extension)),
-            ]
-            .concat(),
-        );
-        let signing = p521::ecdsa::SigningKey::from_bytes(&secret.to_bytes()).unwrap();
-        let signature: p521::ecdsa::Signature = signing.sign(&tbs);
-        let signature = signature.to_der();
-        let bits = [&[0u8][..], signature.as_bytes()].concat();
-        let certificate = der(0x30, &[tbs, algorithm, der(0x03, &bits)].concat());
-        let pkcs8 = secret.to_pkcs8_pem(p521::pkcs8::LineEnding::LF).unwrap().to_string();
-        let sec1 = secret.to_sec1_pem(p521::pkcs8::LineEnding::LF).unwrap().to_string();
-        (pem("CERTIFICATE", &certificate), pkcs8, sec1, secret)
-    }
-
-    /// Checks handshake signatures for ECDSA P-521 only (rustls's ring provider has no
-    /// P-521), and trusts any certificate.
-    #[derive(Debug)]
-    struct P521Only;
-
-    impl P521Only {
-        fn verify(
-            message: &[u8],
-            cert: &rustls::pki_types::CertificateDer<'_>,
-            dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            use p521::ecdsa::signature::Verifier as _;
-            let bad = || rustls::Error::General("bad P-521 signature".into());
-            if dss.scheme != rustls::SignatureScheme::ECDSA_NISTP521_SHA512 {
-                return Err(bad());
-            }
-            let (_, parsed) = x509_parser::parse_x509_certificate(cert).map_err(|_| bad())?;
-            let point = &parsed.public_key().subject_public_key.data;
-            let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(|_| bad())?;
-            let signature = p521::ecdsa::Signature::from_der(dss.signature()).map_err(|_| bad())?;
-            key.verify(message, &signature).map_err(|_| bad())?;
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-    }
-
-    impl rustls::client::danger::ServerCertVerifier for P521Only {
-        fn verify_server_cert(
-            &self,
-            _: &rustls::pki_types::CertificateDer<'_>,
-            _: &[rustls::pki_types::CertificateDer<'_>],
-            _: &rustls::pki_types::ServerName<'_>,
-            _: &[u8],
-            _: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &rustls::pki_types::CertificateDer<'_>,
-            dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Self::verify(message, cert, dss)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &rustls::pki_types::CertificateDer<'_>,
-            dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Self::verify(message, cert, dss)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            vec![rustls::SignatureScheme::ECDSA_NISTP521_SHA512]
-        }
-    }
-
     /// An existing ECDSA P-521 `server.tls.key`, PKCS#8 or SEC1, starts the listener,
     /// which then completes TLS 1.2 and 1.3 handshakes signed with it; a P-521 key that
     /// is not the certificate's is refused at startup.
@@ -796,7 +668,7 @@ mod tests {
     async fn serves_https_with_an_ecdsa_p521_key() {
         let dir = std::env::temp_dir().join(format!("cpa-tls-p521-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (cert, pkcs8, sec1, _) = p521_certificate();
+        let (cert, pkcs8, sec1, _) = crate::net::tls::testing::p521_certificate();
         let cert_path = dir.join("cert.pem");
         std::fs::write(&cert_path, cert).unwrap();
         for (form, key) in [("pkcs8", pkcs8), ("sec1", sec1)] {
@@ -817,7 +689,7 @@ mod tests {
                     .with_protocol_versions(&[version])
                     .unwrap()
                     .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(P521Only))
+                    .with_custom_certificate_verifier(Arc::new(crate::net::tls::testing::P521Only))
                     .with_no_client_auth();
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
                 let tcp = TcpStream::connect(addr).await.unwrap();
@@ -833,7 +705,7 @@ mod tests {
                 assert!(reply.starts_with("HTTP/1.1 200 OK"), "{form} {version:?}: {reply}");
             }
         }
-        let (_, other, _, _) = p521_certificate();
+        let (_, other, _, _) = crate::net::tls::testing::p521_certificate();
         let other_path = dir.join("other.pem");
         std::fs::write(&other_path, other).unwrap();
         let err = error(&format!(

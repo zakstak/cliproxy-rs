@@ -141,7 +141,9 @@ fn connector(cfg: &HomeTlsConfig) -> Result<Option<tokio_rustls::TlsConnector>> 
             let key = std::fs::read(key)
                 .map_err(|e| load(&e))
                 .and_then(|pem| crate::net::tls::pem_private_key(&pem).map_err(|e| load(&e)))?;
-            builder.with_client_auth_cert(chain, key).map_err(|e| load(&e))?
+            // Any key the listener takes, P-521 included (net::tls::certified_key).
+            let resolver = crate::net::tls::client_cert_resolver(chain, key).map_err(|e| load(&e))?;
+            builder.with_client_cert_resolver(resolver)
         }
         _ => {
             return Err(Error::Other(
@@ -150,4 +152,34 @@ fn connector(cfg: &HomeTlsConfig) -> Result<Option<tokio_rustls::TlsConnector>> 
         }
     };
     Ok(Some(tokio_rustls::TlsConnector::from(Arc::new(config))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Home client certificate with an ECDSA P-521 key (which ring cannot sign with)
+    /// authenticates the mTLS handshake: the server requires it and checks its signature.
+    #[tokio::test]
+    async fn a_p521_client_key_authenticates_over_mtls() {
+        let dir = std::env::temp_dir().join(format!("cpa-home-p521-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, _, sec1, _) = crate::net::tls::testing::p521_certificate();
+        let (cert_path, key_path) = (dir.join("client.crt"), dir.join("client.key"));
+        std::fs::write(&cert_path, &cert).unwrap();
+        std::fs::write(&key_path, sec1).unwrap();
+        let (addr, mut presented) = crate::net::tls::testing::p521_mtls_server().await;
+        let cfg = HomeTlsConfig {
+            enable: true,
+            insecure_skip_verify: true,
+            client_cert: Some(cert_path),
+            client_key: Some(key_path),
+            ..HomeTlsConfig::default()
+        };
+        let dialer = Dialer::new(&cfg, "127.0.0.1", addr.port(), "127.0.0.1", Duration::from_secs(10)).unwrap();
+        let _conn = dialer.dial().await.unwrap();
+        let chain = presented.recv().await.unwrap();
+        assert_eq!(chain, crate::net::tls::pem_certificates(cert.as_bytes()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

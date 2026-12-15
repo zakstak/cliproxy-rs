@@ -763,3 +763,67 @@ fn an_unusable_env_proxy_fails_the_build() {
             .is_ok()
     );
 }
+
+/// With a handshake bound, the whole setup of a direct connection shares it: a TCP
+/// connect the server never completes (its accept backlog is full) fails within it.
+#[tokio::test]
+async fn a_connect_that_never_completes_fails_within_the_handshake_bound() {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+    socket.listen(1).unwrap();
+    let addr = socket.local_addr().unwrap().as_socket().unwrap();
+    // Fill the backlog; the connection that does not complete proves it is full.
+    let mut held = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => held.push(stream),
+            Ok(Err(error)) => panic!("{error}"),
+            Err(_) => break,
+        }
+        assert!(held.len() < 64, "the backlog never filled");
+    }
+    let client = Client::builder()
+        .tls_handshake_timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(30), client.get(format!("https://{addr}/")).send())
+        .await
+        .expect("the bound ends the dial")
+        .unwrap_err();
+    assert!(
+        error.is_connect() && error.is_timeout() && !error.is_proxy_connect(),
+        "{error:?}"
+    );
+    drop((socket, held));
+}
+
+/// The shared client-certificate resolver signs with an ECDSA P-521 key (beyond ring)
+/// for a server that requires and checks client certificates, and refuses a key that
+/// is not the certificate's.
+#[tokio::test]
+async fn the_client_cert_resolver_signs_with_p521() {
+    let (cert, pkcs8, _, _) = tls::testing::p521_certificate();
+    let chain = tls::pem_certificates(cert.as_bytes()).unwrap();
+    let key = tls::pem_private_key(pkcs8.as_bytes()).unwrap();
+    let resolver = tls::client_cert_resolver(chain.clone(), key).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(tls::AcceptAnyCertificate::new())
+        .with_client_cert_resolver(resolver);
+    let (addr, mut presented) = tls::testing::p521_mtls_server().await;
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let _stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(tls::server_name("127.0.0.1").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(presented.recv().await.unwrap(), chain);
+
+    let (_, other, _, _) = tls::testing::p521_certificate();
+    let other = tls::pem_private_key(other.as_bytes()).unwrap();
+    assert!(matches!(
+        tls::client_cert_resolver(chain, other),
+        Err(rustls::Error::InconsistentKeys(_))
+    ));
+}

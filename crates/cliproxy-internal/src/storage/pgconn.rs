@@ -437,9 +437,10 @@ impl Tls {
                     .map_err(|e| e.to_string())
                     .and_then(|pem| crate::net::tls::pem_private_key(&pem))
                     .map_err(|e| anyhow!("unable to read key: {e}"))?;
-                builder
-                    .with_client_auth_cert(chain, key)
-                    .map_err(|e| anyhow!("unable to read key: {e}"))?
+                // Any key the listener takes, P-521 included (net::tls::certified_key).
+                let resolver = crate::net::tls::client_cert_resolver(chain, key)
+                    .map_err(|e| anyhow!("unable to read key: {e}"))?;
+                builder.with_client_cert_resolver(resolver)
             }
             _ => builder.with_no_client_auth(),
         };
@@ -591,6 +592,29 @@ impl Pg {
 mod tests {
     use super::*;
     use tokio_postgres::config::Host;
+
+    /// `sslcert`/`sslkey` with an ECDSA P-521 key (which ring cannot sign with)
+    /// authenticate the TLS handshake to a server that requires and checks them.
+    #[tokio::test]
+    async fn a_p521_client_key_authenticates_over_tls() {
+        let dir = std::env::temp_dir().join(format!("cpa-pg-p521-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, pkcs8, _, _) = crate::net::tls::testing::p521_certificate();
+        let (cert_path, key_path) = (dir.join("client.crt"), dir.join("client.key"));
+        std::fs::write(&cert_path, &cert).unwrap();
+        std::fs::write(&key_path, pkcs8).unwrap();
+        let (addr, mut presented) = crate::net::tls::testing::p521_mtls_server().await;
+        // `require`: no server verification, as libpq's sslmode=require.
+        let tls = Tls::new(false, false, None, Some(cert_path), Some(key_path)).unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _stream = tokio_rustls::TlsConnector::from(tls.config.clone())
+            .connect(crate::net::tls::server_name("127.0.0.1").unwrap(), tcp)
+            .await
+            .unwrap();
+        let chain = presented.recv().await.unwrap();
+        assert_eq!(chain, crate::net::tls::pem_certificates(cert.as_bytes()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

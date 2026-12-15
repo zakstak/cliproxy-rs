@@ -67,8 +67,10 @@ HTTP/1.1, and TLS 1.3/1.2 support.
 The chatgpt.com client uses an explicit configured proxy or connects directly. It
 does not use environment proxies or follow redirects. Client caches are bounded
 64-entry LRUs, keyed by effective proxy, keep-alive setting, and handshake bound.
-`requests.tls-handshake-timeout-seconds` bounds each TLS handshake, as Go's
-`TLSHandshakeTimeout` does, and the whole setup of a connection through a proxy.
+`requests.tls-handshake-timeout-seconds` bounds the whole setup of a new connection
+(DNS, TCP, proxy negotiation and TLS) with one deadline; Go's `TLSHandshakeTimeout`
+bounds only the TLS handshake. Requests on an established connection stay unbounded
+by it.
 
 Ordinary requests reuse up to two idle chatgpt.com connections per host and proxy
 for 90 seconds, with HTTP/2 multiplexing. Set
