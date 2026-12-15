@@ -2008,8 +2008,12 @@ form.card.pad,
 html {
   scroll-padding-top: calc(var(--top) + 12px);
 }
-#keep {
+#keep,
+.keep-target {
   scroll-margin-top: 30vh;
+}
+.trend-head strong {
+  white-space: nowrap;
 }
 .panel {
   scroll-padding-top: 88px;

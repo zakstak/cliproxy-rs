@@ -887,8 +887,8 @@ fn rate_text(count: i64, watched: i64) -> String {
 }
 
 /// An issue's stable key, from what it is about rather than its place in the list.
-fn issue_key(kind: &str, href: &str) -> String {
-    data::digest_hex(&format!("{kind}\u{0}{href}"))[..12].to_owned()
+fn issue_key(kind: &str, title: &str, href: &str) -> String {
+    data::digest_hex(&format!("{kind}\u{0}{title}\u{0}{href}"))[..12].to_owned()
 }
 
 fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) -> Html {
@@ -922,7 +922,7 @@ fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) 
                                     strong { (i.title) }
                                     span.small.muted { (i.detail) " " span.meta { "· " (i.kind) @if i.last > 0 { ", last " (time(i.last, true)) } } }
                                 }
-                                @if let Some((label, href)) = &i.action { a.btn.small #{ "issue-" (issue_key(i.kind, href)) } href={ (ctx.root) (href) } { (label) } }
+                                @if let Some((label, href)) = &i.action { a.btn.small #{ "issue-" (issue_key(i.kind, &i.title, href)) } href={ (ctx.root) (href) } { (label) } }
                             }
                         }
                     }
@@ -976,7 +976,7 @@ fn charts_section(
                 (charts::trend("Requests", &num(total.requests), &format!("{}, {} failed", rate_text(total.requests, watched), total.failed), &requests, "bad"))
                 (charts::trend("Input tokens", &(if total.reported > 0 { compact(total.input) } else { "—".into() }), &(if total.reported > 0 { format!("{} read from cache", percent(total.cached, total.input)) } else { "no reported usage".into() }), &input, "light"))
                 (charts::trend("Output tokens", &(if total.reported > 0 { compact(total.output) } else { "—".into() }), &(if total.reasoning > 0 { format!("{} reasoning", compact(total.reasoning)) } else { "no reasoning tokens".into() }), &output, "light"))
-                (charts::medians("Time to first token, median", &total.ttft.map_or("—".into(), duration), &(if total.ttft.is_some() { format!("median per step; slowest {}; a gap has no timing", duration(total.slowest)) } else { "no successful timing".into() }), &ttft))
+                (charts::medians("First token, median", &total.ttft.map_or("—".into(), duration), &(if total.ttft.is_some() { format!("median per step; slowest {}; a gap has no timing", duration(total.slowest)) } else { "no successful timing".into() }), &ttft))
             }
             @if !lanes.is_empty() { (charts::timeline(&lanes, from, to)) }
         }
@@ -1722,6 +1722,15 @@ mod tests {
         ];
         let shown: Vec<&Req> = rs.iter().collect();
         assert_eq!(step_medians(&shown, 0, 100, 4), [Some(300), None, Some(50), None]);
+    }
+
+    /// Issues of the same kind and link, for different providers, keep separate ids.
+    #[test]
+    fn issue_keys_include_the_title() {
+        let a = issue_key("Accounts", "No Claude account can serve", "accounts");
+        let b = issue_key("Accounts", "No Codex account can serve", "accounts");
+        assert_ne!(a, b);
+        assert_eq!(a, issue_key("Accounts", "No Claude account can serve", "accounts"));
     }
 
     #[test]

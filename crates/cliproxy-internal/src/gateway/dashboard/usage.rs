@@ -67,6 +67,22 @@ async fn totals(state: &Arc<Management>, query: &str) -> Result<Vec<Value>, Box<
         .unwrap_or_default())
 }
 
+/// An account link's id, from the account rather than its row, so focus follows it
+/// when the rows reorder.
+fn acct_id(key: &str) -> String {
+    data::digest_hex(key)[..12].to_owned()
+}
+
+/// `text` ending as a sentence.
+fn sentence_end(text: &str) -> String {
+    let t = text.trim_end();
+    if t.ends_with(['.', '!', '?']) {
+        t.to_owned()
+    } else {
+        format!("{t}.")
+    }
+}
+
 /// The last period totals read for one choice of period, grouping and account.
 #[derive(Clone, Debug)]
 pub(crate) struct UsageRead {
@@ -195,7 +211,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
         rows.sort_by_key(|a| std::cmp::Reverse(a.1.requests));
         html! {
             @if let Some(why) = stale {
-                (notice("warn", html! { "Could not read usage just now: " (why) " The figures below were read at " (fmt::time(r.at, true)) "." }))
+                (notice("warn", html! { "Could not read usage just now: " (sentence_end(why)) " The figures below were read at " (fmt::time(r.at, true)) "." }))
             }
             p.muted.small.scope { (name) ", per " (step) (step_note(bucket, chrono::Local::now().offset().local_minus_utc())) ", from the server's history. It survives restarts and is kept for as long as the server's retention allows." }
             div.figures {
@@ -232,7 +248,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                         "model" => span.mono { (if key.is_empty() { "unknown" } else { key }) },
                                         _ => {
                                             @match snap.list.iter().find(|a| s(a, "auth_index") == key) {
-                                                Some(a) => { a href={ (ctx.root) "activity?account=" (model::url_component(key)) } { (model::account_name(a)) } " " span.faint { (model::label(&model::provider(a))) } },
+                                                Some(a) => { a #{ "usage-acct-" (acct_id(key)) } href={ (ctx.root) "activity?account=" (model::url_component(key)) } { (model::account_name(a)) } " " span.faint { (model::label(&model::provider(a))) } },
                                                 None => { (if key.is_empty() { "Unknown account".to_owned() } else { format!("Account {key}") }) " " span.faint { "removed or not loaded" } },
                                             }
                                         }
@@ -308,7 +324,7 @@ fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str, here: &str)
                         @let b = model::buckets(a);
                         li {
                             div.recent-name {
-                                a href={ (ctx.root) "accounts/" (model::url_component(&model::key(a))) } { (model::account_name(a)) }
+                                a #{ "usage-recent-" (acct_id(&model::key(a))) } href={ (ctx.root) "accounts/" (model::url_component(&model::key(a))) } { (model::account_name(a)) }
                                 " " span.faint { (model::label(&model::provider(a))) }
                             }
                             @match &b {
@@ -331,7 +347,7 @@ fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str, here: &str)
                     }
                 }
             }
-            p.small.muted.read-at { "Read " (fmt::time(now, true)) ", server local time. " a href=(here) { "Refresh" } }
+            p.small.muted.read-at data-status tabindex="-1" { "Read " (fmt::time(now, true)) ", server local time. " a href=(here) { "Refresh" } }
         }
     }
 }
@@ -397,6 +413,14 @@ mod tests {
             Read::Off
         ));
         assert!(last.is_none());
+    }
+
+    #[test]
+    fn account_ids_and_messages_are_stable() {
+        assert_eq!(acct_id("a1"), acct_id("a1"));
+        assert_ne!(acct_id("a1"), acct_id("a2"));
+        assert_eq!(sentence_end("database is locked"), "database is locked.");
+        assert_eq!(sentence_end("Locked!"), "Locked!");
     }
 
     #[test]

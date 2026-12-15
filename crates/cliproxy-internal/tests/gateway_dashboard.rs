@@ -695,13 +695,34 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
     let conflict = d.get("/dashboard/settings/config").await.body;
     assert!(
         conflict.contains("form=\"routing-form\" formaction=\"")
-            && conflict.contains("settings/config/continue\">Continue from the server"),
+            && conflict.contains("settings/config/continue\" autofocus>Continue from the server"),
         "{conflict}"
     );
+    // P2, P3: Continue is focused on the conflict page, and not offered while the
+    // discard is being confirmed (its editor form is not shown then).
+    assert!(
+        write.body.contains("formaction=\"settings/config/continue\" autofocus")
+            || write.body.contains("config/continue\" autofocus"),
+        "{}",
+        write.body
+    );
+    let confirming = d.get("/dashboard/settings/config?discard=routing").await.body;
+    assert!(!confirming.contains("config/continue"), "{confirming}");
     let typed = mine.replace("request-retry\": 5", "request-retry\": 7");
     assert_eq!(d.draft("continue", "routing", &typed).await.status, 303);
     let page = d.get("/dashboard/settings/config").await.body;
     assert!(page.contains("Version 1, kept at"), "{page}");
+    // P4: a version's removal is confirmed in its own section only.
+    let removing = d
+        .get("/dashboard/settings/config?remove-version=routing%3A1")
+        .await
+        .body;
+    assert!(
+        removing.contains("id=\"keep-routing\"") && removing.contains("Remove version 1?"),
+        "{removing}"
+    );
+    let other = d.get("/dashboard/settings/config?remove-version=access%3A1").await.body;
+    assert!(!other.contains("Remove version 1?"), "{other}");
     let text = page
         .split("id=\"routing-text\"")
         .nth(1)
@@ -1749,4 +1770,48 @@ async fn a_stale_tab_never_overwrites_a_newer_draft() {
         !page.contains("routing-recovered") && page.contains("fill-first"),
         "{page}"
     );
+}
+
+/// P1: a draft another tab wrote, closed or discarded is reopened from the server's copy,
+/// and the text a stale page sent comes back on the recovery page.
+#[tokio::test]
+async fn a_closed_draft_shows_the_sent_text_back() {
+    let d = serve("gone-draft", "", true, Default::default()).await;
+    d.sign_in().await;
+    d.post("/dashboard/settings/config/open", &[("path", "routing")]).await;
+    let shown = field_value(&d.get("/dashboard/settings/config").await.body, "revision").unwrap();
+    // Another tab discards the draft.
+    assert_eq!(
+        d.post(
+            "/dashboard/settings/config/discard",
+            &[("path", "routing"), ("revision", &shown)]
+        )
+        .await
+        .status,
+        303
+    );
+    for action in ["stash", "review", "continue"] {
+        let p = d
+            .post(
+                &format!("/dashboard/settings/config/{action}"),
+                &[
+                    ("path", "routing"),
+                    ("text", "{\"sent-from-a\": 1}"),
+                    ("revision", &shown),
+                ],
+            )
+            .await;
+        assert_eq!(p.status, 409, "{action}");
+        assert!(p.body.contains("id=\"routing-recovered\""), "{}", p.body);
+        assert!(p.body.contains("sent-from-a"), "{action}");
+        assert!(p.body.contains("id=\"routing-text\""), "the editor is open again");
+        d.post("/dashboard/settings/config/dismiss", &[("path", "routing")])
+            .await;
+        let now = field_value(&d.get("/dashboard/settings/config").await.body, "revision").unwrap();
+        d.post(
+            "/dashboard/settings/config/discard",
+            &[("path", "routing"), ("revision", &now)],
+        )
+        .await;
+    }
 }
