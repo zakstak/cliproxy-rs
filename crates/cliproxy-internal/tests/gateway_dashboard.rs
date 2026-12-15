@@ -1250,7 +1250,7 @@ async fn tools_never_aims_a_key_at_an_address_from_a_link() {
         !page.contains("evil.example"),
         "a GET parameter changed the destination"
     );
-    assert!(page.contains(&format!("ANTHROPIC_BASE_URL={}", d.base)), "{page}");
+    assert!(page.contains(&followed(&d.base, "shell", "")), "{page}");
     let forged = d
         .send(
             d.client
@@ -1317,7 +1317,62 @@ async fn tools_never_aims_a_key_at_an_address_from_a_link() {
         )
         .await
         .body;
-    assert!(page.contains("ANTHROPIC_BASE_URL=https://proxy.example"), "{page}");
+    assert!(page.contains(&followed("https://proxy.example", "shell", "")), "{page}");
+}
+
+/// The proxy address in a snippet the script may refill with a path prefix.
+fn followed(base: &str, quote: &str, suffix: &str) -> String {
+    format!("<span data-base=\"{base}\" data-quote=\"{quote}\" data-suffix=\"{suffix}\">")
+}
+
+/// Q2, Q18: each address in the setup text is marked with its quoting and the path
+/// after it, so the script fills in a reverse-proxy prefix in the right syntax; the
+/// address form resets rather than pins an address that is the page's own.
+#[tokio::test]
+async fn tools_marks_each_address_for_its_language() {
+    let d = serve("tools-quote", "", true, Default::default()).await;
+    d.sign_in().await;
+    for (tool, quote, suffix) in [
+        ("claude-code", "shell", ""),
+        ("codex", "json", "/v1"),
+        ("cursor", "plain", "/v1"),
+        ("openai-sdk", "json", "/v1"),
+        ("anthropic-sdk", "json", ""),
+        ("curl", "shell", "/v1/models"),
+    ] {
+        let page = d.get(&format!("/dashboard/tools?tool={tool}")).await.body;
+        assert!(page.contains(&followed(&d.base, quote, suffix)), "{tool}: {page}");
+    }
+    let page = d.get("/dashboard/tools").await.body;
+    assert!(
+        page.contains("name=\"page_base\""),
+        "the script reports the page's base"
+    );
+    // The page's own address, prefix included, resets instead of pinning.
+    let prefixed = format!("{}/a'b(c)/dashboard/x", d.base);
+    d.post(
+        "/dashboard/tools/address",
+        &[("address", prefixed.as_str()), ("page_base", prefixed.as_str())],
+    )
+    .await;
+    let page = d.get("/dashboard/tools").await.body;
+    assert!(!page.contains("Set for this session only"), "{page}");
+    assert!(page.contains(&followed(&d.base, "shell", "")), "{page}");
+    // Another address is pinned and quoted by the server.
+    let other = "https://tunnel.example/a'b";
+    d.post(
+        "/dashboard/tools/address",
+        &[("address", other), ("page_base", prefixed.as_str())],
+    )
+    .await;
+    let page = d.get("/dashboard/tools").await.body;
+    assert!(page.contains("Set for this session only"), "{page}");
+    assert!(
+        page.contains("ANTHROPIC_BASE_URL=&#39;https://tunnel.example/a&#39;\\&#39;&#39;b&#39;")
+            || page.contains("ANTHROPIC_BASE_URL='https://tunnel.example/a'\\''b'"),
+        "{page}"
+    );
+    assert!(page.contains(&format!("data-hide-at=\"{other}\"")), "{page}");
 }
 
 /// S2: "Write these changes" writes only the text that was reviewed. A draft changed
@@ -1476,7 +1531,7 @@ async fn details_badges_and_the_key_field_follow_the_review() {
     let detail = d.get("/dashboard/activity?span=60&open=1").await.body;
     assert!(detail.contains("id=\"detail\" tabindex=\"-1\""), "{detail}");
     assert!(
-        detail.contains("span=60#row-1\" data-close"),
+        detail.contains("span=60#req-1\" data-close"),
         "Close returns to the row"
     );
     assert!(
@@ -1632,13 +1687,12 @@ async fn round_two_details_hold() {
             .body
             .contains("<span>Stopped: not watching</span>")
     );
-    // V11: a window other than 15 minutes says what issues cover.
-    assert!(
-        d.get("/dashboard/activity?span=60")
-            .await
-            .body
-            .contains("Issues cover the last 15 minutes")
-    );
+    // Q14: the issues line names its own window, whatever the list's window. Q6: a
+    // stopped list has no Pause, and its fragment says so for the toolbar.
+    let page = d.get("/dashboard/activity?span=60").await.body;
+    assert!(page.contains("1 issue in the last 15 minutes"), "{page}");
+    assert!(!page.contains("data-pause"), "{page}");
+    assert!(page.contains("data-live-text=\"Stopped: not watching\""), "{page}");
     // V7: every OAuth account is disabled, so there is nothing to check.
     assert!(!d.get("/dashboard/accounts").await.body.contains("Check all limits"));
 }

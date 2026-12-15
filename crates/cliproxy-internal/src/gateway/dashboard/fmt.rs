@@ -120,15 +120,63 @@ pub(crate) fn span(ms: i64) -> String {
     format!("{}d", (h as f64 / 24.0).round() as i64)
 }
 
-/// "just now" or "4m ago"; empty when unknown.
+/// How long ago `t` was, as `elapsed` words it; empty when unknown.
 pub(crate) fn ago(t: i64, now: i64) -> String {
-    if t <= 0 {
-        String::new()
-    } else if now - t < 45_000 {
+    if t <= 0 { String::new() } else { elapsed(now - t) }
+}
+
+/// How long ago, in the one style relative times use everywhere: "just now",
+/// "10 min ago", "3 h ago", "2 days ago".
+pub(crate) fn elapsed(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    if s < 45 {
         "just now".into()
+    } else if s < 90 * 60 {
+        format!("{} min ago", ((s as f64) / 60.0).round().max(1.0) as i64)
+    } else if s < 48 * 3600 {
+        format!("{} h ago", ((s as f64) / 3600.0).round() as i64)
     } else {
-        format!("{} ago", span(now - t))
+        format!("{} days ago", ((s as f64) / 86_400.0).round() as i64)
     }
+}
+
+/// A Go duration as the access log prints it (`512µs`, `6ms`, `1.25s`, `2m3s`), in
+/// milliseconds; `None` when it does not parse.
+pub(crate) fn go_duration_ms(text: &str) -> Option<f64> {
+    let mut total = 0.0;
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let value: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let (unit, len) = [
+            ("ms", 2),
+            ("µs", "µs".len()),
+            ("us", 2),
+            ("ns", 2),
+            ("h", 1),
+            ("m", 1),
+            ("s", 1),
+        ]
+        .into_iter()
+        .find(|(u, _)| rest.starts_with(u))?;
+        total += value
+            * match unit {
+                "h" => 3_600_000.0,
+                "m" => 60_000.0,
+                "s" => 1000.0,
+                "ms" => 1.0,
+                "µs" | "us" => 0.001,
+                _ => 0.000_001,
+            };
+        rest = &rest[len..];
+    }
+    Some(total)
 }
 
 /// Pretty JSON when the text is JSON; the text unchanged otherwise.
@@ -145,7 +193,10 @@ pub(crate) fn mask(key: &str) -> String {
     if chars.len() > 10 {
         let head: String = chars[..3].iter().collect();
         let tail: String = chars[chars.len() - 4..].iter().collect();
-        format!("{head}…{tail}")
+        // Word joiners keep the masked key on one line wherever it is shown.
+        let head = head.replace('-', "-\u{2060}");
+        let join = if head.ends_with('\u{2060}') { "" } else { "\u{2060}" };
+        format!("{head}{join}…\u{2060}{tail}")
     } else {
         "••••".into()
     }
@@ -178,7 +229,17 @@ mod tests {
         assert_eq!(span(45_000), "45s");
         assert_eq!(span(125 * 60_000), "2h 5m");
         assert_eq!(span(72 * 3_600_000), "3d");
-        assert_eq!(mask("sk-1234567890abcd"), "sk-…abcd");
+        assert_eq!(mask("sk-1234567890abcd"), "sk-\u{2060}…\u{2060}abcd");
+        assert_eq!(elapsed(30_000), "just now");
+        assert_eq!(elapsed(10 * 60_000), "10 min ago");
+        assert_eq!(elapsed(3 * 3_600_000), "3 h ago");
+        assert_eq!(elapsed(72 * 3_600_000), "3 days ago");
+        assert_eq!(go_duration_ms("6ms"), Some(6.0));
+        assert_eq!(go_duration_ms("1.5s"), Some(1500.0));
+        assert_eq!(go_duration_ms("2m3s"), Some(123_000.0));
+        assert_eq!(go_duration_ms("512µs"), Some(0.512));
+        assert_eq!(go_duration_ms("0s"), Some(0.0));
+        assert_eq!(go_duration_ms("fast"), None);
         assert_eq!(mask("short"), "••••");
         assert_eq!(nice_max(37), 50);
         assert_eq!(plural_s(1, "request"), "1 request");

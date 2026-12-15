@@ -312,14 +312,14 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                                         @for it in &rows {
                                             @let a = &it.a;
                                             @let selected = batch.as_ref().is_some_and(|(_, _, f)| f.contains(&it.key));
-                                            tr #{ "row-" (url_component(&it.key)) } class={ (if opened.is_some_and(|o| o.key == it.key) { "sel" } else { "" }) (if b(a, "disabled") { " dim" } else { "" }) } {
+                                            tr class={ (if opened.is_some_and(|o| o.key == it.key) { "sel" } else { "" }) (if b(a, "disabled") { " dim" } else { "" }) } {
                                                 td.pickcol {
                                                     @if !b(a, "runtime_only") {
-                                                        label.pick-hit { input type="checkbox" form="batch" name="k" value=(it.key) checked[selected] aria-label={ "Select " (model::with_provider(a)) }; }
+                                                        label.pick-hit { input #{ "pick-" (url_component(&it.key)) } type="checkbox" form="batch" name="k" value=(it.key) checked[selected] aria-label={ "Select " (model::with_provider(a)) }; }
                                                     }
                                                 }
                                                 td {
-                                                    a.cellbtn.name href={ (ctx.root) "accounts/" (url_component(&it.key)) @if !q.is_empty() { "?" (q) } "#detail" } { strong { (model::account_name(a)) } }
+                                                    a.cellbtn.name #{ "acct-" (url_component(&it.key)) } href={ (ctx.root) "accounts/" (url_component(&it.key)) @if !q.is_empty() { "?" (q) } "#detail" } { strong { (model::account_name(a)) } }
                                                     div.small.muted { (model::subtitle(a)) }
                                                 }
                                                 td {
@@ -333,7 +333,7 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                                                 td.c-lim { (bar_meter("", &it.row.session, it.row.stale)) }
                                                 td.c-lim { (bar_meter("", &it.row.weekly, it.row.stale)) }
                                                 td.c-read.small.muted { (if model::has_limit_source(a) || it.limits.windows.is_some() { it.row.age.clone() } else { "no limit source".into() }) }
-                                                td.num { (action_for(ctx, it)) }
+                                                td.num { span #{ "act-" (url_component(&it.key)) } { (action_for(ctx, it)) } }
                                             }
                                         }
                                     }
@@ -440,9 +440,9 @@ fn detail(ctx: &Ctx, it: &Item, view: &View, models: Option<&Result<Vec<String>,
     let now = fmt::now_ms();
     let q = view.query(&view.provider);
     let close = if q.is_empty() {
-        format!("{}#row-{}", ctx.to("accounts"), url_component(&it.key))
+        format!("{}#acct-{}", ctx.to("accounts"), url_component(&it.key))
     } else {
-        format!("{}?{q}#row-{}", ctx.to("accounts"), url_component(&it.key))
+        format!("{}?{q}#acct-{}", ctx.to("accounts"), url_component(&it.key))
     };
     let base = format!("{}accounts/{}", ctx.root, url_component(&it.key));
     let blocked = !ctx.state.dashboard.limits.wait(&it.key).is_zero();
@@ -587,11 +587,11 @@ fn detail(ctx: &Ctx, it: &Item, view: &View, models: Option<&Result<Vec<String>,
                                 p.small.muted { "Deletes " (s(a, "name")) " from the server. The sign-in at the provider is not revoked." }
                                 @if confirm_delete {
                                     div.row.delete-confirm {
-                                        a.btn.small.keep href={ (base) "#detail" } autofocus { "Keep it" }
+                                        a.btn.small.keep #keep href={ (base) "#detail" } autofocus { "Keep it" }
                                         (super::action_button(ctx, &format!("{base}/delete"), html! { "Delete " (model::account_name(a)) }, "danger small", &[]))
                                     }
                                 } @else {
-                                    div.row { a.btn.danger.small href={ (base) "?confirm=delete#delete" } { "Delete account…" } }
+                                    div.row { a.btn.danger.small href={ (base) "?confirm=delete#keep" } { "Delete account…" } }
                                 }
                             }
                         }
@@ -810,7 +810,7 @@ pub(crate) async fn batch(State(state): State<Arc<Management>>, req: Request) ->
                     form.row method="post" action={ (ctx.root) "accounts/batch" } {
                         (csrf(&ctx))
                         @for a in &picked { input type="hidden" name="k" value=(model::key(a)); }
-                        a.btn.keep href={ (ctx.root) "accounts" } autofocus { (if picked.len() == 1 { "Keep it" } else { "Keep them" }) }
+                        a.btn.keep #keep href={ (ctx.root) "accounts" } autofocus { (if picked.len() == 1 { "Keep it" } else { "Keep them" }) }
                         button.btn.danger type="submit" name="action" value="delete-confirmed" { (if picked.len() == 1 { "Delete it".to_owned() } else { format!("Delete {}", picked.len()) }) }
                     }
                 }
@@ -1092,6 +1092,16 @@ fn sentence(text: &str) -> String {
     }
 }
 
+/// Why a sign-in ended without an account, in the page's words. The server forgets a
+/// sign-in that was cancelled (in another tab, say) or that ran out of time.
+fn failure(error: &str) -> String {
+    match error.trim() {
+        "" => "The sign-in did not finish.".into(),
+        "unknown or expired state" => "This sign-in was cancelled or expired.".into(),
+        e => e.into(),
+    }
+}
+
 /// One sign-in's page: waiting for approval, done or failed. While waiting it asks the
 /// server how the sign-in ended; the script refreshes it every 2 seconds.
 pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): Path<String>, req: Request) -> Response {
@@ -1109,14 +1119,7 @@ pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): P
             "wait" => {}
             "unreachable" => polling_error = s(&v, "error").to_owned(),
             "ok" => login.done = Some(LoginEnd::Saved(finish(&state, &login).await)),
-            _ => {
-                login.done = Some(LoginEnd::Failed(
-                    Some(s(&v, "error"))
-                        .filter(|e| !e.is_empty())
-                        .unwrap_or("The sign-in did not finish.")
-                        .to_owned(),
-                ))
-            }
+            _ => login.done = Some(LoginEnd::Failed(failure(s(&v, "error")))),
         }
         if login.done.is_some()
             && let Some(l) = ctx.session().state().logins.get_mut(&id)
@@ -1173,13 +1176,13 @@ pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): P
                         }
                     }
                     div.row {
-                        form.inline method="post" action={ (base) "/cancel" } { (csrf(&ctx)) button.btn.quiet type="submit" { "Cancel sign-in" } }
-                        a.btn.quiet href=(base) { "Check again" }
+                        form.inline method="post" action={ (base) "/cancel" } { (csrf(&ctx)) button.btn.quiet #cancel-signin type="submit" { "Cancel sign-in" } }
+                        a.btn.quiet #check-again href=(base) { "Check again" }
                     }
                 }
                 Some(LoginEnd::Saved(account)) => {
                     @let a = account.as_ref().and_then(|k| list.iter().find(|a| &model::key(a) == k));
-                    p.row { (dot("ok")) strong { (if login.target.is_some() { "Signed in again".to_owned() } else { format!("{label} account connected") }) @if let Some(a) = a { ": " (model::account_name(a)) } } }
+                    p.row #login-status data-status tabindex="-1" { (dot("ok")) strong { (if login.target.is_some() { "Signed in again".to_owned() } else { format!("{label} account connected") }) @if let Some(a) = a { ": " (model::account_name(a)) } } }
                     @if login.target.is_some() { p.small.muted { "The account's file holds the new sign-in. Its settings are unchanged." } }
                     @if let Some(a) = a.filter(|a| model::can_check(a)) {
                         p.small.muted { "Limits are read only when you ask, at most once every 2 minutes." }
@@ -1191,7 +1194,7 @@ pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): P
                     }
                 }
                 Some(LoginEnd::Failed(why)) => {
-                    p.notice.bad role="alert" { (dot("bad")) span { strong { (if login.target.is_some() { "Not signed in." } else { "No account was added." }) } " " (sentence(why)) } }
+                    p.notice.bad #login-status role="alert" data-status tabindex="-1" { (dot("bad")) span { strong { (if login.target.is_some() { "Not signed in." } else { "No account was added." }) } " " (sentence(why)) } }
                     p.small.muted { (match &target_name { Some(n) => format!("{n} is unchanged."), None => "Nothing was saved.".into() }) " Starting again asks " (owner(&p)) " for a new sign-in" (if login.target.is_some() { " for the same account" } else { "" }) "." }
                     div.row {
                         form.inline method="post" action={ (base) "/restart" } { (csrf(&ctx)) button.btn.primary type="submit" { "Start again" } }
@@ -1398,4 +1401,20 @@ pub(crate) async fn upload(State(state): State<Arc<Management>>, req: Request) -
         },
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure;
+
+    /// Q17: a sign-in the server no longer knows ended elsewhere, in plain words.
+    #[test]
+    fn a_forgotten_sign_in_reads_as_cancelled_or_expired() {
+        assert_eq!(
+            failure("unknown or expired state"),
+            "This sign-in was cancelled or expired."
+        );
+        assert_eq!(failure(""), "The sign-in did not finish.");
+        assert_eq!(failure("access denied"), "access denied");
+    }
 }

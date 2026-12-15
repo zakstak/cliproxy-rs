@@ -76,9 +76,7 @@ pub(crate) fn key_hint(a: &Value) -> String {
 pub(crate) fn account_name(a: &Value) -> String {
     if is_api_key(a) {
         let group = Some(s(a, "label")).filter(|l| !l.is_empty()).unwrap_or("API key");
-        // Word joiners after the hyphen and the ellipsis keep the masked key on one line.
-        let hint = key_hint(a).replace('-', "-\u{2060}").replace('…', "…\u{2060}");
-        format!("{group} · {hint}")
+        format!("{group} · {}", key_hint(a))
     } else {
         cred_name(a)
     }
@@ -735,9 +733,9 @@ pub(crate) fn account_row(a: &Value, l: &Limits, now: i64) -> Row {
     let last = match &bk {
         None => String::new(),
         Some(b) => match b.total.iter().rposition(|n| *n > 0) {
-            None => format!("not in {} min", b.total.len() * 10),
+            None => format!("no requests in {} min", b.total.len() * 10),
             Some(i) if i + 1 == b.total.len() => "used now".into(),
-            Some(i) => format!("used {} ago", span((b.total.len() - 1 - i) as i64 * 600_000)),
+            Some(i) => format!("used {}", fmt::elapsed((b.total.len() - 1 - i) as i64 * 600_000)),
         },
     };
     Row {
@@ -864,39 +862,98 @@ fn qs(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }
 
-/// Setup text for one tool, pointed at this server (`base` has no trailing slash).
-pub(crate) fn snippet(tool: &str, base: &str, key: &str, model: &str) -> String {
-    let v1 = format!("{base}/v1");
-    match tool {
-        "claude-code" => format!(
-            "export ANTHROPIC_BASE_URL={}\nexport ANTHROPIC_AUTH_TOKEN={}\nclaude",
-            shw(base),
-            shq(key)
-        ),
-        "codex" => format!(
-            "# ~/.codex/config.toml\nmodel_provider = \"cliproxy\"\n\n[model_providers.cliproxy]\nname = \"cliproxy\"\nbase_url = {}\nenv_key = \"CLIPROXY_API_KEY\"\nwire_api = \"responses\"\n\n# then, in your shell\nexport CLIPROXY_API_KEY={}",
-            qs(&v1),
-            shq(key)
-        ),
-        "cursor" => format!("OpenAI API key:            {key}\nOverride OpenAI Base URL:  {v1}"),
-        "openai-sdk" => format!(
-            "from openai import OpenAI\n\nclient = OpenAI(base_url={}, api_key={})\nr = client.chat.completions.create(\n    model={}, messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]\n)\nprint(r.choices[0].message.content)",
-            qs(&v1),
-            qs(key),
-            qs(model)
-        ),
-        "anthropic-sdk" => format!(
-            "import anthropic\n\nclient = anthropic.Anthropic(base_url={}, api_key={})\nr = client.messages.create(\n    model={}, max_tokens=256, messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]\n)\nprint(r.content[0].text)",
-            qs(base),
-            qs(key),
-            qs(model)
-        ),
-        _ => format!(
-            "curl {} -H {}",
-            shw(&format!("{v1}/models")),
-            shq(&format!("Authorization: Bearer {key}"))
-        ),
+/// How a snippet writes the proxy address: the browser may fill it in again (Tools,
+/// behind a reverse-proxy path prefix), so it quotes the same way `dashboard.js` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Quote {
+    /// A shell word, single-quoted when it holds characters the shell would interpret.
+    Shell,
+    /// A JSON string, which Python and TOML read back unchanged.
+    Json,
+    Plain,
+}
+
+impl Quote {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Quote::Shell => "shell",
+            Quote::Json => "json",
+            Quote::Plain => "plain",
+        }
     }
+    pub(crate) fn apply(self, s: &str) -> String {
+        match self {
+            Quote::Shell => shw(s),
+            Quote::Json => qs(s),
+            Quote::Plain => s.to_owned(),
+        }
+    }
+}
+
+/// A piece of a tool's setup text: literal text, or the proxy address and a path after it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Text(String),
+    Base { suffix: &'static str, quote: Quote },
+}
+
+/// Setup text for one tool, with the proxy address left as `Part::Base`.
+pub(crate) fn snippet(tool: &str, key: &str, model: &str) -> Vec<Part> {
+    let t = |s: String| Part::Text(s);
+    let base = |suffix, quote| Part::Base { suffix, quote };
+    match tool {
+        "claude-code" => vec![
+            t("export ANTHROPIC_BASE_URL=".into()),
+            base("", Quote::Shell),
+            t(format!("\nexport ANTHROPIC_AUTH_TOKEN={}\nclaude", shq(key))),
+        ],
+        "codex" => vec![
+            t("# ~/.codex/config.toml\nmodel_provider = \"cliproxy\"\n\n[model_providers.cliproxy]\nname = \"cliproxy\"\nbase_url = ".into()),
+            base("/v1", Quote::Json),
+            t(format!(
+                "\nenv_key = \"CLIPROXY_API_KEY\"\nwire_api = \"responses\"\n\n# then, in your shell\nexport CLIPROXY_API_KEY={}",
+                shq(key)
+            )),
+        ],
+        "cursor" => vec![
+            t(format!("OpenAI API key:            {key}\nOverride OpenAI Base URL:  ")),
+            base("/v1", Quote::Plain),
+        ],
+        "openai-sdk" => vec![
+            t("from openai import OpenAI\n\nclient = OpenAI(base_url=".into()),
+            base("/v1", Quote::Json),
+            t(format!(
+                ", api_key={})\nr = client.chat.completions.create(\n    model={}, messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]\n)\nprint(r.choices[0].message.content)",
+                qs(key),
+                qs(model)
+            )),
+        ],
+        "anthropic-sdk" => vec![
+            t("import anthropic\n\nclient = anthropic.Anthropic(base_url=".into()),
+            base("", Quote::Json),
+            t(format!(
+                ", api_key={})\nr = client.messages.create(\n    model={}, max_tokens=256, messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]\n)\nprint(r.content[0].text)",
+                qs(key),
+                qs(model)
+            )),
+        ],
+        _ => vec![
+            t("curl ".into()),
+            base("/v1/models", Quote::Shell),
+            t(format!(" -H {}", shq(&format!("Authorization: Bearer {key}")))),
+        ],
+    }
+}
+
+/// The setup text with the proxy address `base` (no trailing slash) filled in.
+pub(crate) fn snippet_text(parts: &[Part], base: &str) -> String {
+    parts
+        .iter()
+        .map(|p| match p {
+            Part::Text(t) => t.clone(),
+            Part::Base { suffix, quote } => quote.apply(&format!("{base}{suffix}")),
+        })
+        .collect()
 }
 
 // ---- requests and log lines ---------------------------------------------------------------
@@ -937,8 +994,9 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    /// When it finished: its start plus [`Request::took`], wherever a finish is shown.
     pub(crate) fn ended(&self) -> i64 {
-        self.at + self.latency
+        self.at + self.took()
     }
     /// How long it took: the latency, or the last stage the server timed if that came
     /// later. One value for the list, the detail's header and its Timing.
@@ -1539,9 +1597,57 @@ mod tests {
         assert_eq!(row(json!({})).took(), 2);
     }
 
+    /// Q2: a reverse-proxy prefix may hold any character a path allows; each snippet
+    /// quotes the address for its own language.
+    #[test]
+    fn snippets_quote_hostile_prefixes() {
+        let cases = [
+            ("http://h:1/a'b(c)/dashboard/x", "'http://h:1/a'\\''b(c)/dashboard/x'"),
+            ("http://h:1/$HOME/p", "'http://h:1/$HOME/p'"),
+            ("http://h:1/a b", "'http://h:1/a b'"),
+            ("http://h:1/dashboard/dashboard", "http://h:1/dashboard/dashboard"),
+        ];
+        for (base, shell) in cases {
+            let claude = snippet_text(&snippet("claude-code", "k", "m"), base);
+            assert!(
+                claude.starts_with(&format!("export ANTHROPIC_BASE_URL={shell}\n")),
+                "{claude}"
+            );
+            let curl = snippet_text(&snippet("curl", "k", "m"), base);
+            assert!(
+                curl.starts_with(&format!("curl {} -H", Quote::Shell.apply(&format!("{base}/v1/models")))),
+                "{curl}"
+            );
+            for tool in ["codex", "openai-sdk"] {
+                let text = snippet_text(&snippet(tool, "k", "m"), base);
+                assert!(
+                    text.contains(&serde_json::to_string(&format!("{base}/v1")).unwrap()),
+                    "{text}"
+                );
+            }
+            let sdk = snippet_text(&snippet("anthropic-sdk", "k", "m"), base);
+            assert!(
+                sdk.contains(&format!("base_url={}", serde_json::to_string(base).unwrap())),
+                "{sdk}"
+            );
+            let cursor = snippet_text(&snippet("cursor", "k", "m"), base);
+            assert!(cursor.ends_with(&format!("  {base}/v1")), "{cursor}");
+        }
+        // Every tool has exactly one address, so the browser fills in one place.
+        for (tool, _) in TOOLS {
+            let parts = snippet(tool, "k", "m");
+            assert_eq!(
+                parts.iter().filter(|p| matches!(p, Part::Base { .. })).count(),
+                1,
+                "{tool}"
+            );
+        }
+        assert_eq!(Quote::Json.apply("http://h/a\"b"), "\"http://h/a\\\"b\"");
+    }
+
     #[test]
     fn snippets_quote_keys_for_their_language() {
-        let text = snippet("claude-code", "http://127.0.0.1:8317", "k'ey", "m");
+        let text = snippet_text(&snippet("claude-code", "k'ey", "m"), "http://127.0.0.1:8317");
         assert!(text.contains("ANTHROPIC_AUTH_TOKEN='k'\\''ey'"));
         assert_eq!(strategy("").0, "soonest-reset");
         assert_eq!(strategy("RR").0, "round-robin");

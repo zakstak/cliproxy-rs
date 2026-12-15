@@ -438,7 +438,11 @@ impl Draft {
     /// A digest of the server copy and the text, which a review form carries so that
     /// only the reviewed text can be written.
     pub(crate) fn revision(&self) -> String {
-        super::data::digest_hex(&format!("{}\u{0}{}", self.base, self.text))
+        let mut all = format!("{}\u{0}{}", self.base, self.text);
+        for v in &self.versions {
+            all.push_str(&format!("\u{0}{}\u{0}{}\u{0}{}", v.n, v.base, v.text));
+        }
+        super::data::digest_hex(&all)
     }
     /// The draft would change what the server has.
     pub(crate) fn changes_server(&self) -> bool {

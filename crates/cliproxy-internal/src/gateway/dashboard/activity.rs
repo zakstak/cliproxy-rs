@@ -624,7 +624,9 @@ pub(crate) async fn requests_page(State(state): State<Arc<Management>>, req: Req
         "Live"
     }
     .to_owned();
-    let live = requests_live(&ctx, &watch, &log, &snap, &issues, &filters, first_run, tested, now);
+    let live = requests_live(
+        &ctx, &watch, &log, &snap, &issues, &filters, first_run, tested, now, &live_text,
+    );
     let live = with_request_log(&ctx, &state, live, open_id.as_deref()).await;
     drop(log);
     drop(watch);
@@ -695,10 +697,13 @@ fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value], first_run: bool, live: &s
             }
             div.end {
                 (live_state(live))
-                button.btn type="button" data-pause aria-pressed="false" title="Hold the list still; new entries wait" hidden { "Pause" }
+                @if live == "Live" { button.btn type="button" data-pause aria-pressed="false" title="Hold the list still; new entries wait" hidden { "Pause" } }
                 a.btn.quiet href=(f.link(&ctx.to("activity"), &[])) data-refresh-link { "Refresh" }
                 @let charts = Filters { full: !f.full, q: f.q.clone(), account: f.account.clone(), failed: f.failed, span: f.span };
-                a.btn.quiet href=(charts.link(&ctx.to("activity"), &[])) { (if f.full { "Hide trends and timeline" } else { "Show trends and timeline" }) }
+                a.btn.quiet href=(charts.link(&ctx.to("activity"), &[])) {
+                    span.long-label { (if f.full { "Hide trends and timeline" } else { "Show trends and timeline" }) }
+                    span.short-label aria-hidden="true" { (if f.full { "Hide trends" } else { "Trends" }) }
+                }
             }
             }
         }
@@ -716,6 +721,7 @@ fn requests_live(
     first_run: bool,
     tested: bool,
     now: i64,
+    live_text: &str,
 ) -> Html {
     let accounts = &snap.list;
     let open: Option<&Req> = ctx
@@ -759,7 +765,7 @@ fn requests_live(
     let poll_src = f.link(&ctx.to("activity"), &[("fragment", "1")]);
     let detail = open.map(|r| request_detail(ctx, r, accounts, log, f));
     html! {
-        div #live .live data-poll=[(!held && watch.on).then_some("3000")] data-src=(poll_src) {
+        div #live .live data-poll=[(!held && watch.on).then_some("3000")] data-src=(poll_src) data-live-text=(live_text) {
             @if !watch.problem.is_empty() {
                 (notice("bad", html! { "Could not read live requests: " (watch.problem) @if watch.on { " Trying again every few seconds." } }))
             }
@@ -784,11 +790,11 @@ fn requests_live(
                         }
                     } @else {
                         div.scroll {
-                            (issue_list(ctx, issues, accounts, now, f.span))
+                            (issue_list(ctx, issues, accounts, now))
                             section.live-sum aria-label={ "Live requests, last " (window) } {
                                 dl.figures-inline {
                                     div.window { dt.sr { "Window" } dd { strong { "Last " (window) } } }
-                                    div { dt.small.muted { "Requests" } dd { strong { (num(total.requests)) } } dd.small class=(if total.failed > 0 { "code-status bad" } else { "muted" }) { (num(total.failed)) " failed" } dd.small.muted { (rate_text(total.requests, watched)) } }
+                                    div { dt.small.muted { "Requests" } dd { strong { (num(total.requests)) } } dd class={ "small " (if total.failed > 0 { "code-status bad" } else { "muted" }) } { (num(total.failed)) " failed" } dd.small.muted { (rate_text(total.requests, watched)) } }
                                     div { dt.small.muted { "Input" } dd { strong { (if total.reported > 0 { compact(total.input) } else { "—".into() }) } } dd.small.muted { (if total.reported > 0 { format!("{} from cache", percent(total.cached, total.input)) } else { "no reported usage".into() }) } }
                                     div { dt.small.muted { "Output" } dd { strong { (if total.reported > 0 { compact(total.output) } else { "—".into() }) } } }
                                     div { dt.small.muted { "First token" } dd { strong { (total.ttft.map_or("—".into(), duration)) } } dd.small.muted { (if total.ttft.is_some() { format!("median; slowest {}", duration(total.slowest)) } else { "no successful timing".into() }) } }
@@ -812,7 +818,6 @@ fn requests_live(
                         span role="status" {
                             @if first_run { (if accounts.is_empty() { "No accounts, so nothing is sent through the proxy." } else { "Finish setup to verify your tool can reach the proxy." }) }
                             @else if !watch.on { (if watch.since > 0 { format!("Stopped watching at {}. Requests finishing now are not captured.", time(if watch.stopped_at > 0 { watch.stopped_at } else { now }, false)) } else { "Not watching.".into() }) }
-                            @else if held { "Holding the list still while a request is open." }
                             @else if watch.resumed_at > 0 { "Watching again since " (time(watch.resumed_at, false)) "; first started at " (time(watch.since + HOUR, false)) "." }
                             @else { "Watching since " (time(watch.since + HOUR, false)) "." }
                         }
@@ -881,7 +886,7 @@ fn rate_text(count: i64, watched: i64) -> String {
     }
 }
 
-fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64, span: i64) -> Html {
+fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) -> Html {
     let serving = accounts
         .iter()
         .filter(|a| !b(a, "disabled") && model::cred_state(a, now).lamp == model::Lamp::Ok && !b(a, "configured_only"))
@@ -893,25 +898,26 @@ fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64, 
     html! {
         section.issues aria-labelledby="issues-title" {
             @if issues.is_empty() {
-                p.row.small.muted #issues-title {
+                p.small.muted.state-line #issues-title {
                     (dot("ok"))
-                    "No reported issues: " (plural_s(serving as i64, "account")) " reported ready"
-                    @if unknown > 0 { "; " (plural_s(unknown as i64, "configured key")) " with unknown health" }
-                    ". No retained request failed in the last 15 minutes."
-                    @if span != 15 { " Issues cover the last 15 minutes, whatever the window." }
+                    span {
+                        "No issues in the last 15 minutes: " (plural_s(serving as i64, "account")) " reported ready"
+                        @if unknown > 0 { ", " (plural_s(unknown as i64, "configured key")) " with unknown health" }
+                        "."
+                    }
                 }
             } @else {
                 details.issue-box open[issues.len() <= 3] {
-                    summary { h2 #issues-title { (plural_s(issues.len() as i64, "issue")) " now" } @if span != 15 { span.small.muted { " Issues cover the last 15 minutes." } } }
+                    summary { h2 #issues-title { (plural_s(issues.len() as i64, "issue")) " in the last 15 minutes" } }
                     ul {
-                        @for i in issues {
+                        @for (n, i) in issues.iter().enumerate() {
                             li class=(if i.bad { "bad" } else { "warn" }) {
                                 (dot(if i.bad { "bad" } else { "warn" }))
                                 div.what {
                                     strong { (i.title) }
                                     span.small.muted { (i.detail) " " span.meta { "· " (i.kind) @if i.last > 0 { ", last " (time(i.last, true)) } } }
                                 }
-                                @if let Some((label, href)) = &i.action { a.btn.small href={ (ctx.root) (href) } { (label) } }
+                                @if let Some((label, href)) = &i.action { a.btn.small #{ "issue-" (n) } href={ (ctx.root) (href) } { (label) } }
                             }
                         }
                     }
@@ -1079,8 +1085,8 @@ fn request_table(
                             Row::Gap(a, b2, retained) => tr.gap-row { td colspan="9" { (dot("warn")) " " (if *retained { "Discarded locally" } else { "Not captured" }) ": requests between " (time(*a, true)) " and " (time(*b2, true)) "." } },
                             Row::Request(r) => {
                                 @let name = name_of(accounts, &r.auth);
-                                tr #{ "row-" (r.n) } class={ (if r.failed { "failed" } else { "" }) (if selected == Some(r.n) { " sel" } else { "" }) } {
-                                    td { a.cellbtn href={ (f.link(&ctx.to("activity"), &[("open", &r.n.to_string())])) "#detail" } aria-label={ (time(r.ended(), true)) ", " (if r.failed { "failed " } else { "" }) (r.status) ", " (r.model) ": open this request" } { (time(r.ended(), true)) } }
+                                tr class={ (if r.failed { "failed" } else { "" }) (if selected == Some(r.n) { " sel" } else { "" }) } {
+                                    td { a.cellbtn #{ "req-" (r.n) } href={ (f.link(&ctx.to("activity"), &[("open", &r.n.to_string())])) "#detail" } aria-label={ (time(r.ended(), true)) ", " (if r.failed { "failed " } else { "" }) (r.status) ", " (r.model) ": open this request" } { (time(r.ended(), true)) } }
                                     td { span class={ "code-status" (if r.failed { " bad" } else { "" }) } { (if r.status > 0 { r.status.to_string() } else { "Failed".into() }) } }
                                     td { span.mono.model { (r.model) } div.acct-under.small.muted { (name) " · " (model::label(&r.provider)) } }
                                     td.c-acct { (name) " " span.faint { (model::label(&r.provider)) } }
@@ -1124,7 +1130,7 @@ fn log_body(l: &LogLine) -> Html {
 }
 
 fn request_detail(ctx: &Ctx, r: &Req, accounts: &[Value], log: &LogBuffer, f: &Filters) -> Html {
-    let close = format!("{}#row-{}", f.link(&ctx.to("activity"), &[]), r.n);
+    let close = format!("{}#req-{}", f.link(&ctx.to("activity"), &[]), r.n);
     let related: Vec<&LogLine> = log
         .lines
         .iter()
@@ -1415,8 +1421,9 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
         (None, Some(list)) => Some(files_detail(&ctx, list, request_log, &link(&[]))),
         _ => None,
     };
+    let live_text = if held { "Paused: a detail is open" } else { "Live" };
     let live = html! {
-        div #live .live data-poll=[(!held).then_some("3000")] data-src=(link(&[("fragment", "1")])) {
+        div #live .live data-poll=[(!held).then_some("3000")] data-src=(link(&[("fragment", "1")])) data-live-text=(live_text) {
             @if !log.error.is_empty() {
                 (notice("bad", html! { "Could not read the server log: " (log.error) @if !log.lines.is_empty() { " The lines below were read at " (time(log.at, true)) "." } }))
             }
@@ -1451,7 +1458,7 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                         }
                     }
                     div.status-line {
-                        span role="status" { (if held { "Holding the list still while a detail is open." } else { "Newest first. New lines join as the server writes them." }) }
+                        span role="status" { "Newest first. New lines join as the server writes them." }
                         @if log.state == LogState::Ok { span.wide-only { (num(shown.len() as i64)) " of " (num(log.lines.len() as i64)) " loaded lines; this session keeps the newest " (num(KEEP as i64)) } }
                     }
                 }
@@ -1482,8 +1489,8 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                         button.btn type="submit" data-js-hide { "Apply" }
                     }
                     div.end {
-                        (live_state(if held { "Paused: a detail is open" } else { "Live" }))
-                        button.btn type="button" data-pause aria-pressed="false" hidden { "Pause" }
+                        (live_state(live_text))
+                        @if !held { button.btn type="button" data-pause aria-pressed="false" hidden { "Pause" } }
                         @if files { a.btn href=(link(&[])) aria-current="true" { "Hide log files" } }
                         @else { a.btn href={ (link(&[("files", "1")])) "#detail" } { "Log files" } }
                     }
@@ -1513,7 +1520,11 @@ fn line_detail(ctx: &Ctx, l: &LogLine, log: &LogBuffer, watch: &Watch, accounts:
         @if let Some(a) = &l.access {
             section { dl.facts {
                 dt { "Status" } dd { span class={ "code-status" (if a.status >= 400 { " bad" } else { "" }) } { (a.status) } }
-                dt { "Took" } dd { (a.duration) }
+                dt { "Server handled in" } dd { (match fmt::go_duration_ms(&a.duration) {
+                    Some(ms) if ms > 0.0 && ms < 1.0 => "under 1 ms".to_string(),
+                    Some(ms) => fmt::duration(ms.round() as i64),
+                    None => a.duration.clone(),
+                }) }
                 dt { "Request" } dd.mono { (a.method) " " (a.path) }
                 dt { "From" } dd.mono { (a.client) }
             } }

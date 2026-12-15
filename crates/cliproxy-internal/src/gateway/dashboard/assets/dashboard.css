@@ -975,15 +975,19 @@ tr.failed td:first-child {
 .spark .ink { fill: var(--ink-2); }
 .spark .bad { fill: var(--bad); }
 .spark .light { fill: var(--line-2); }
+/* One grid for every lane, so all tracks start at the same x. */
 .timeline {
   display: grid;
-  gap: 4px;
+  grid-template-columns: fit-content(320px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 10px;
 }
 .lane {
-  display: grid;
-  grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
-  align-items: center;
-  gap: 10px;
+  display: contents;
+}
+.lane-label {
+  display: flex;
+  min-width: 0;
 }
 .lane-name {
   display: flex;
@@ -1633,9 +1637,9 @@ details[open] > summary {
   .logline .lvl {
     display: none;
   }
-  .lane {
+  .timeline {
     grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
+    row-gap: 2px;
   }
   .setup li {
     grid-template-columns: 24px minmax(0, 1fr);
@@ -1756,12 +1760,12 @@ tbody tr:target,
 }
 
 /* Charts. */
-.chart {
+.chart-plot {
   position: relative;
 }
 .chart-empty {
   position: absolute;
-  inset: 0 0 22px 0;
+  inset: 0;
   display: grid;
   place-items: center;
   margin: 0;
@@ -1769,12 +1773,71 @@ tbody tr:target,
 .section-lead {
   margin-bottom: 12px;
 }
+.read-at {
+  margin-top: 12px;
+}
+.chart-table > summary {
+  color: var(--ink-2);
+}
+.chart-table table {
+  margin-top: 6px;
+}
 
-/* Payload rule kinds scroll sideways on a phone instead of orphaning one. */
-.seg.wrap {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  max-width: 100%;
+/* Payload rule kinds: one segmented row, or separate chips that wrap on a phone. */
+@media (max-width: 600px) {
+  .seg.wrap {
+    gap: 6px;
+    border: 0;
+    background: none;
+    overflow: visible;
+  }
+  .seg.wrap > a {
+    border: 1px solid var(--field-line);
+    border-radius: 6px;
+  }
+  .seg.wrap > a:last-child {
+    border-right: 1px solid var(--field-line);
+  }
+  /* The proxy address takes the whole row, its buttons the next. */
+  #address {
+    flex-basis: 100%;
+  }
+}
+
+/* Phone toolbars: the end group wraps, Filters opens across the toolbar inside the
+   viewport, and the trends link is one word. */
+.toolbar .end {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.short-label {
+  display: none;
+}
+@media (max-width: 760px) {
+  .toolbar,
+  .acct-tools {
+    position: relative;
+  }
+  .filters-box {
+    position: static;
+  }
+  .filters {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
+  .long-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .short-label {
+    display: inline;
+  }
 }
 
 .draft-text > summary {
@@ -1874,12 +1937,12 @@ tbody tr:target,
 }
 .settings-body,
 .steps,
-.page.narrow > *,
-.card.pad,
+.page.narrow > :not(.tool-layout),
+form.card.pad,
 .key-manager {
   max-width: var(--measure);
 }
-.tool-layout {
+.page.narrow > .tool-layout {
   max-width: calc(200px + 28px + var(--measure));
 }
 
@@ -1898,9 +1961,6 @@ tbody tr:target,
 /* Masked keys stay whole; timeline names are cut, never the key. */
 .nowrap {
   white-space: nowrap;
-}
-.lane {
-  grid-template-columns: fit-content(320px) minmax(0, 1fr);
 }
 .lane-name {
   white-space: nowrap;
@@ -1935,7 +1995,8 @@ tbody tr:target,
   }
 }
 @media (max-width: 760px) {
-  .lane {
+  .timeline {
     grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
   }
 }
