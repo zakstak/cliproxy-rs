@@ -657,7 +657,11 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
     let action = |a: &str| format!("{}settings/config/{a}", ctx.root);
     let hidden = html! { (csrf(ctx)) input type="hidden" name="path" value=(path); };
     let discard = ctx.q("discard") == path;
-    let removing = ctx.q("remove-version");
+    // `<section>:<n>`: one section's version, not every section's version n.
+    let removing = ctx
+        .q("remove-version")
+        .strip_prefix(&format!("{path}:"))
+        .unwrap_or_default();
     html! {
         div.editor.stack.tight #{ "ed-" (id) } role="group" aria-labelledby={ (id) "-title" } {
             div.row {
@@ -680,11 +684,15 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                 span { "What changed on the server, read at " (fmt::time(*at, true)) ":" }
                                 (diff_markup(&d.shown(&d.base), &d.shown(latest), &format!("Changes on the server to {title}")))
                                 span { "Continuing keeps your current text as version " (d.applied_version + 1) " and starts again from the server's copy, with each of your changes that does not touch the server's already applied. Changes that do touch them are listed for you to redo." }
-                                div.row {
-                                    // The editor form's own button, so text typed since the
-                                    // conflict appeared goes with it.
-                                    button.btn.small.primary type="submit" form={ (id) "-form" } formaction=(action("continue")) { "Continue from the server's copy" }
-                                    a.btn.small.quiet.danger href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#keep" } { "Discard my draft…" }
+                                // Not while the discard is being confirmed: the editor form,
+                                // which owns Continue, is not shown then.
+                                @if !discard {
+                                    div.row {
+                                        // The editor form's own button, so text typed since the
+                                        // conflict appeared goes with it.
+                                        button.btn.small.primary type="submit" form={ (id) "-form" } formaction=(action("continue")) autofocus { "Continue from the server's copy" }
+                                        a.btn.small.quiet.danger href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#keep" } { "Discard my draft…" }
+                                    }
                                 }
                             }
                         }
@@ -698,9 +706,9 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                     div.notice.warn.small role="alert" #{ (id) "-stale" } {
                         (dot("warn"))
                         div.stack.tight.min-w-0 {
-                            span { strong { "Your draft of " (title) " changed in another tab after this page was shown." } " Nothing from this page was saved, and the newer draft below is kept. The text you sent is here, to copy what you need into it." }
+                            span { strong { "Your draft of " (title) " changed in another tab after this page was shown." } " Nothing from this page was saved. Below it is the draft as it is now (the server's copy if that tab wrote, closed or discarded it); the text you sent is here, to copy what you need into it." }
                             label.field for={ (id) "-recovered" } { "The text you sent" }
-                            textarea #{ (id) "-recovered" } readonly rows="8" spellcheck="false" { "\n" (text) }
+                            textarea #{ (id) "-recovered" } readonly rows="8" spellcheck="false" autofocus { "\n" (text) }
                             div.row {
                                 (super::activity::copy_button(&format!("#{id}-recovered"), "Copy the text you sent"))
                                 form.inline method="post" action=(action("dismiss")) { (hidden) button.btn.small.quiet type="submit" { "Done with it" } }
@@ -767,13 +775,13 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                         @if removing == v.n.to_string() {
                                             div.row role="group" {
                                                 span.small { "Remove version " (v.n) "? It was never written to the server." }
-                                                a.btn.small #keep href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep it" }
+                                                a.btn.small.keep-target #{ "keep-" (id) } href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep it" }
                                                 form.inline method="post" action=(action("drop-version")) { (hidden) input type="hidden" name="n" value=(v.n); button.btn.small.danger type="submit" { "Remove version " (v.n) } }
                                             }
                                         } @else {
                                             div.row {
                                                 (super::activity::copy_button(&format!("#{id}-v{}", v.n), &format!("Copy version {}", v.n)))
-                                                a.btn.small.quiet.danger href={ (ctx.root) "settings/config?remove-version=" (v.n) "#keep" } { "Remove…" span.sr { " version " (v.n) } }
+                                                a.btn.small.quiet.danger href={ (ctx.root) "settings/config?remove-version=" (url_component(&format!("{path}:{}", v.n))) "#keep-" (id) } { "Remove…" span.sr { " version " (v.n) } }
                                             }
                                         }
                                     }
@@ -1259,8 +1267,9 @@ pub(crate) enum Edited {
     /// The draft changed since the page was shown (`revision`): it is kept as it is, and
     /// the text sent is held in `recovered` to be shown back.
     Stale,
-    /// No draft of this section is open.
-    Gone,
+    /// No draft of this section is open any more (another tab wrote, closed or discarded
+    /// it): the text sent, to show back on a draft reopened from the server's copy.
+    Gone(String),
 }
 
 /// Applies an editor form to the draft of `path`, under the caller's session lock, only
@@ -1275,7 +1284,7 @@ pub(crate) fn edit(
     now: i64,
 ) -> Edited {
     let Some(e) = editors.get_mut(path) else {
-        return Edited::Gone;
+        return Edited::Gone(text);
     };
     if e.draft.revision() != revision {
         e.recovered = Some(text);
@@ -1456,7 +1465,28 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
             );
             match edited {
                 Edited::Stale => render(ctx, "config", StatusCode::CONFLICT).await,
-                Edited::Done | Edited::Gone => super::see_other(&ctx.to(&anchor)),
+                Edited::Gone(text) => match data::copy_of(state, &path).await {
+                    Ok((server, _)) => {
+                        session
+                            .state()
+                            .editors
+                            .entry(path.clone())
+                            .or_insert_with(|| Editor {
+                                draft: Draft::start(yaml, server),
+                                phase: Phase::Edit,
+                                invalid: String::new(),
+                                recovered: None,
+                            })
+                            .recovered = Some(text);
+                        render(ctx, "config", StatusCode::CONFLICT).await
+                    }
+                    Err(e) => ctx.done(
+                        "settings/config",
+                        format!("Your draft of {path} was closed in another tab, and the server's copy could not be read: {e}. Nothing from this page was saved."),
+                        true,
+                    ),
+                },
+                Edited::Done => super::see_other(&ctx.to(&anchor)),
             }
         }
         "dismiss" => {
