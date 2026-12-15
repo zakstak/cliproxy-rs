@@ -2,9 +2,12 @@
 // file; with it:
 //   - regions marked data-poll refresh from data-src every N ms, one read at a time. A
 //     refresh waits while the tab is hidden, while text in the region is selected, while
-//     anything in it has focus or a checkbox in it is checked, and while Pause is on. An
-//     unchanged answer is not swapped in; open details stay open; an alert that says the
-//     same thing is kept, so screen readers do not announce it again;
+//     a field, select or summary in it has focus or a checkbox in it is checked, and while
+//     Pause is on; the Live label says so. An unchanged answer is not swapped in; open
+//     details stay open; focus stays where it was; an alert that says the same thing is
+//     kept, so screen readers do not announce it again;
+//   - the proxy address in Tools follows this page's own location, reverse-proxy path
+//     prefix included;
 //   - Escape closes an open detail, and focus lands in a detail when it opens;
 //   - the theme choice applies at once;
 //   - Copy buttons copy the text of their target;
@@ -17,26 +20,37 @@
   const doc = document;
 
   let paused = false;
+  // The Live label: the server's state, or why the script holds the list still.
+  const label = doc.querySelector("[data-live-state]");
+  const words = label && label.querySelector(".dot + span");
+  const dot = label && label.querySelector(".dot");
+  const original = words ? words.textContent : "";
+  const originalDot = dot ? dot.className : "";
+  const say = (why) => {
+    if (!words || !dot) return;
+    words.textContent = why ?? original;
+    dot.className = why ? "dot off" : originalDot;
+  };
   for (const button of doc.querySelectorAll("[data-pause]")) {
     button.addEventListener("click", () => {
       paused = !paused;
-      for (const b of doc.querySelectorAll("[data-pause]")) {
-        b.setAttribute("aria-pressed", String(paused));
-        const dot = b.querySelector(".dot");
-        const word = b.querySelector("span:last-child");
-        if (dot) dot.className = paused ? "dot off" : "dot live pulse";
-        if (word) word.textContent = paused ? "Paused" : "Live";
-      }
+      button.setAttribute("aria-pressed", String(paused));
+      button.textContent = paused ? "Resume" : "Pause";
+      say(paused ? "Paused" : null);
     });
   }
 
+  const typing = 'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), select, textarea, details > summary';
+  // Why a refresh of `region` waits now; null when it may run.
   const holding = (region) => {
-    if (paused || doc.hidden) return true;
+    if (paused) return "Paused";
+    if (doc.hidden) return "hidden";
     const sel = doc.getSelection();
-    if (sel && !sel.isCollapsed && sel.anchorNode && region.contains(sel.anchorNode)) return true;
+    if (sel && !sel.isCollapsed && sel.anchorNode && region.contains(sel.anchorNode)) return "Paused while you select text";
     const active = doc.activeElement;
-    if (active && active !== doc.body && region.contains(active)) return true;
-    return !!region.querySelector('input[type="checkbox"]:checked');
+    if (active && region.contains(active) && active.matches(typing)) return "Paused while you use a control";
+    if (region.querySelector('input[type="checkbox"]:checked')) return "Paused while rows are selected";
+    return null;
   };
 
   // What a swap carries over: which details are open, by position.
@@ -61,10 +75,22 @@
     }
     const scroller = current.querySelector(".scroll");
     const top = scroller ? scroller.scrollTop : 0;
+    const active = doc.activeElement;
+    const focusedInside = !!active && current.contains(active);
+    const focusedId = focusedInside ? active.id : "";
     current.replaceWith(next);
     const s = next.querySelector(".scroll");
     if (s) s.scrollTop = top;
     enhance(next);
+    // Focus stays where it was, or on the region when that control is gone.
+    if (focusedInside) {
+      const again = focusedId && doc.getElementById(focusedId);
+      if (again) again.focus({ preventScroll: true });
+      else {
+        next.tabIndex = -1;
+        next.focus({ preventScroll: true });
+      }
+    }
     return next;
   };
 
@@ -77,7 +103,9 @@
     const tick = async () => {
       const current = doc.getElementById(id);
       if (!current || !current.dataset.poll) return;
-      if (!holding(current)) {
+      const why = holding(current);
+      if (why !== "hidden") say(why);
+      if (!why) {
         try {
           const r = await fetch(current.dataset.src, {
             credentials: "same-origin",
@@ -131,17 +159,38 @@
   enhance(doc);
   for (const region of doc.querySelectorAll("[data-poll]")) if (region.id) poll(region.id);
 
-  // A detail opened by a link takes focus; Escape closes it.
+  // A detail opened by a link takes focus; closing it returns to the row that opened it;
+  // a confirmation focuses its safe choice (browsers skip autofocus with a fragment).
   const detail = doc.getElementById("detail");
-  if (detail && location.hash === "#detail") detail.focus();
+  const autofocus = doc.querySelector("[autofocus]");
+  if (location.hash && autofocus) autofocus.focus();
+  else if (detail && location.hash === "#detail") detail.focus();
+  else if (/^#(row|line)-/.test(location.hash)) {
+    const row = doc.getElementById(decodeURIComponent(location.hash.slice(1)));
+    const opener = row && (row.matches("a") ? row : row.querySelector("a"));
+    if (opener) opener.focus();
+  }
+  // Escape closes a detail, but not while typing: there it clears a search field.
   doc.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || e.defaultPrevented) return;
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+    const t = e.target;
+    if (t instanceof Element && (t.matches("input, textarea, select") || t.isContentEditable)) return;
     const close = doc.querySelector("#detail [data-close]");
     if (close) {
       e.preventDefault();
       location.href = close.href;
     }
   });
+
+  // Tools: the server knows the address it was reached at, not a path prefix a reverse
+  // proxy strips; this page's location has both.
+  const base = location.origin + location.pathname.replace(/\/dashboard\/.*$/, "");
+  for (const el of doc.querySelectorAll("[data-base]")) {
+    const from = el.dataset.base;
+    if (!from || from === base) continue;
+    if (el.matches("input")) el.value = el.value.split(from).join(base);
+    else el.textContent = el.textContent.split(from).join(base);
+  }
 
   // Theme: apply on choice, then the form saves it.
   for (const form of doc.querySelectorAll("form[data-theme-form]")) {

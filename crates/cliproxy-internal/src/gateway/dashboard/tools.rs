@@ -40,6 +40,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     // This server as the browser reached it; forwarding headers count only from a
     // trusted proxy.
     let served = super::served_origin(&state, &req);
+    let vantage = data::Vantage::of(&req);
     let (ctx, _) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
@@ -74,7 +75,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     let check = if key.is_empty() {
         None
     } else {
-        Some(data::client_models(&state, &key).await)
+        Some(data::client_models(&state, &key, &vantage).await)
     };
     let models: Vec<String> = check
         .as_ref()
@@ -196,7 +197,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                             }
                             p.row.small role="status" {
                                 @match &check {
-                                    Some(Ok(m)) if !m.is_empty() => span.grow.state-line { (dot("ok")) span { "The proxy accepts this key and offers it " (plural_s(m.len() as i64, "model")) "." } },
+                                    Some(Ok(m)) if !m.is_empty() => span.grow.state-line { (dot("ok")) span { "Checked inside the server: the proxy accepts this key and offers it " (plural_s(m.len() as i64, "model")) "." } },
                                     Some(Ok(_)) if snap.list.is_empty() => span.grow.state-line { (dot("warn")) span { "The proxy accepts this key, but there is no account to serve a model. " a href={ (ctx.root) "add-account" } { "Add an account" } } },
                                     Some(Ok(_)) => span.grow.state-line { (dot("warn")) span { "No model is available right now: accounts are cooling down or disabled. " a href={ (ctx.root) "accounts" } { "Open Accounts" } } },
                                     Some(Err(e)) => span.grow.state-line { (dot("bad")) span { "Check failed: " (e) } },
@@ -204,7 +205,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                 }
                                 a.link href=(link(&[])) { "Check again" }
                             }
-                            p.small.muted { "The check lists models on the proxy. It sends nothing to a provider." }
+                            p.small.muted { "The check runs inside the server with the proxy's own client rules; it does not cross your network or reverse proxy, and it sends nothing to a provider." }
                         }
                         div.step {
                             h2 { label for="address" { "Proxy address" } }
@@ -212,11 +213,14 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                 (csrf(&ctx))
                                 input type="hidden" name="tool" value=(tool);
                                 input type="hidden" name="key" value=(id(&key));
-                                input #address.grow.mono type="url" name="address" value=(address) spellcheck="false" required;
+                                input #address.grow.mono type="url" name="address" value=(address) spellcheck="false" required data-base=[(address == served).then_some(served.as_str())];
                                 button.btn.small type="submit" { "Use this address" }
                                 @if address != served { button.link.small type="submit" name="reset" value="1" formnovalidate { "Use this page's address" } }
                             }
-                            @if address != served { p.small.muted { "Set for this session only. This page's own address is " span.mono { (served) } "." } }
+                            @if address != served { p.small.muted { "Set for this session only. This page's own address is " span.mono data-base=(served) { (served) } "." } }
+                            @else {
+                                noscript { p.small.muted { "This address assumes the dashboard is not behind a reverse-proxy path prefix. If it is, add the prefix here." } }
+                            }
                             @if tool == "cursor" && local {
                                 (notice("warn", html! { "Cursor sends requests from its own servers, so it cannot reach an address on this computer. Replace the address with the proxy's public HTTPS address, for example a tunnel." }))
                             } @else if local {
@@ -240,10 +244,10 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                         div.step {
                             h2 { (if tool == "curl" { "Command".to_owned() } else { format!("{tool_name} configuration") }) }
                             p.small.muted { (note(&tool)) }
-                            pre.code.tall aria-label={ (tool_name) " configuration, with the key shortened" } { (model::snippet(&tool, &address, &mask(&key), &model_id)) }
+                            pre.code.tall aria-label={ (tool_name) " configuration, with the key shortened" } data-base=[(address == served).then_some(served.as_str())] { (model::snippet(&tool, &address, &mask(&key), &model_id)) }
                             details {
                                 summary.small { "Show it with the full key" }
-                                pre.code.tall #full-snippet { (model::snippet(&tool, &address, &key, &model_id)) }
+                                pre.code.tall #full-snippet data-base=[(address == served).then_some(served.as_str())] { (model::snippet(&tool, &address, &key, &model_id)) }
                                 div.row { (copy_button("#full-snippet", "Copy with the full key")) span.small.muted { "The copy holds the full key: paste it only where it belongs." } }
                             }
                         }

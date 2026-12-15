@@ -197,8 +197,27 @@ pub(crate) fn safe_next(raw: &str) -> Option<String> {
             .any(|(screen, action)| segments[0] == *screen && segments.get(1) == Some(action))
         && query.is_none_or(|q| q.chars().all(|c| ok_char(c) || "=&+".contains(c)))
         && !(segments[0] == "add-account" && segments.len() > 1);
-    valid.then(|| raw.to_owned())
+    if !valid {
+        return None;
+    }
+    // Details are numbered per session (`open`, and `log` that reads one's request log):
+    // after signing in again the same number names another record, so they are dropped.
+    // Filters and the screen stay.
+    let kept: Vec<(String, String)> = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .into_owned()
+        .filter(|(k, _)| !SESSION_LOCAL.contains(&k.as_str()))
+        .collect();
+    if kept.is_empty() {
+        return Some(path.to_owned());
+    }
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(kept)
+        .finish();
+    Some(format!("{path}?{query}"))
 }
+
+/// Query parameters that name records by this session's own numbering.
+const SESSION_LOCAL: [&str; 3] = ["open", "log", "fragment"];
 
 /// Where a request came from, as a return path: its screen and query, with the refresh
 /// flag dropped, trimmed to the screen an action path belongs to.
@@ -302,28 +321,17 @@ pub(crate) async fn begin(state: &Arc<Management>, req: Request) -> Result<(Ctx,
             None => ctx.to("sign-in"),
         };
         // The refresh script and fetches get a bare 401 and reload; a page asks to
-        // sign in and comes back; a form says nothing was sent.
+        // sign in and comes back; signing out needs nothing more; a form says nothing
+        // was sent.
         return Err(Box::new(
             if ctx.fragment || req.headers().contains_key("x-dashboard-fetch") {
                 StatusCode::UNAUTHORIZED.into_response()
             } else if get {
                 see_other(&to)
+            } else if req.uri().path() == "/dashboard/sign-out" {
+                see_other(&ctx.to("sign-in"))
             } else {
-                html_response(
-                    StatusCode::UNAUTHORIZED,
-                    document(
-                        &ctx,
-                        "Sign in",
-                        Nav::None,
-                        None,
-                        sign_in_form(
-                            &ctx,
-                            "",
-                            Some("Your session ended. Nothing was submitted. Sign in and try again."),
-                            next.as_deref(),
-                        ),
-                    ),
-                )
+                ended(&ctx, next.as_deref())
             },
         ));
     };
@@ -351,6 +359,25 @@ pub(crate) async fn begin(state: &Arc<Management>, req: Request) -> Result<(Ctx,
     Ok((ctx, form))
 }
 
+/// The sign-in page for a form sent after its session ended.
+fn ended(ctx: &Ctx, next: Option<&str>) -> Response {
+    html_response(
+        StatusCode::UNAUTHORIZED,
+        document(
+            ctx,
+            "Sign in",
+            Nav::None,
+            None,
+            sign_in_form(
+                ctx,
+                "",
+                Some("Your session ended. Nothing was submitted. Sign in and try again."),
+                next,
+            ),
+        ),
+    )
+}
+
 /// [`begin`] for a multipart form: the token travels in the form, so the body is read
 /// whole and the caller gets its bytes.
 pub(crate) async fn begin_multipart(
@@ -360,7 +387,7 @@ pub(crate) async fn begin_multipart(
     gates(state, &req)?;
     let ctx = bare_ctx(state, &req);
     let Some(session) = session_of(state, req.headers()) else {
-        return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
+        return Err(Box::new(ended(&ctx, return_path(req.uri()).as_deref())));
     };
     let ctx = Ctx {
         session: Some(session.clone()),
@@ -439,7 +466,11 @@ fn sign_in_form(ctx: &Ctx, error: &str, note: Option<&str>, next: Option<&str>) 
         main.gate {
             form.gate-box method="post" action={ (ctx.root) "sign-in" } {
                 h1 { "cliproxy" }
+                // Every message in one place: below the heading, above the field.
                 @if let Some(note) = note { (notice("warn", html! { (note) })) }
+                @if !error.is_empty() {
+                    p.notice.bad.small role="alert" #signin-error { span.dot.bad {} span { (error) } }
+                }
                 @if let Some(next) = next { input type="hidden" name="next" value=(next); }
                 // A hidden user name keeps password managers from guessing one.
                 input type="text" name="username" value="management" autocomplete="username" hidden;
@@ -448,9 +479,6 @@ fn sign_in_form(ctx: &Ctx, error: &str, note: Option<&str>, next: Option<&str>) 
                     input type="password" name="key" autocomplete="current-password" required autofocus
                         aria-invalid=[(!error.is_empty()).then_some("true")]
                         aria-describedby=[(!error.is_empty()).then_some("signin-error")];
-                }
-                @if !error.is_empty() {
-                    p.notice.bad.small role="alert" #signin-error { span.dot.bad {} span { (error) } }
                 }
                 button.btn.primary type="submit" { "Sign in" }
                 p.small.muted { "The server keeps your session in memory. Signing out, a restart or a new management key ends it." }
@@ -672,7 +700,7 @@ mod tests {
     fn return_paths_stay_inside_the_dashboard() {
         for ok in [
             "activity",
-            "activity/server?open=3",
+            "activity/server?kind=problems",
             "accounts/abc%20d",
             "settings/keys?provider=xai",
             "usage?period=7d",
@@ -703,6 +731,16 @@ mod tests {
             path("/dashboard/activity?fragment=1&span=60").as_deref(),
             Some("activity?span=60")
         );
+        assert_eq!(
+            path("/dashboard/activity?span=60&open=3&log=1").as_deref(),
+            Some("activity?span=60")
+        );
+        assert_eq!(
+            path("/dashboard/activity/server?open=7&kind=problems").as_deref(),
+            Some("activity/server?kind=problems")
+        );
+        assert_eq!(safe_next("activity?open=2").as_deref(), Some("activity"));
+        assert_eq!(path("/dashboard/add-account/upload").as_deref(), Some("add-account"));
         assert_eq!(path("/dashboard/activity/watch").as_deref(), Some("activity"));
         assert_eq!(
             path("/dashboard/settings/config/write").as_deref(),

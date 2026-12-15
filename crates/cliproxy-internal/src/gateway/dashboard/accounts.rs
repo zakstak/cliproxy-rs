@@ -327,6 +327,8 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                                                     @if !it.row.sub.is_empty() && it.lamp != Lamp::Ok { span.small.muted.reason { (it.row.sub) } }
                                                     @if let Some(e) = &it.limits.error { span.small.check-failed { span.code-status.bad { "Last check failed" @if let Some(c) = it.limits.code { " (HTTP " (c) ")" } ":" } " " (first_sentence(e)) } }
                                                     @if !it.row.last.is_empty() { span.small.muted.block { (it.row.last) } }
+                                                    // The limit columns as one line, for the card layout on phones.
+                                                    span.small.muted.lim-under { (limit_summary(it)) }
                                                 }
                                                 td.c-lim { (bar_meter("", &it.row.session, it.row.stale)) }
                                                 td.c-lim { (bar_meter("", &it.row.weekly, it.row.stale)) }
@@ -351,7 +353,7 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                 div.head {
                     h1 { "Accounts" }
                     // Only accounts with a usage source can be checked.
-                    @if all.iter().any(|i| model::has_limit_source(&i.a)) {
+                    @if all.iter().any(|i| model::can_check(&i.a)) {
                         form.inline method="post" action={ (ctx.root) "accounts/check-all" } {
                             (csrf(ctx))
                             button.btn type="submit" aria-describedby="check-all-help" { "Check all limits" }
@@ -397,6 +399,25 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
             }
         }
     })
+}
+
+/// Session and weekly use and how fresh they are, in one line; or why there are none.
+fn limit_summary(it: &Item) -> String {
+    let part = |name: &str, bar: &Bar| match bar {
+        Bar::Used { used, .. } => Some(format!("{name} {}%", used.round())),
+        Bar::Unknown(_) => None,
+    };
+    let parts: Vec<String> = [part("Session", &it.row.session), part("weekly", &it.row.weekly)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        return match &it.row.weekly {
+            Bar::Unknown(why) => format!("Limits: {why}"),
+            Bar::Used { .. } => String::new(),
+        };
+    }
+    format!("{} · {}", parts.join(", "), it.row.age)
 }
 
 fn first_sentence(text: &str) -> String {
@@ -1135,7 +1156,7 @@ pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): P
                         }
                     }
                     div.row {
-                        a.btn.primary href=(login.url) target="_blank" rel="noopener noreferrer" { "Open sign-in page" }
+                        a.btn.primary #open-signin href=(login.url) target="_blank" rel="noopener noreferrer" { "Open sign-in page" }
                         span.mono.small.wrap-anywhere #signin-url hidden { (login.url) }
                         (super::activity::copy_button("#signin-url", "Copy link"))
                     }
@@ -1153,7 +1174,7 @@ pub(crate) async fn login_page(State(state): State<Arc<Management>>, Path(id): P
                     }
                     div.row {
                         form.inline method="post" action={ (base) "/cancel" } { (csrf(&ctx)) button.btn.quiet type="submit" { "Cancel sign-in" } }
-                        a.btn.quiet href=(base) data-js-hide { "Check again" }
+                        a.btn.quiet href=(base) { "Check again" }
                     }
                 }
                 Some(LoginEnd::Saved(account)) => {

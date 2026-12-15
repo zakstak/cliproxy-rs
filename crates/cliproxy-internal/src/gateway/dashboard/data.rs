@@ -483,9 +483,41 @@ pub(crate) fn client_keys(config: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The models this proxy lists for `key`, as a tool asking `GET /v1/models` would see
-/// them, without leaving the process or reaching a provider.
-pub(crate) async fn client_models(state: &Arc<Management>, key: &str) -> Result<Vec<String>, String> {
+/// Where a tool asking the proxy would stand: the dashboard request's peer, its
+/// forwarding headers and the name it addressed. Browser-only headers (`Origin`,
+/// `Sec-Fetch-*`) are left out; a tool sends none.
+pub(crate) struct Vantage {
+    peer: Option<std::net::SocketAddr>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+}
+
+impl Vantage {
+    pub(crate) fn of(req: &axum::extract::Request) -> Self {
+        let mut headers = req.headers().clone();
+        headers.remove(header::ORIGIN);
+        for name in ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"] {
+            headers.remove(name);
+        }
+        Self {
+            peer: req
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0),
+            headers,
+            uri: req.uri().clone(),
+        }
+    }
+}
+
+/// The models this proxy lists for `key`, as a tool asking `GET /v1/models` from
+/// `vantage` would see them, checked inside the server: the same client-key and keyless
+/// admission rules as the listener, without leaving the process or reaching a provider.
+pub(crate) async fn client_models(
+    state: &Arc<Management>,
+    key: &str,
+    vantage: &Vantage,
+) -> Result<Vec<String>, String> {
     let mut headers = HeaderMap::new();
     let bearer = format!("Bearer {key}");
     headers.insert(
@@ -503,8 +535,19 @@ pub(crate) async fn client_models(state: &Arc<Management>, key: &str) -> Result<
                 .into(),
         );
     }
-    if crate::gateway::access::authenticate(&cfg.api_keys, &headers, "").is_err() {
-        return Err("The proxy rejected this key. Check that it is listed under Client keys.".into());
+    let admitted = crate::gateway::access::check(&state.rt, &headers, "", || {
+        crate::gateway::access::refuse_nonlocal(vantage.peer, &vantage.headers, &vantage.uri)
+    });
+    match admitted {
+        Ok(_) => {}
+        Err(crate::gateway::access::Denied::Key(_)) => {
+            return Err("The proxy rejected this key. Check that it is listed under Client keys.".into());
+        }
+        Err(crate::gateway::access::Denied::NotLocal(why)) => {
+            return Err(format!(
+                "A tool where you opened this dashboard would be refused: {why}. Create a client key, or use the tool on the proxy's machine."
+            ));
+        }
     }
     let uri = axum::extract::OriginalUri("/v1/models".parse().expect("a valid URI"));
     let response = crate::gateway::models::unified(axum::extract::State(state.rt.clone()), uri, headers).await;

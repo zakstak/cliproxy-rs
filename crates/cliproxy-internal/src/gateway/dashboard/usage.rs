@@ -131,17 +131,8 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                     &t,
                 );
             }
-            let label = |t: i64| {
-                if bucket == HOUR {
-                    fmt::time(t, false)
-                } else {
-                    chrono::Local
-                        .timestamp_millis_opt(t)
-                        .single()
-                        .map(|d| d.format("%b %-d").to_string())
-                        .unwrap_or_default()
-                }
-            };
+            let offset = chrono::Local::now().offset().local_minus_utc();
+            let label = |t: i64| step_label(t, bucket, offset);
             let steps: Vec<Step> = (0..(span / bucket))
                 .map(|i| {
                     let t = start + i * bucket;
@@ -159,11 +150,11 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
             let mut rows: Vec<(String, Totals)> = keyed.into_iter().collect();
             rows.sort_by_key(|a| std::cmp::Reverse(a.1.requests));
             html! {
-                p.muted.small.scope { (name) ", per " (step) ", from the server's history. It survives restarts and is kept for as long as the server's retention allows." }
+                p.muted.small.scope { (name) ", per " (step) (step_note(bucket, chrono::Local::now().offset().local_minus_utc())) ", from the server's history. It survives restarts and is kept for as long as the server's retention allows." }
                 div.figures {
                     div.figure { span.k { "Requests" } span.v { (compact(total.requests)) } }
-                    div.figure { span.k { "Failed" } span.v { (compact(total.failed)) } span.k { (if total.requests > 0 { format!("{} of requests", percent(total.failed, total.requests)) } else { "no requests".to_owned() }) } }
-                    div.figure { span.k { "Input tokens" } span.v { (compact(total.input)) } span.k { (if total.input > 0 { format!("{} read from cache", percent(total.cache_read, total.input)) } else { "no input tokens".to_owned() }) } }
+                    div.figure { span.k { "Failed" } span.v { (compact(total.failed)) } @if total.requests > 0 { span.k { (percent(total.failed, total.requests)) " of requests" } } }
+                    div.figure { span.k { "Input tokens" } span.v { (compact(total.input)) } @if total.input > 0 { span.k { (percent(total.cache_read, total.input)) " read from cache" } } }
                     div.figure { span.k { "Output tokens" } span.v { (compact(total.output)) } }
                 }
                 section.section {
@@ -241,8 +232,6 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     })
 }
 
-use chrono::TimeZone;
-
 /// The last 200 minutes per account, in the server's ten-minute buckets.
 fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str) -> Html {
     let now = fmt::now_ms();
@@ -282,5 +271,54 @@ fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str) -> Html {
             }
             p.small.muted { "Read " (fmt::time(now, true)) ", server local time." }
         }
+    }
+}
+
+/// The store's buckets start on whole multiples of their length since the Unix epoch, so
+/// a day is a UTC day and an hour a UTC hour. A day is labelled as the UTC date it is; an
+/// hour in local time when the server's offset is whole hours, else in UTC.
+fn step_label(t: i64, bucket: i64, offset_secs: i32) -> String {
+    let utc = chrono::DateTime::from_timestamp_millis(t).unwrap_or_default();
+    if bucket != HOUR {
+        return utc.format("%b %-d").to_string();
+    }
+    if offset_secs % 3600 == 0 {
+        (utc + chrono::Duration::seconds(i64::from(offset_secs)))
+            .format("%H:%M")
+            .to_string()
+    } else {
+        format!("{} UTC", utc.format("%H:%M"))
+    }
+}
+
+/// Says when the steps are not the reader's local days or hours.
+fn step_note(bucket: i64, offset_secs: i32) -> &'static str {
+    match (bucket == HOUR, offset_secs == 0, offset_secs % 3600 == 0) {
+        (_, true, _) => "",
+        (false, false, _) => " (UTC days)",
+        (true, false, false) => " (UTC hours)",
+        (true, false, true) => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_are_labelled_as_the_store_buckets_them() {
+        // 2026-12-15T00:00:00Z, the start of a UTC day bucket.
+        let day = 1_797_292_800_000;
+        for offset in [-5 * 3600, 0, 9 * 3600, 5 * 3600 + 1800] {
+            assert_eq!(step_label(day, DAY, offset), "Dec 15", "{offset}");
+        }
+        assert_eq!(step_note(DAY, -5 * 3600), " (UTC days)");
+        assert_eq!(step_note(DAY, 0), "");
+        let hour = day + 8 * HOUR;
+        assert_eq!(step_label(hour, HOUR, 3600), "09:00");
+        assert_eq!(step_label(hour, HOUR, -5 * 3600), "03:00");
+        assert_eq!(step_label(hour, HOUR, 5 * 3600 + 1800), "08:00 UTC");
+        assert_eq!(step_note(HOUR, 5 * 3600 + 1800), " (UTC hours)");
+        assert_eq!(step_note(HOUR, 3600), "");
     }
 }
