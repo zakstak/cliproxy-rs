@@ -613,3 +613,153 @@ async fn forwarded_requests_keep_their_spellings() {
         ]
     );
 }
+
+/// A SOCKS4/4a or SOCKS5 peer (no authentication) that reports each target it is asked
+/// for, as (host or address, port), and connects every tunnel to `origin`.
+async fn socks_peer(origin: SocketAddr) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<(String, u16)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut version = [0u8; 1];
+                tcp.read_exact(&mut version).await.unwrap();
+                let target = if version[0] == 5 {
+                    let mut count = [0u8; 1];
+                    tcp.read_exact(&mut count).await.unwrap();
+                    let mut methods = vec![0; usize::from(count[0])];
+                    tcp.read_exact(&mut methods).await.unwrap();
+                    tcp.write_all(&[5, 0]).await.unwrap();
+                    let mut request = [0u8; 4];
+                    tcp.read_exact(&mut request).await.unwrap();
+                    let host = match request[3] {
+                        1 => {
+                            let mut ip = [0u8; 4];
+                            tcp.read_exact(&mut ip).await.unwrap();
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        _ => {
+                            let mut len = [0u8; 1];
+                            tcp.read_exact(&mut len).await.unwrap();
+                            let mut name = vec![0; usize::from(len[0])];
+                            tcp.read_exact(&mut name).await.unwrap();
+                            String::from_utf8(name).unwrap()
+                        }
+                    };
+                    let mut port = [0u8; 2];
+                    tcp.read_exact(&mut port).await.unwrap();
+                    tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+                    (host, u16::from_be_bytes(port))
+                } else {
+                    let mut head = [0u8; 7];
+                    tcp.read_exact(&mut head).await.unwrap();
+                    let port = u16::from_be_bytes([head[1], head[2]]);
+                    let ip = [head[3], head[4], head[5], head[6]];
+                    let mut read_string = async || {
+                        let mut out = Vec::new();
+                        loop {
+                            let byte = tcp.read_u8().await.unwrap();
+                            if byte == 0 {
+                                return String::from_utf8(out).unwrap();
+                            }
+                            out.push(byte);
+                        }
+                    };
+                    let _user = read_string().await;
+                    // SOCKS4a: 0.0.0.x and the name after the user id.
+                    let host = if ip[..3] == [0, 0, 0] && ip[3] != 0 {
+                        read_string().await
+                    } else {
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    };
+                    tcp.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    (host, port)
+                };
+                let _ = tx.send(target);
+                let mut upstream = TcpStream::connect(origin).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut upstream).await;
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// A URL without a port goes through SOCKS to its scheme's port: 80 for `http://` and
+/// for a `ws://` handshake (hyper-util would otherwise ask for 443). SOCKS4 and 4a work
+/// too; 4a and 5h leave the name to the proxy.
+#[tokio::test]
+async fn socks_targets_carry_the_schemes_port() {
+    let (origin, _seen, _) = recording_peer().await;
+    let (proxy, mut targets) = socks_peer(origin).await;
+    for scheme in ["socks5h", "socks4a"] {
+        let client = Client::builder().proxy(format!("{scheme}://{proxy}")).build().unwrap();
+        let response = client.get("http://named.invalid/s").send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert_eq!(
+            targets.recv().await.unwrap(),
+            ("named.invalid".to_owned(), 80),
+            "{scheme}"
+        );
+        // The handshake reaches the origin (which answers 200, not 101) through port 80.
+        let handshake = client.websocket("ws://named.invalid/ws").send().await.unwrap();
+        assert_eq!(handshake.status(), 200);
+        assert_eq!(
+            targets.recv().await.unwrap(),
+            ("named.invalid".to_owned(), 80),
+            "{scheme} ws"
+        );
+    }
+    let client = Client::builder().proxy(format!("socks4://{proxy}")).build().unwrap();
+    client
+        .get(format!("http://127.0.0.1:{}/s", origin.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(targets.recv().await.unwrap(), ("127.0.0.1".to_owned(), origin.port()));
+}
+
+/// With a TLS handshake bound, a proxy that accepts the connection and never answers
+/// the `CONNECT` or the SOCKS greeting fails the dial within the bound.
+#[tokio::test]
+async fn a_stalled_proxy_fails_within_the_handshake_bound() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            held.push(tcp);
+        }
+    });
+    for scheme in ["http", "socks5h"] {
+        let client = Client::builder()
+            .proxy(format!("{scheme}://{proxy}"))
+            .tls_handshake_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(30), client.get("https://origin.invalid/").send())
+            .await
+            .expect("the bound ends the dial")
+            .unwrap_err();
+        assert!(error.is_proxy_connect() && error.is_timeout(), "{scheme}: {error:?}");
+    }
+}
+
+/// An environment proxy URL the client cannot use fails the build rather than sending
+/// requests directly.
+#[test]
+fn an_unusable_env_proxy_fails_the_build() {
+    assert!(
+        Client::builder()
+            .env_proxies(None, Some("ftp://h:21".into()), "")
+            .build()
+            .is_err()
+    );
+    assert!(
+        Client::builder()
+            .env_proxies(Some("socks4a://h".into()), None, "")
+            .build()
+            .is_ok()
+    );
+}

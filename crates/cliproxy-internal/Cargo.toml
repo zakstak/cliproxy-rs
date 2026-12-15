@@ -39,6 +39,8 @@ hyper-util = { version = "0.1.12", features = ["tokio", "client-legacy", "client
 libc = { workspace = true }
 maud = { version = "0.28" }
 memchr = { version = "2" }
+# ECDSA P-521 listener keys, which ring cannot sign with (pure Rust).
+p521 = { version = "0.13", default-features = false, features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
 pprof = { version = "0.15", default-features = false, features = ["protobuf-codec"], optional = true }
 rand = { version = "0.9" }
 # Certificates, CSRs and test CAs, on ring (never aws-lc).

@@ -95,6 +95,99 @@ pub fn pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
     PrivateKeyDer::from_pem_slice(pem).map_err(|e| e.to_string())
 }
 
+/// A server's certificate chain and key: any key ring signs with (RSA, ECDSA P-256 and
+/// P-384, Ed25519) or, through the pure-Rust `p521` crate, ECDSA P-521. The key must
+/// match the leaf certificate.
+pub fn certified_key(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<rustls::sign::CertifiedKey, rustls::Error> {
+    let signer = match provider().key_provider.load_private_key(key.clone_key()) {
+        Ok(signer) => signer,
+        Err(ring_error) => match p521_key::load(&key) {
+            Some(signer) => signer,
+            None => return Err(ring_error),
+        },
+    };
+    let certified = rustls::sign::CertifiedKey::new(chain, signer);
+    match certified.keys_match() {
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => Ok(certified),
+        Err(error) => Err(error),
+    }
+}
+
+/// ECDSA P-521 server keys (`ecdsa_secp521r1_sha512`), which ring cannot sign with.
+mod p521_key {
+    use std::sync::Arc;
+
+    use p521::ecdsa::signature::Signer as _;
+    use p521::pkcs8::{DecodePrivateKey, EncodePublicKey};
+    use rustls::pki_types::{PrivateKeyDer, SubjectPublicKeyInfoDer};
+    use rustls::{SignatureAlgorithm, SignatureScheme};
+
+    /// A P-521 key in PKCS#8 or SEC1 form; `None` for anything else.
+    pub(super) fn load(key: &PrivateKeyDer<'_>) -> Option<Arc<dyn rustls::sign::SigningKey>> {
+        let secret = match key {
+            PrivateKeyDer::Pkcs8(der) => p521::SecretKey::from_pkcs8_der(der.secret_pkcs8_der()).ok()?,
+            PrivateKeyDer::Sec1(der) => p521::SecretKey::from_sec1_der(der.secret_sec1_der()).ok()?,
+            _ => return None,
+        };
+        let spki = secret.public_key().to_public_key_der().ok()?.into_vec();
+        let signing = p521::ecdsa::SigningKey::from_bytes(&secret.to_bytes()).ok()?;
+        Some(Arc::new(Key {
+            signing: Arc::new(signing),
+            spki,
+        }))
+    }
+
+    struct Key {
+        signing: Arc<p521::ecdsa::SigningKey>,
+        spki: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for Key {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("P-521 signing key")
+        }
+    }
+
+    impl rustls::sign::SigningKey for Key {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+            offered
+                .contains(&SignatureScheme::ECDSA_NISTP521_SHA512)
+                .then(|| Box::new(Sign(self.signing.clone())) as Box<dyn rustls::sign::Signer>)
+        }
+
+        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+            Some(SubjectPublicKeyInfoDer::from(self.spki.as_slice()))
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            SignatureAlgorithm::ECDSA
+        }
+    }
+
+    struct Sign(Arc<p521::ecdsa::SigningKey>);
+
+    impl std::fmt::Debug for Sign {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("P-521 signer")
+        }
+    }
+
+    impl rustls::sign::Signer for Sign {
+        /// SHA-512 over `message`, then ECDSA (RFC 6979 nonces), DER-encoded.
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+            let signature: p521::ecdsa::Signature = self.0.sign(message);
+            Ok(signature.to_der().as_bytes().to_vec())
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            SignatureScheme::ECDSA_NISTP521_SHA512
+        }
+    }
+}
+
 /// A client configuration on [`provider`] with TLS 1.2 and 1.3 and the given roots and
 /// ALPN protocols, without client authentication.
 pub fn client_config(roots: Arc<RootCertStore>, alpn: &[&[u8]]) -> ClientConfig {

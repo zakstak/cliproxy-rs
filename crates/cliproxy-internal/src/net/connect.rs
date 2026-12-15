@@ -13,7 +13,7 @@ use std::time::Duration;
 use http::{HeaderValue, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
-use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
+use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5, Tunnel};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -161,35 +161,20 @@ impl Dialer {
     async fn dial(&self, dst: Uri) -> Result<Conn, BoxError> {
         let host = dst.host().ok_or("URL has no host")?.to_owned();
         let https = dst.scheme_str() == Some("https");
-        let proxy = self.proxies.intercept(&dst);
-        let stream: Box<dyn Io> = match &proxy {
+        let stream: Box<dyn Io> = match self.proxies.intercept(&dst) {
             None => Box::new(self.tcp.clone().call(dst.clone()).await?.into_inner()),
-            Some(intercept) => match intercept.uri().scheme_str() {
-                Some("http" | "https") if !https => {
-                    // Plain HTTP through an HTTP proxy: the proxy gets the request itself.
-                    self.to_proxy(intercept.uri().clone())
+            Some(intercept) => {
+                let setup = self.through_proxy(&intercept, &dst, https);
+                // With a handshake bound, the proxy's own setup (its TCP connect, TLS,
+                // and the CONNECT or SOCKS exchange) is bounded too, as wreq's connect
+                // timeout bounded it: a proxy that accepts and never answers fails.
+                match self.handshake_timeout {
+                    Some(bound) => tokio::time::timeout(bound, setup)
                         .await
-                        .map_err(proxy_error)?
-                        .into_inner()
+                        .unwrap_or_else(|_| Err(proxy_error(TimedOut)))?,
+                    None => setup.await?,
                 }
-                Some("http" | "https") => {
-                    let mut tunnel = Tunnel::new(intercept.uri().clone(), self.proxy_stream());
-                    if let Some(auth) = intercept.basic_auth() {
-                        tunnel = tunnel.with_auth(auth.clone());
-                    }
-                    tunnel.call(dst.clone()).await.map_err(proxy_error)?.into_inner()
-                }
-                Some(scheme @ ("socks5" | "socks5h")) => {
-                    let mut socks = SocksV5::new(intercept.uri().clone(), self.proxy_stream())
-                        // socks5h resolves at the proxy (proxy.rs maps Go's socks5 to it).
-                        .local_dns(scheme == "socks5");
-                    if let Some((user, pass)) = intercept.raw_auth() {
-                        socks = socks.with_auth(user.to_owned(), pass.to_owned());
-                    }
-                    socks.call(dst.clone()).await.map_err(proxy_error)?.into_inner()
-                }
-                _ => return Err(proxy_error("unsupported proxy scheme")),
-            },
+            }
         };
         if !https {
             return Ok(Conn { io: stream, h2: false });
@@ -197,6 +182,43 @@ impl Dialer {
         let tls = self.handshake(self.tls.clone(), &host, stream).await?;
         let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok(Conn { io: Box::new(tls), h2 })
+    }
+
+    /// A stream to `dst` through the proxy `intercept` names.
+    async fn through_proxy(&self, intercept: &Intercept, dst: &Uri, https: bool) -> Result<Box<dyn Io>, BoxError> {
+        let proxy = with_default_port(intercept.uri(), 1080).map_err(proxy_error)?;
+        // hyper-util's SOCKS handshakes take 443 for a portless destination: name the
+        // scheme's port (80 for http and ws, 443 for https).
+        let target = with_default_port(dst, 0).map_err(proxy_error)?;
+        let scheme = proxy.scheme_str().unwrap_or_default().to_owned();
+        Ok(match scheme.as_str() {
+            // Plain HTTP through an HTTP proxy: the proxy gets the request itself.
+            "http" | "https" if !https => self.to_proxy(proxy).await.map_err(proxy_error)?.into_inner(),
+            "http" | "https" => {
+                let mut tunnel = Tunnel::new(proxy, self.proxy_stream());
+                if let Some(auth) = intercept.basic_auth() {
+                    tunnel = tunnel.with_auth(auth.clone());
+                }
+                tunnel.call(target).await.map_err(proxy_error)?.into_inner()
+            }
+            "socks5" | "socks5h" => {
+                let mut socks = SocksV5::new(proxy, self.proxy_stream())
+                    // socks5h resolves at the proxy (proxy.rs maps Go's socks5 to it).
+                    .local_dns(scheme == "socks5");
+                if let Some((user, pass)) = intercept.raw_auth() {
+                    socks = socks.with_auth(user.to_owned(), pass.to_owned());
+                }
+                socks.call(target).await.map_err(proxy_error)?.into_inner()
+            }
+            // SOCKS4 has no password; socks4a resolves at the proxy.
+            "socks4" | "socks4a" => SocksV4::new(proxy, self.proxy_stream())
+                .local_dns(scheme == "socks4")
+                .call(target)
+                .await
+                .map_err(proxy_error)?
+                .into_inner(),
+            _ => return Err(proxy_error("unsupported proxy scheme")),
+        })
     }
 
     async fn handshake(
@@ -219,6 +241,27 @@ impl Dialer {
     async fn to_proxy(&self, proxy: Uri) -> Result<TokioIo<Box<dyn Io>>, BoxError> {
         self.proxy_stream().call(proxy).await
     }
+}
+
+/// `uri` with its scheme's port when it names none: 80 for http and ws, 443 for https
+/// and wss, `socks` for a SOCKS proxy.
+fn with_default_port(uri: &Uri, socks: u16) -> Result<Uri, BoxError> {
+    if uri.port_u16().is_some() {
+        return Ok(uri.clone());
+    }
+    let port = match uri.scheme_str() {
+        Some("http" | "ws") => 80,
+        Some("https" | "wss") => 443,
+        Some("socks4" | "socks4a" | "socks5" | "socks5h") if socks != 0 => socks,
+        _ => return Err("URL has no port and no default one".into()),
+    };
+    let host = uri.host().ok_or("URL has no host")?;
+    let mut parts = uri.clone().into_parts();
+    parts.authority = Some(format!("{host}:{port}").parse()?);
+    if parts.path_and_query.is_none() {
+        parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
+    }
+    Ok(Uri::from_parts(parts)?)
 }
 
 fn proxy_error(e: impl Into<BoxError>) -> BoxError {
@@ -272,5 +315,23 @@ impl Service<Uri> for ProxyStream {
             let tls = handshake(this.tls, host, tcp, this.handshake_timeout).await?;
             Ok(TokioIo::new(Box::new(tls) as Box<dyn Io>))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Portless proxies take their scheme's port (SOCKS: 1080), portless targets theirs.
+    #[test]
+    fn default_ports() {
+        let port = |uri: &str, socks| with_default_port(&uri.parse().unwrap(), socks).unwrap().to_string();
+        assert_eq!(port("socks5h://p", 1080), "socks5h://p:1080/");
+        assert_eq!(port("socks4a://p/", 1080), "socks4a://p:1080/");
+        assert_eq!(port("http://p/", 1080), "http://p:80/");
+        assert_eq!(port("https://h/x?y", 0), "https://h:443/x?y");
+        assert_eq!(port("http://h/x", 0), "http://h:80/x");
+        assert_eq!(port("http://h:8080/x", 0), "http://h:8080/x");
+        assert!(with_default_port(&"ftp://h/".parse().unwrap(), 1080).is_err());
     }
 }

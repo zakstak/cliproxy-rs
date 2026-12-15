@@ -12,9 +12,10 @@
 //! - Proxies only as configured: one proxy for every request ([`ClientBuilder::proxy`])
 //!   or per-scheme proxies with exclusions ([`ClientBuilder::env_proxies`]). HTTP and
 //!   HTTPS proxies tunnel `https://` targets with `CONNECT` and receive plain `http://`
-//!   requests in absolute form; SOCKS5 proxies tunnel both. A client reads the
-//!   environment's proxy variables only when asked ([`ClientBuilder::system_proxy`]);
-//!   Go's environment rules are built by [`crate::providers::proxy`].
+//!   requests in absolute form; SOCKS4, 4a, 5 and 5h proxies tunnel both. A client
+//!   reads the environment's proxy variables only when asked
+//!   ([`ClientBuilder::system_proxy`]); Go's environment rules are built by
+//!   [`crate::providers::proxy`].
 //! - Request headers go out in the order they were added, after `Host`, unless
 //!   [`RequestBuilder::header_order`] names an order, which may place `Host` and
 //!   `Content-Length` too. On HTTP/1.1 every name `header_order` lists goes out exactly
@@ -526,7 +527,9 @@ impl ClientBuilder {
 
     /// The proxies curl's environment variables name (`HTTP_PROXY`, `HTTPS_PROXY`,
     /// `ALL_PROXY`, `NO_PROXY`, upper or lower case), as wreq and reqwest read them by
-    /// default. Go's own environment rules are [`crate::providers::proxy`]'s.
+    /// default: http, https, socks4, socks4a, socks5 and socks5h, a portless one on its
+    /// scheme's port (SOCKS: 1080). Go's own environment rules are
+    /// [`crate::providers::proxy`]'s.
     pub fn system_proxy(mut self) -> Self {
         self.proxy = ProxySetting::System;
         self
@@ -583,8 +586,10 @@ impl ClientBuilder {
         self
     }
 
-    /// Bounds each TLS handshake, to the origin and to an `https://` proxy. DNS, TCP and
-    /// a proxy's `CONNECT` answer are not bounded by it.
+    /// Bounds each TLS handshake, to the origin and to an `https://` proxy, and the
+    /// whole setup of a proxied connection (TCP to the proxy, its TLS, and the `CONNECT`
+    /// or SOCKS exchange). A direct connection's DNS lookup and TCP connect are not
+    /// bounded by it.
     pub fn tls_handshake_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.handshake_timeout = timeout.into();
         self
@@ -675,24 +680,14 @@ impl ClientBuilder {
         let matcher = match &self.proxy {
             ProxySetting::None => return Ok(Proxies::Direct),
             ProxySetting::System => Matcher::from_env(),
-            ProxySetting::All(url) => {
-                let url = with_default_port(url)?;
-                let matcher = Matcher::builder().all(url.clone()).build();
-                // The matcher drops a URL it cannot use; that must fail the build, never
-                // turn into a direct connection.
-                let probe = Uri::from_static("http://proxy-probe.invalid/");
-                if matcher.intercept(&probe).is_none() {
-                    return Err(Error::builder("unusable proxy URL"));
-                }
-                matcher
-            }
+            ProxySetting::All(url) => Matcher::builder().all(usable_proxy(url)?).build(),
             ProxySetting::Env { http, https, no_proxy } => {
                 let mut builder = Matcher::builder().no(no_proxy.clone());
                 if let Some(http) = http {
-                    builder = builder.http(with_default_port(http)?);
+                    builder = builder.http(usable_proxy(http)?);
                 }
                 if let Some(https) = https {
-                    builder = builder.https(with_default_port(https)?);
+                    builder = builder.https(usable_proxy(https)?);
                 }
                 builder.build()
             }
@@ -708,12 +703,25 @@ fn with_default_port(raw: &str) -> Result<String> {
         let port = match url.scheme() {
             "http" => 80,
             "https" => 443,
-            "socks5" | "socks5h" => 1080,
+            "socks4" | "socks4a" | "socks5" | "socks5h" => 1080,
             _ => return Err(Error::builder("unsupported proxy scheme")),
         };
         let _ = url.set_port(Some(port));
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// A proxy URL the client can use, with its default port; anything the proxy matcher
+/// would drop (an unknown scheme, an unparseable authority) fails the build instead of
+/// turning into a direct connection.
+fn usable_proxy(raw: &str) -> Result<String> {
+    use hyper_util::client::proxy::matcher::Matcher;
+    let url = with_default_port(raw)?;
+    let probe = Uri::from_static("http://proxy-probe.invalid/");
+    if Matcher::builder().all(url.clone()).build().intercept(&probe).is_none() {
+        return Err(Error::builder("unusable proxy URL"));
+    }
+    Ok(url)
 }
 
 /// A URL the client accepts.
