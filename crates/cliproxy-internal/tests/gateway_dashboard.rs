@@ -163,6 +163,21 @@ impl Dash {
     }
 
     /// A form post from this origin, with the session's CSRF token unless the form names one.
+    /// Posts an editor form for `path` (stash, review, continue) as the page showed it:
+    /// with the draft's current revision.
+    async fn draft(&self, action: &str, path: &str, text: &str) -> Page {
+        let page = self.get("/dashboard/settings/config").await.body;
+        // The editor form's revision, or the review's (the same digest).
+        let revision = field_value(&page, "revision")
+            .or_else(|| field_value(&page, "reviewed"))
+            .expect("an open editor");
+        self.post(
+            &format!("/dashboard/settings/config/{action}"),
+            &[("path", path), ("text", text), ("revision", &revision)],
+        )
+        .await
+    }
+
     async fn post(&self, path: &str, form: &[(&str, &str)]) -> Page {
         self.post_with(path, form, &[("origin", self.base.as_str())]).await
     }
@@ -582,7 +597,9 @@ async fn every_screen_and_fragment_renders_with_fixture_data() {
     // server reports none for would read as unknown (model tests), never as zero.
     let usage = d.get("/dashboard/usage").await.body;
     assert!(usage.contains("Last 200 minutes, per account"));
-    assert_eq!(usage.matches("min ago: ").count() % 20, 0, "twenty buckets per account");
+    let buckets = usage.matches("min ago: ").count() + usage.matches("<title>now: ").count();
+    assert_eq!(buckets % 20, 0, "twenty buckets per account");
+    assert!(usage.contains(">now<"), "the last bucket is labelled now");
     assert!(
         usage.contains("No requests in this period"),
         "a reported zero is drawn as an empty chart, not as unknown"
@@ -645,12 +662,7 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
     // Someone else changes the same section meanwhile.
     assert_eq!(d.management_put("config/routing/strategy", "\"fill-first\"").await, 200);
     let mine = "{\n  \"retry\": {\n    \"request-retry\": 5\n  },\n  \"strategy\": \"round-robin\"\n}";
-    let review = d
-        .post(
-            "/dashboard/settings/config/review",
-            &[("path", "routing"), ("text", mine)],
-        )
-        .await;
+    let review = d.draft("review", "routing", mine).await;
     assert_eq!(review.status, 303);
     let reviewed = d.get("/dashboard/settings/config").await.body;
     assert!(reviewed.contains("Your changes to routing"), "review shows the diff");
@@ -678,13 +690,16 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
         "nothing was written"
     );
     // Continuing keeps the draft as version 1 and applies the change that does not touch
-    // the server's; writing it then lands.
-    assert_eq!(
-        d.post("/dashboard/settings/config/continue", &[("path", "routing")])
-            .await
-            .status,
-        303
+    // the server's; writing it then lands. W2: Continue belongs to the editor form, so
+    // text typed after the conflict appeared goes with it.
+    let conflict = d.get("/dashboard/settings/config").await.body;
+    assert!(
+        conflict.contains("form=\"routing-form\" formaction=\"")
+            && conflict.contains("settings/config/continue\">Continue from the server"),
+        "{conflict}"
     );
+    let typed = mine.replace("request-retry\": 5", "request-retry\": 7");
+    assert_eq!(d.draft("continue", "routing", &typed).await.status, 303);
     let page = d.get("/dashboard/settings/config").await.body;
     assert!(page.contains("Version 1, kept at"), "{page}");
     let text = page
@@ -695,14 +710,10 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
         .map(|(t, _)| t.replace("&quot;", "\""))
         .unwrap();
     assert!(
-        text.contains("\"request-retry\": 5") && text.contains("fill-first"),
-        "{text}"
+        text.contains("\"request-retry\": 7") && text.contains("fill-first"),
+        "the text typed after the conflict is the one continued: {text}"
     );
-    d.post(
-        "/dashboard/settings/config/review",
-        &[("path", "routing"), ("text", &text)],
-    )
-    .await;
+    d.draft("review", "routing", &text).await;
     let revision = field_value(&d.get("/dashboard/settings/config").await.body, "reviewed").unwrap();
     let write = d
         .post(
@@ -713,7 +724,7 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
     assert_eq!(write.status, 303, "{}", write.body);
     let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
     assert!(
-        file.contains("request-retry: 5") && file.contains("fill-first"),
+        file.contains("request-retry: 7") && file.contains("fill-first"),
         "{file}"
     );
 }
@@ -1383,19 +1394,11 @@ async fn a_write_is_bound_to_the_reviewed_text() {
     d.sign_in().await;
     d.post("/dashboard/settings/config/open", &[("path", "routing")]).await;
     let first = "{\n  \"retry\": {\n    \"request-retry\": 5\n  },\n  \"strategy\": \"round-robin\"\n}";
-    d.post(
-        "/dashboard/settings/config/review",
-        &[("path", "routing"), ("text", first)],
-    )
-    .await;
+    d.draft("review", "routing", first).await;
     let reviewed = field_value(&d.get("/dashboard/settings/config").await.body, "reviewed").unwrap();
     // Another tab keeps different text in the same draft.
     let second = first.replace("round-robin", "fill-first");
-    d.post(
-        "/dashboard/settings/config/stash",
-        &[("path", "routing"), ("text", &second)],
-    )
-    .await;
+    d.draft("stash", "routing", &second).await;
     let write = d
         .post(
             "/dashboard/settings/config/write",
@@ -1695,4 +1698,55 @@ async fn round_two_details_hold() {
     assert!(page.contains("data-live-text=\"Stopped: not watching\""), "{page}");
     // V7: every OAuth account is disabled, so there is nothing to check.
     assert!(!d.get("/dashboard/accounts").await.body.contains("Check all limits"));
+}
+
+/// W1: a stale tab's "Keep as draft" or "Review changes" never overwrites a newer
+/// draft; its text comes back on a conflict page to copy from.
+#[tokio::test]
+async fn a_stale_tab_never_overwrites_a_newer_draft() {
+    let d = serve("stale-tab", "", true, Default::default()).await;
+    d.sign_in().await;
+    d.post("/dashboard/settings/config/open", &[("path", "routing")]).await;
+    // Tab A loads the editor; tab B then keeps newer text.
+    let shown = field_value(&d.get("/dashboard/settings/config").await.body, "revision").unwrap();
+    let newer = "{\n  \"strategy\": \"fill-first\"\n}";
+    assert_eq!(d.draft("stash", "routing", newer).await.status, 303);
+    for action in ["stash", "review", "continue"] {
+        let stale = d
+            .post(
+                &format!("/dashboard/settings/config/{action}"),
+                &[
+                    ("path", "routing"),
+                    ("text", "{\"from-tab-a\": 1}"),
+                    ("revision", &shown),
+                ],
+            )
+            .await;
+        assert_eq!(stale.status, 409, "{action}");
+        assert!(stale.body.contains("changed in another tab"), "{}", stale.body);
+        assert!(
+            stale.body.contains("id=\"routing-recovered\""),
+            "A's text is shown back"
+        );
+        assert!(stale.body.contains("from-tab-a"), "{action}");
+        let text = stale
+            .body
+            .split("id=\"routing-text\"")
+            .nth(1)
+            .and_then(|t| t.split_once("</textarea>"))
+            .map(|(t, _)| t.to_owned())
+            .unwrap();
+        assert!(
+            text.contains("fill-first") && !text.contains("from-tab-a"),
+            "B's draft kept: {text}"
+        );
+    }
+    // Dismissing the recovered text leaves the draft as it is.
+    d.post("/dashboard/settings/config/dismiss", &[("path", "routing")])
+        .await;
+    let page = d.get("/dashboard/settings/config").await.body;
+    assert!(
+        !page.contains("routing-recovered") && page.contains("fill-first"),
+        "{page}"
+    );
 }

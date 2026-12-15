@@ -67,6 +67,45 @@ async fn totals(state: &Arc<Management>, query: &str) -> Result<Vec<Value>, Box<
         .unwrap_or_default())
 }
 
+/// The last period totals read for one choice of period, grouping and account.
+#[derive(Clone, Debug)]
+pub(crate) struct UsageRead {
+    key: String,
+    start: i64,
+    series: Vec<Value>,
+    groups: Vec<Value>,
+    at: i64,
+}
+
+#[derive(Debug)]
+enum Read {
+    Fresh(UsageRead),
+    /// This read failed; the last good one for the same choice, and why.
+    Stale(UsageRead, String),
+    /// The history store is off.
+    Off,
+    Failed(String),
+}
+
+/// Keeps the last good read per session: a refresh that hits a passing history error
+/// shows the last figures for the same choice with the error, rather than none.
+fn remember(last: &mut Option<UsageRead>, key: &str, fresh: Result<UsageRead, (bool, String)>) -> Read {
+    match fresh {
+        Ok(r) => {
+            *last = Some(r.clone());
+            Read::Fresh(r)
+        }
+        Err((true, _)) => {
+            *last = None;
+            Read::Off
+        }
+        Err((false, why)) => match last.as_ref().filter(|l| l.key == key) {
+            Some(l) => Read::Stale(l.clone(), why),
+            None => Read::Failed(why),
+        },
+    }
+}
+
 pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> Response {
     let (ctx, _) = match begin(&state, req).await {
         Ok(v) => v,
@@ -110,99 +149,117 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
             format!("{}?{s}", ctx.to("usage"))
         }
     };
-    let history: Html = match (series, groups) {
-        (Err(a), _) | (_, Err(a)) if a.status == StatusCode::SERVICE_UNAVAILABLE => html! {
+    let key = format!("{period}\u{0}{group}\u{0}{scope}");
+    let fresh = match (series, groups) {
+        (Ok(series), Ok(groups)) => Ok(UsageRead {
+            key: key.clone(),
+            start,
+            series,
+            groups,
+            at: now,
+        }),
+        (Err(a), _) | (_, Err(a)) => Err((a.status == StatusCode::SERVICE_UNAVAILABLE, a.message())),
+    };
+    let read = remember(&mut ctx.session().state().usage, &key, fresh);
+    let figures = |r: &UsageRead, stale: Option<&str>| -> Html {
+        let (series, groups, start) = (&r.series, &r.groups, r.start);
+        let mut total = Totals::default();
+        let mut by_start: BTreeMap<i64, Totals> = BTreeMap::new();
+        for r in series {
+            let t = totals_of(r);
+            add(&mut total, &t);
+            add(
+                by_start
+                    .entry(r.get("start").and_then(Value::as_i64).unwrap_or(0))
+                    .or_default(),
+                &t,
+            );
+        }
+        let offset = chrono::Local::now().offset().local_minus_utc();
+        let label = |t: i64| step_label(t, bucket, offset);
+        let steps: Vec<Step> = (0..(span / bucket))
+            .map(|i| {
+                let t = start + i * bucket;
+                let r = by_start.get(&t).cloned().unwrap_or_default();
+                Step {
+                    label: label(t),
+                    value: Some((r.requests - r.failed, r.failed)),
+                }
+            })
+            .collect();
+        let mut keyed: BTreeMap<String, Totals> = BTreeMap::new();
+        for r in groups {
+            add(keyed.entry(s(r, "key").to_owned()).or_default(), &totals_of(r));
+        }
+        let mut rows: Vec<(String, Totals)> = keyed.into_iter().collect();
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1.requests));
+        html! {
+            @if let Some(why) = stale {
+                (notice("warn", html! { "Could not read usage just now: " (why) " The figures below were read at " (fmt::time(r.at, true)) "." }))
+            }
+            p.muted.small.scope { (name) ", per " (step) (step_note(bucket, chrono::Local::now().offset().local_minus_utc())) ", from the server's history. It survives restarts and is kept for as long as the server's retention allows." }
+            div.figures {
+                div.figure { span.k { "Requests" } span.v { (compact(total.requests)) } }
+                div.figure { span.k { "Failed" } span.v { (compact(total.failed)) } @if total.requests > 0 { span.k { (percent(total.failed, total.requests)) " of requests" } } }
+                div.figure { span.k { "Input tokens" } span.v { (compact(total.input)) } @if total.input > 0 { span.k { (percent(total.cache_read, total.input)) " read from cache" } } }
+                div.figure { span.k { "Output tokens" } span.v { (compact(total.output)) } }
+            }
+            section.section {
+                h2 { "Requests per " (step) }
+                div.card.pad { (charts::bars(&steps, &format!("{} in the {}, {} failed.", plural_s(total.requests, "request"), name.to_lowercase(), num(total.failed)))) }
+            }
+            section.section {
+                div.row.section-head {
+                    h2.grow { "By " (group) }
+                    div.seg role="group" aria-label="Group by" {
+                        @for (g, label) in [("account", "Account"), ("provider", "Provider"), ("model", "Model")] {
+                            a href=(link(period, g, &scope)) aria-current=[(group == g).then_some("page")] { (label) }
+                        }
+                    }
+                }
+                @if rows.is_empty() { p.empty.muted { "No requests in this period." } } @else {
+                    div.card.table-wrap { table {
+                        caption.sr { (name) ", by " (group) ", most requests first" }
+                        thead { tr {
+                            th scope="col" { (match group { "provider" => "Provider", "model" => "Model", _ => "Account" }) }
+                            th.num scope="col" { "Requests" } th.num scope="col" { "Failed" } th.num.c-mid scope="col" { "Input" } th.num.c-wide scope="col" { "Cache read" } th.num.c-mid scope="col" { "Output" }
+                        } }
+                        tbody { @for (key, t) in &rows {
+                            tr {
+                                td.wrap-anywhere {
+                                    @match group {
+                                        "provider" => (model::label(key)),
+                                        "model" => span.mono { (if key.is_empty() { "unknown" } else { key }) },
+                                        _ => {
+                                            @match snap.list.iter().find(|a| s(a, "auth_index") == key) {
+                                                Some(a) => { a href={ (ctx.root) "activity?account=" (model::url_component(key)) } { (model::account_name(a)) } " " span.faint { (model::label(&model::provider(a))) } },
+                                                None => { (if key.is_empty() { "Unknown account".to_owned() } else { format!("Account {key}") }) " " span.faint { "removed or not loaded" } },
+                                            }
+                                        }
+                                    }
+                                }
+                                td.num { (num(t.requests)) }
+                                td.num { @if t.failed > 0 { span.code-status.bad { (num(t.failed)) } } @else { "0" } }
+                                td.num.c-mid { (compact(t.input)) }
+                                td.num.c-wide { (percent(t.cache_read, t.input)) }
+                                td.num.c-mid { (compact(t.output)) }
+                            }
+                        } }
+                    } }
+                }
+            }
+        }
+    };
+    let history: Html = match read {
+        Read::Off => html! {
             div.empty {
                 h2 { "The server records no history" }
                 p.muted { "Period totals come from the server's history store, which is off (" span.mono { "storage.backend: none" } ") or failed to open. The server log says which." }
             }
         },
-        (Err(a), _) | (_, Err(a)) => notice("bad", html! { "Could not read usage: " (a.message()) }),
-        (Ok(series), Ok(groups)) => {
-            let mut total = Totals::default();
-            let mut by_start: BTreeMap<i64, Totals> = BTreeMap::new();
-            for r in &series {
-                let t = totals_of(r);
-                add(&mut total, &t);
-                add(
-                    by_start
-                        .entry(r.get("start").and_then(Value::as_i64).unwrap_or(0))
-                        .or_default(),
-                    &t,
-                );
-            }
-            let offset = chrono::Local::now().offset().local_minus_utc();
-            let label = |t: i64| step_label(t, bucket, offset);
-            let steps: Vec<Step> = (0..(span / bucket))
-                .map(|i| {
-                    let t = start + i * bucket;
-                    let r = by_start.get(&t).cloned().unwrap_or_default();
-                    Step {
-                        label: label(t),
-                        value: Some((r.requests - r.failed, r.failed)),
-                    }
-                })
-                .collect();
-            let mut keyed: BTreeMap<String, Totals> = BTreeMap::new();
-            for r in &groups {
-                add(keyed.entry(s(r, "key").to_owned()).or_default(), &totals_of(r));
-            }
-            let mut rows: Vec<(String, Totals)> = keyed.into_iter().collect();
-            rows.sort_by_key(|a| std::cmp::Reverse(a.1.requests));
-            html! {
-                p.muted.small.scope { (name) ", per " (step) (step_note(bucket, chrono::Local::now().offset().local_minus_utc())) ", from the server's history. It survives restarts and is kept for as long as the server's retention allows." }
-                div.figures {
-                    div.figure { span.k { "Requests" } span.v { (compact(total.requests)) } }
-                    div.figure { span.k { "Failed" } span.v { (compact(total.failed)) } @if total.requests > 0 { span.k { (percent(total.failed, total.requests)) " of requests" } } }
-                    div.figure { span.k { "Input tokens" } span.v { (compact(total.input)) } @if total.input > 0 { span.k { (percent(total.cache_read, total.input)) " read from cache" } } }
-                    div.figure { span.k { "Output tokens" } span.v { (compact(total.output)) } }
-                }
-                section.section {
-                    h2 { "Requests per " (step) }
-                    div.card.pad { (charts::bars(&steps, &format!("{} in the {}, {} failed.", plural_s(total.requests, "request"), name.to_lowercase(), num(total.failed)))) }
-                }
-                section.section {
-                    div.row.section-head {
-                        h2.grow { "By " (group) }
-                        div.seg role="group" aria-label="Group by" {
-                            @for (g, label) in [("account", "Account"), ("provider", "Provider"), ("model", "Model")] {
-                                a href=(link(period, g, &scope)) aria-current=[(group == g).then_some("page")] { (label) }
-                            }
-                        }
-                    }
-                    @if rows.is_empty() { p.empty.muted { "No requests in this period." } } @else {
-                        div.card.table-wrap { table {
-                            caption.sr { (name) ", by " (group) ", most requests first" }
-                            thead { tr {
-                                th scope="col" { (match group { "provider" => "Provider", "model" => "Model", _ => "Account" }) }
-                                th.num scope="col" { "Requests" } th.num scope="col" { "Failed" } th.num.c-mid scope="col" { "Input" } th.num.c-wide scope="col" { "Cache read" } th.num.c-mid scope="col" { "Output" }
-                            } }
-                            tbody { @for (key, t) in &rows {
-                                tr {
-                                    td.wrap-anywhere {
-                                        @match group {
-                                            "provider" => (model::label(key)),
-                                            "model" => span.mono { (if key.is_empty() { "unknown" } else { key }) },
-                                            _ => {
-                                                @match snap.list.iter().find(|a| s(a, "auth_index") == key) {
-                                                    Some(a) => { a href={ (ctx.root) "activity?account=" (model::url_component(key)) } { (model::account_name(a)) } " " span.faint { (model::label(&model::provider(a))) } },
-                                                    None => { (if key.is_empty() { "Unknown account".to_owned() } else { format!("Account {key}") }) " " span.faint { "removed or not loaded" } },
-                                                }
-                                            }
-                                        }
-                                    }
-                                    td.num { (num(t.requests)) }
-                                    td.num { @if t.failed > 0 { span.code-status.bad { (num(t.failed)) } } @else { "0" } }
-                                    td.num.c-mid { (compact(t.input)) }
-                                    td.num.c-wide { (percent(t.cache_read, t.input)) }
-                                    td.num.c-mid { (compact(t.output)) }
-                                }
-                            } }
-                        } }
-                    }
-                }
-            }
-        }
+        Read::Failed(why) => notice("bad", html! { "Could not read usage: " (why) }),
+        Read::Fresh(r) => figures(&r, None),
+        Read::Stale(r, why) => figures(&r, Some(&why)),
     };
     let here = link(period, group, &scope);
     let poll = format!("{here}{}fragment=1", if here.contains('?') { '&' } else { '?' });
@@ -258,13 +315,16 @@ fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str, here: &str)
                                 None => p.small.muted { "Unknown: the server does not report recent requests for this account." },
                                 Some(b) => {
                                     @let steps: Vec<Step> = b.total.iter().zip(&b.failed).enumerate().map(|(i, (t, f))| Step {
-                                        label: format!("{} min ago", (b.total.len() - i) * 10),
+                                        label: match (b.total.len() - 1 - i) * 10 {
+                                            0 => "now".to_owned(),
+                                            m => format!("{m} min ago"),
+                                        },
                                         value: Some((t - f, *f)),
                                     }).collect();
                                     @let sum: i64 = b.total.iter().sum();
                                     @let failed: i64 = b.failed.iter().sum();
-                                    (charts::bars(&steps, &format!("{} in 200 minutes, {} failed", plural_s(sum, "request"), num(failed))))
                                     p.small.muted { (plural_s(sum, "request")) @if failed > 0 { ", " span.code-status.bad { (num(failed)) " failed" } } }
+                                    (charts::bars(&steps, &format!("{} in 200 minutes, {} failed", plural_s(sum, "request"), num(failed))))
                                 }
                             }
                         }
@@ -306,6 +366,38 @@ fn step_note(bucket: i64, offset_secs: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W9: a passing error keeps the last figures for the same choice, with the error.
+    #[test]
+    fn a_failed_refresh_keeps_the_last_figures() {
+        let read = |key: &str, at| UsageRead {
+            key: key.into(),
+            start: 0,
+            series: vec![serde_json::json!({"requests": 3})],
+            groups: vec![],
+            at,
+        };
+        let mut last = None;
+        assert!(matches!(remember(&mut last, "24h", Ok(read("24h", 1))), Read::Fresh(_)));
+        match remember(&mut last, "24h", Err((false, "database is locked".into()))) {
+            Read::Stale(r, why) => {
+                assert_eq!((r.at, r.series.len()), (1, 1));
+                assert_eq!(why, "database is locked");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Other filters have no figures of their own to keep.
+        assert!(matches!(
+            remember(&mut last, "7d", Err((false, "x".into()))),
+            Read::Failed(_)
+        ));
+        // A store that is off is not a passing error.
+        assert!(matches!(
+            remember(&mut last, "24h", Err((true, "off".into()))),
+            Read::Off
+        ));
+        assert!(last.is_none());
+    }
 
     #[test]
     fn steps_are_labelled_as_the_store_buckets_them() {

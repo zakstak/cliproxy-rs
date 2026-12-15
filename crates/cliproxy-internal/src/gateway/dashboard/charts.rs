@@ -97,6 +97,28 @@ pub(crate) fn trend(title: &str, value: &str, note: &str, steps: &[(i64, i64)], 
     }
 }
 
+/// A small trend of one value per step, such as a median; a step without one (`None`)
+/// draws nothing, which is not a zero.
+pub(crate) fn medians(title: &str, value: &str, note: &str, steps: &[Option<i64>]) -> Html {
+    let max = steps.iter().flatten().copied().max().unwrap_or(0).max(1) as f64;
+    let n = steps.len().max(1) as f64;
+    let w = 100.0 / n;
+    html! {
+        div.trend {
+            div.trend-head { span.small.muted { (title) } strong { (value) } }
+            svg.spark viewBox="0 0 100 24" preserveAspectRatio="none" role="img" aria-label={ (title) ": " (value) ", " (note) } {
+                @for (i, v) in steps.iter().enumerate() {
+                    @if let Some(v) = v {
+                        @let h = (*v as f64 / max * 24.0).max(0.5);
+                        rect.ink x=(f(i as f64 * w + w * 0.1)) y=(f(24.0 - h)) width=(f(w * 0.8)) height=(f(h)) {}
+                    }
+                }
+            }
+            span.small.muted { (note) }
+        }
+    }
+}
+
 /// One lane of the timeline: an account and the requests that finished on it.
 pub(crate) struct Lane {
     /// The account's auth index: lanes and marks are matched by it.

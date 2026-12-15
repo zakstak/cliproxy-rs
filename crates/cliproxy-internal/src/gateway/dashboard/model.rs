@@ -938,7 +938,8 @@ pub(crate) fn snippet(tool: &str, key: &str, model: &str) -> Vec<Part> {
             )),
         ],
         _ => vec![
-            t("curl ".into()),
+            // --globoff: a prefix may hold [ ] or { }, which curl would expand.
+            t("curl --globoff ".into()),
             base("/v1/models", Quote::Shell),
             t(format!(" -H {}", shq(&format!("Authorization: Bearer {key}")))),
         ],
@@ -1606,6 +1607,7 @@ mod tests {
             ("http://h:1/$HOME/p", "'http://h:1/$HOME/p'"),
             ("http://h:1/a b", "'http://h:1/a b'"),
             ("http://h:1/dashboard/dashboard", "http://h:1/dashboard/dashboard"),
+            ("http://h:1/team[1-2]", "'http://h:1/team[1-2]'"),
         ];
         for (base, shell) in cases {
             let claude = snippet_text(&snippet("claude-code", "k", "m"), base);
@@ -1615,7 +1617,10 @@ mod tests {
             );
             let curl = snippet_text(&snippet("curl", "k", "m"), base);
             assert!(
-                curl.starts_with(&format!("curl {} -H", Quote::Shell.apply(&format!("{base}/v1/models")))),
+                curl.starts_with(&format!(
+                    "curl --globoff {} -H",
+                    Quote::Shell.apply(&format!("{base}/v1/models"))
+                )),
                 "{curl}"
             );
             for tool in ["codex", "openai-sdk"] {
@@ -1633,6 +1638,12 @@ mod tests {
             let cursor = snippet_text(&snippet("cursor", "k", "m"), base);
             assert!(cursor.ends_with(&format!("  {base}/v1")), "{cursor}");
         }
+        // W7: curl takes a bracketed prefix literally.
+        let curl = snippet_text(&snippet("curl", "k", "m"), "http://h:1/team[1-2]");
+        assert!(
+            curl.starts_with("curl --globoff 'http://h:1/team[1-2]/v1/models' -H"),
+            "{curl}"
+        );
         // Every tool has exactly one address, so the browser fills in one place.
         for (tool, _) in TOOLS {
             let parts = snippet(tool, "k", "m");

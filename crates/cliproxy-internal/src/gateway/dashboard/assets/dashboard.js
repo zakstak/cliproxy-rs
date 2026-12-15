@@ -40,14 +40,15 @@
     });
   }
 
-  const typing = 'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), select, textarea, details > summary';
+  const typing = 'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), select, textarea';
   const focusable = "a[href], button, input, select, textarea, summary, [tabindex]";
   // How a focused control in `region` is found again after a refresh: its own id, or
-  // the nearest element with an id and its place among that element's controls.
+  // the nearest element with an id (the region at the latest) and its place among that
+  // element's controls.
   const keyOf = (region, el) => {
     if (el.id) return { id: el.id };
-    const owner = el.parentElement && el.parentElement.closest("[id]");
-    if (!owner || owner === region || !region.contains(owner)) return null;
+    let owner = el.parentElement && el.parentElement.closest("[id]");
+    if (!owner || !region.contains(owner)) owner = region;
     return { owner: owner.id, i: Array.from(owner.querySelectorAll(focusable)).indexOf(el) };
   };
   const find = (key) => {
@@ -63,7 +64,7 @@
     const sel = doc.getSelection();
     if (sel && !sel.isCollapsed && sel.anchorNode && region.contains(sel.anchorNode)) return "Paused while you select text";
     const active = doc.activeElement;
-    if (active && active !== region && region.contains(active) && (active.matches(typing) || !keyOf(region, active))) return "Paused while you use a control";
+    if (active && region.contains(active) && active.matches(typing)) return "Paused while you use a control";
     if (region.querySelector('input[type="checkbox"]:checked')) return "Paused while rows are selected";
     return null;
   };
@@ -98,11 +99,15 @@
     if (s) s.scrollTop = top;
     enhance(next);
     live(next);
-    // Focus stays on the same control, or moves to the region's status notice when
-    // that control is gone.
+    // Focus stays on the same control; when that control is gone, it moves to the
+    // region's status line, or to the region itself.
     if (focusedInside) {
-      const again = find(key) || next.querySelector("[data-status]");
-      if (again) again.focus({ preventScroll: true });
+      let again = find(key) || next.querySelector("[data-status]");
+      if (!again) {
+        next.tabIndex = -1;
+        again = next;
+      }
+      again.focus({ preventScroll: true });
     }
     return next;
   };
@@ -249,7 +254,15 @@
   // while they are typed (it ends after 30 idle minutes).
   let dirty = false;
   for (const form of doc.querySelectorAll("form[data-draft]")) {
-    form.addEventListener("input", () => (dirty = true));
+    form.addEventListener("input", () => {
+      dirty = true;
+      // Closing a changed form would drop the change: it becomes a discard, confirmed.
+      for (const close of form.querySelectorAll("[data-close-draft]")) {
+        close.textContent = "Discard…";
+        close.name = "intent";
+        close.value = "discard";
+      }
+    });
     form.addEventListener("submit", () => (dirty = false));
   }
   addEventListener("beforeunload", (e) => {

@@ -275,7 +275,7 @@ async fn render(ctx: &Ctx, open: Option<String>) -> Response {
                     div.row { a.btn.primary href={ (ctx.root) "add-account" } { "Add an account" } a.btn href={ (ctx.root) "tools" } { "Create a client key" } }
                 }
             } @else {
-                p.small.muted.summary role="status" {
+                p.small.muted.summary role="status" data-status tabindex="-1" {
                     (plural_s(all.len() as i64, "account")) ": " (summary.join(", ")) "."
                     @if view.filtered() { " Showing " (rows.len()) ". " a href={ (ctx.root) "accounts" } { "Clear filters" } }
                 }

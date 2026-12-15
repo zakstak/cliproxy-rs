@@ -681,7 +681,9 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                 (diff_markup(&d.shown(&d.base), &d.shown(latest), &format!("Changes on the server to {title}")))
                                 span { "Continuing keeps your current text as version " (d.applied_version + 1) " and starts again from the server's copy, with each of your changes that does not touch the server's already applied. Changes that do touch them are listed for you to redo." }
                                 div.row {
-                                    form.inline method="post" action=(action("continue")) { (hidden) button.btn.small.primary type="submit" { "Continue from the server's copy" } }
+                                    // The editor form's own button, so text typed since the
+                                    // conflict appeared goes with it.
+                                    button.btn.small.primary type="submit" form={ (id) "-form" } formaction=(action("continue")) { "Continue from the server's copy" }
                                     a.btn.small.quiet.danger href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#keep" } { "Discard my draft…" }
                                 }
                             }
@@ -691,6 +693,20 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                         (notice("bad", html! { (title) " was not saved: " (why) " Your draft is kept." }))
                     }
                     _ => {}
+                }
+                @if let Some(text) = &e.recovered {
+                    div.notice.warn.small role="alert" #{ (id) "-stale" } {
+                        (dot("warn"))
+                        div.stack.tight.min-w-0 {
+                            span { strong { "Your draft of " (title) " changed in another tab after this page was shown." } " Nothing from this page was saved, and the newer draft below is kept. The text you sent is here, to copy what you need into it." }
+                            label.field for={ (id) "-recovered" } { "The text you sent" }
+                            textarea #{ (id) "-recovered" } readonly rows="8" spellcheck="false" { "\n" (text) }
+                            div.row {
+                                (super::activity::copy_button(&format!("#{id}-recovered"), "Copy the text you sent"))
+                                form.inline method="post" action=(action("dismiss")) { (hidden) button.btn.small.quiet type="submit" { "Done with it" } }
+                            }
+                        }
+                    }
                 }
                 @if discard {
                     div.notice.warn.small role="group" aria-label="Discard changes" {
@@ -765,11 +781,15 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                             }
                         }
                     }
-                    form.stack.tight method="post" action=(action("review")) data-draft {
+                    form.stack.tight #{ (id) "-form" } method="post" action=(action("review")) data-draft {
                         (hidden)
                         input type="hidden" name="revision" value=(d.revision());
                         label.field for={ (id) "-text" } { (if d.versions.is_empty() { format!("{title}, {}", if yaml { "YAML" } else { "JSON" }) } else { "Text to write".into() }) }
-                        textarea #{ (id) "-text" } name="text" rows=(if yaml { "18" } else { "10" }) spellcheck="false" aria-invalid=[(!e.invalid.is_empty()).then_some("true")] { (d.text) }
+                        textarea #{ (id) "-text" } name="text" rows=(if yaml { "18" } else { "10" }) spellcheck="false" aria-invalid=[(!e.invalid.is_empty()).then_some("true")] {
+                            // A browser drops one newline right after the tag: this one, so a
+                            // leading blank line in the text survives.
+                            "\n" (d.text)
+                        }
                         @if !e.invalid.is_empty() { p.small.code-status.bad role="alert" { (e.invalid) } }
                         p.small.muted { (if yaml { "This file holds client keys and provider API keys in full." } else { "The section as JSON. Leave out a key to use the server's default." }) }
                         @if matches!(e.phase, Phase::Conflict { .. }) {
@@ -780,7 +800,7 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                 button.btn.small.primary type="submit" { "Review changes" }
                                 button.btn.small type="submit" formaction=(action("stash")) { "Keep as draft" }
                                 @if d.unsaved() { a.btn.small.quiet href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#keep" } { "Discard draft…" } }
-                                @else { button.btn.small.quiet type="submit" formaction=(action("close")) { "Close" } }
+                                @else { button.btn.small.quiet type="submit" formaction=(action("close")) data-close-draft { "Close" } }
                             }
                         }
                     }
@@ -1222,6 +1242,72 @@ async fn payload_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
     }
 }
 
+/// A change to a draft from its editor form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Keep the text in the draft.
+    Stash,
+    /// Keep it and, when it is valid and changes the server's copy, review it.
+    Review,
+    /// After a conflict: keep it as a version and continue from the server's copy.
+    Continue,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Edited {
+    Done,
+    /// The draft changed since the page was shown (`revision`): it is kept as it is, and
+    /// the text sent is held in `recovered` to be shown back.
+    Stale,
+    /// No draft of this section is open.
+    Gone,
+}
+
+/// Applies an editor form to the draft of `path`, under the caller's session lock, only
+/// when the draft is still the revision the page showed: a stale tab never overwrites a
+/// newer draft.
+pub(crate) fn edit(
+    editors: &mut std::collections::BTreeMap<String, Editor>,
+    path: &str,
+    revision: &str,
+    text: String,
+    step: Step,
+    now: i64,
+) -> Edited {
+    let Some(e) = editors.get_mut(path) else {
+        return Edited::Gone;
+    };
+    if e.draft.revision() != revision {
+        e.recovered = Some(text);
+        return Edited::Stale;
+    }
+    e.recovered = None;
+    e.invalid.clear();
+    e.draft.text = text;
+    match step {
+        Step::Stash => {}
+        Step::Review => {
+            if !e.draft.yaml
+                && let Err(err) = serde_json::from_str::<Value>(&e.draft.text)
+            {
+                e.invalid = format!("This is not valid JSON, so it cannot be written: {err}");
+            } else if !e.draft.changes_server() {
+                e.invalid = "Only the layout differs from the server's copy, so there is nothing to write.".into();
+            } else if !matches!(e.phase, Phase::Conflict { .. }) {
+                e.phase = Phase::Review;
+            }
+        }
+        Step::Continue => {
+            if let Phase::Conflict { latest, .. } = &e.phase {
+                let latest = latest.clone();
+                e.draft.reconcile(latest, now);
+            }
+            e.phase = Phase::Edit;
+        }
+    }
+    Edited::Done
+}
+
 /// Whether a draft may be closed or discarded.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Leave {
@@ -1249,7 +1335,7 @@ pub(crate) fn leave(
         return Leave::Changed;
     }
     match typed {
-        Some(text) if text != e.draft.base || e.draft.unsaved() => {
+        Some(text) if e.draft.shown(&text) != e.draft.shown(&e.draft.base) || e.draft.unsaved() => {
             e.draft.text = text;
             e.phase = Phase::Edit;
             Leave::Unsaved
@@ -1346,28 +1432,37 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
                         draft: Draft::start(yaml, text),
                         phase: Phase::Edit,
                         invalid: String::new(),
+                        recovered: None,
                     }),
                     Err(e) => return ctx.done("settings/config", format!("Could not read {path}: {e}"), true),
                 }
             }
             super::see_other(&ctx.to(&anchor))
         }
-        "stash" | "review" => {
-            let Some(mut e) = get(&session) else {
-                return super::see_other(&ctx.to(&anchor));
+        "stash" | "review" | "continue" => {
+            let step = match action {
+                "stash" => Step::Stash,
+                "review" => Step::Review,
+                _ => Step::Continue,
             };
-            e.draft.text = form.get("text").replace("\r\n", "\n");
-            e.invalid.clear();
-            if action == "review" {
-                if !yaml && let Err(err) = serde_json::from_str::<Value>(&e.draft.text) {
-                    e.invalid = format!("This is not valid JSON, so it cannot be written: {err}");
-                } else if !e.draft.changes_server() {
-                    e.invalid = "Only the layout differs from the server's copy, so there is nothing to write.".into();
-                } else if !matches!(e.phase, Phase::Conflict { .. }) {
-                    e.phase = Phase::Review;
-                }
+            let text = form.get("text").replace("\r\n", "\n");
+            let edited = edit(
+                &mut session.state().editors,
+                &path,
+                form.get("revision"),
+                text,
+                step,
+                fmt::now_ms(),
+            );
+            match edited {
+                Edited::Stale => render(ctx, "config", StatusCode::CONFLICT).await,
+                Edited::Done | Edited::Gone => super::see_other(&ctx.to(&anchor)),
             }
-            set(e);
+        }
+        "dismiss" => {
+            if let Some(e) = session.state().editors.get_mut(&path) {
+                e.recovered = None;
+            }
             super::see_other(&ctx.to(&anchor))
         }
         "back" => {
@@ -1409,24 +1504,18 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
                 // The conflict page itself, with 412: the write's precondition failed.
                 Settled::Conflict => render(ctx, "config", StatusCode::PRECONDITION_FAILED).await,
                 Settled::Failed => super::see_other(&ctx.to(&anchor)),
-                Settled::Unmatched(why) => ctx.done(
-                    &anchor,
-                    format!("{path} was not written: {why}. Your newer draft is kept."),
-                    true,
-                ),
+                Settled::Unmatched(why) => {
+                    let kept = session.state().editors.contains_key(&path);
+                    ctx.done(
+                        &anchor,
+                        format!(
+                            "{path} was not written: {why}.{}",
+                            if kept { " Your newer draft is kept." } else { "" }
+                        ),
+                        true,
+                    )
+                }
             }
-        }
-        "continue" => {
-            let Some(mut e) = get(&session) else {
-                return super::see_other(&ctx.to(&anchor));
-            };
-            if let Phase::Conflict { latest, .. } = &e.phase {
-                let latest = latest.clone();
-                e.draft.reconcile(latest, fmt::now_ms());
-            }
-            e.phase = Phase::Edit;
-            set(e);
-            super::see_other(&ctx.to(&anchor))
         }
         "discard" | "close" => {
             let typed = (action == "close").then(|| form.get("text").replace("\r\n", "\n"));
@@ -1446,6 +1535,12 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
                     format!("Your draft of {path} changed since this page was shown, for example in another tab. Nothing was discarded."),
                     true,
                 ),
+                // The script's "Discard…" (Close on a changed form): the text is kept in
+                // the draft, then the discard is confirmed.
+                Leave::Unsaved if form.get("intent") == "discard" => super::see_other(&ctx.to(&format!(
+                    "settings/config?discard={}#keep",
+                    url_component(&path)
+                ))),
                 Leave::Unsaved => ctx.done(
                     &anchor,
                     format!("Not closed: your draft of {path} holds text that was not written. Review it, keep it as a draft or discard it."),
@@ -1487,6 +1582,7 @@ mod tests {
                 draft,
                 phase: Phase::Review,
                 invalid: String::new(),
+                recovered: None,
             },
         )]
         .into()
