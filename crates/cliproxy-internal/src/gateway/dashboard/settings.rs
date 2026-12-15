@@ -1228,6 +1228,57 @@ async fn payload_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
     }
 }
 
+/// What a finished write did to the session's draft of `path`.
+pub(crate) enum Settled {
+    Saved { already: bool, newer_kept: bool },
+    Conflict,
+    Failed,
+}
+
+/// Applies a write's outcome to the session's editors, but only to the draft the write
+/// was made from (`snapshot`, its revision): a draft saved meanwhile by another tab is
+/// neither removed by a success nor replaced by this write's older copy on a conflict
+/// or failure.
+pub(crate) fn settle(
+    editors: &mut std::collections::BTreeMap<String, Editor>,
+    path: &str,
+    snapshot: &str,
+    saved: data::Saved,
+) -> Settled {
+    let current = editors.get_mut(path).filter(|e| e.draft.revision() == snapshot);
+    match (saved, current) {
+        (saved @ (data::Saved::Written | data::Saved::Already), Some(_)) => {
+            editors.remove(path);
+            Settled::Saved {
+                already: matches!(saved, data::Saved::Already),
+                newer_kept: false,
+            }
+        }
+        (data::Saved::Written, None) => Settled::Saved {
+            already: false,
+            newer_kept: editors.contains_key(path),
+        },
+        (data::Saved::Already, None) => Settled::Saved {
+            already: true,
+            newer_kept: editors.contains_key(path),
+        },
+        (data::Saved::Changed(latest), Some(e)) => {
+            e.phase = Phase::Conflict {
+                latest,
+                at: fmt::now_ms(),
+            };
+            Settled::Conflict
+        }
+        (data::Saved::Refused(why), Some(e)) => {
+            e.phase = Phase::Failed(why);
+            Settled::Failed
+        }
+        // The draft that was written is gone or changed: its outcome has no draft to mark.
+        (data::Saved::Changed(_), None) => Settled::Conflict,
+        (data::Saved::Refused(_), None) => Settled::Failed,
+    }
+}
+
 fn known_path(config: &Value, path: &str) -> bool {
     path == "config.yaml"
         || ABOUT.iter().any(|a| a.0 == path)
@@ -1300,33 +1351,25 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
                 return render(ctx, "config", StatusCode::CONFLICT).await;
             }
             e.invalid.clear();
-            match data::save_text(state, &path, &e.draft.base, &e.draft.text).await {
-                data::Saved::Written => {
-                    session.state().editors.remove(&path);
-                    ctx.done("settings/config", format!("{path} saved."), false)
+            let snapshot = e.draft.revision();
+            let saved = data::save_text(state, &path, &e.draft.base, &e.draft.text).await;
+            // Another tab may have saved a newer draft of this section while the write was
+            // on its way: the outcome applies only to the draft that was written.
+            let applied = settle(&mut session.state().editors, &path, &snapshot, saved);
+            match applied {
+                Settled::Saved { already, newer_kept } => {
+                    let mut text = format!("{path} saved.");
+                    if already {
+                        text.push_str(" The server already had it, so nothing more was written.");
+                    }
+                    if newer_kept {
+                        text.push_str(" A newer draft of it, from another tab, is kept.");
+                    }
+                    ctx.done("settings/config", text, false)
                 }
-                data::Saved::Already => {
-                    session.state().editors.remove(&path);
-                    ctx.done(
-                        "settings/config",
-                        format!("{path} saved. The server already had it, so nothing more was written."),
-                        false,
-                    )
-                }
-                data::Saved::Changed(latest) => {
-                    e.phase = Phase::Conflict {
-                        latest,
-                        at: fmt::now_ms(),
-                    };
-                    set(e);
-                    // The conflict page itself, with 412: the write's precondition failed.
-                    render(ctx, "config", StatusCode::PRECONDITION_FAILED).await
-                }
-                data::Saved::Refused(why) => {
-                    e.phase = Phase::Failed(why);
-                    set(e);
-                    super::see_other(&ctx.to(&anchor))
-                }
+                // The conflict page itself, with 412: the write's precondition failed.
+                Settled::Conflict => render(ctx, "config", StatusCode::PRECONDITION_FAILED).await,
+                Settled::Failed => super::see_other(&ctx.to(&anchor)),
             }
         }
         "continue" => {
@@ -1371,5 +1414,58 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
             super::see_other(&ctx.to(&anchor))
         }
         _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editors(text: &str) -> std::collections::BTreeMap<String, Editor> {
+        let mut draft = Draft::start(false, "{}".into());
+        draft.text = text.into();
+        [(
+            "routing".to_owned(),
+            Editor {
+                draft,
+                phase: Phase::Review,
+                invalid: String::new(),
+            },
+        )]
+        .into()
+    }
+
+    /// Tab A writes the reviewed draft; tab B saves a newer draft of the same section
+    /// while A's write is on its way. Whatever A's write answers, B's draft survives.
+    #[test]
+    fn a_finished_write_never_touches_a_newer_draft() {
+        let a = editors("{\"a\":1}");
+        let snapshot = a["routing"].draft.revision();
+        let newer = || editors("{\"b\":2}");
+        for saved in [
+            data::Saved::Written,
+            data::Saved::Already,
+            data::Saved::Changed("{\"c\":3}".into()),
+            data::Saved::Refused("no".into()),
+        ] {
+            let mut map = newer();
+            let before = map["routing"].draft.text.clone();
+            let settled = settle(&mut map, "routing", &snapshot, saved);
+            assert_eq!(map["routing"].draft.text, before, "B's draft kept");
+            assert!(matches!(map["routing"].phase, Phase::Review), "and not marked");
+            if let Settled::Saved { newer_kept, .. } = settled {
+                assert!(newer_kept);
+            }
+        }
+        // Without a newer draft, A's own outcome applies.
+        let mut map = editors("{\"a\":1}");
+        assert!(matches!(
+            settle(&mut map, "routing", &snapshot, data::Saved::Written),
+            Settled::Saved { newer_kept: false, .. }
+        ));
+        assert!(map.is_empty());
+        let mut map = editors("{\"a\":1}");
+        settle(&mut map, "routing", &snapshot, data::Saved::Changed("{}".into()));
+        assert!(matches!(map["routing"].phase, Phase::Conflict { .. }));
     }
 }

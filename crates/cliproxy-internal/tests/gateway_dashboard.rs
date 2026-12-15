@@ -1502,3 +1502,143 @@ async fn details_badges_and_the_key_field_follow_the_review() {
         );
     }
 }
+
+// ---- review round 2 -------------------------------------------------------------------------
+
+/// R2: signing in again keeps the screen and its filters but drops the details, whose
+/// numbers belong to the old session.
+#[tokio::test]
+async fn re_sign_in_drops_session_local_details() {
+    let d = serve("relocal", "", true, Default::default()).await;
+    let p = d.get("/dashboard/activity?span=60&open=3&log=1").await;
+    assert_eq!(p.location(), "sign-in?next=activity%3Fspan%3D60");
+    let p = d.get("/dashboard/activity/server?kind=problems&open=9").await;
+    assert_eq!(p.location(), "../sign-in?next=activity%2Fserver%3Fkind%3Dproblems");
+    let signed = d
+        .post_with(
+            "/dashboard/sign-in",
+            &[("key", KEY), ("next", "activity?span=60&open=3&log=1"), ("_csrf", "")],
+            &[("origin", d.base.as_str())],
+        )
+        .await;
+    assert_eq!(signed.location(), "activity?span=60");
+}
+
+/// R3: the keyless setup check applies the listener's keyless rule to where the
+/// dashboard was opened from: a relayed (forwarded) request is refused, as a tool there
+/// would be.
+#[tokio::test]
+async fn the_keyless_setup_check_follows_the_keyless_admission_rule() {
+    let d = serve("keylesscheck", "", true, Default::default()).await;
+    d.sign_in().await;
+    assert_eq!(d.management_put("config/access/api-keys", "[]").await, 200);
+    d.get("/dashboard/activity").await;
+    let relayed = d
+        .post_with(
+            "/dashboard/activity/setup",
+            &[],
+            &[("origin", d.base.as_str()), ("x-forwarded-for", "203.0.113.9")],
+        )
+        .await;
+    assert_eq!(relayed.status, 303);
+    let page = d.get("/dashboard/activity").await.body;
+    assert!(
+        page.contains("A tool where you opened this dashboard would be refused"),
+        "{page}"
+    );
+    assert!(page.contains("only clients on this machine"), "{page}");
+    d.post("/dashboard/activity/setup", &[]).await;
+    let page = d.get("/dashboard/activity").await.body;
+    assert!(!page.contains("would be refused"), "a local tool is admitted: {page}");
+}
+
+/// R8: an upload after the session ended says nothing was submitted and returns to Add
+/// account; signing out of an ended session simply goes to sign-in.
+#[tokio::test]
+async fn ended_sessions_answer_uploads_and_sign_out_plainly() {
+    let d = serve("endedupload", "", true, Default::default()).await;
+    d.sign_in().await;
+    let token = d.csrf.lock().unwrap().clone();
+    assert_eq!(
+        d.management_put("config/management/secret-key", "\"another-fake-key\"")
+            .await,
+        200
+    );
+    let boundary = "XdashboardX";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{token}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.json\"\r\nContent-Type: application/json\r\n\r\n{{}}\r\n--{boundary}--\r\n"
+    );
+    let p = d
+        .send(
+            d.client
+                .post(format!("{}/dashboard/add-account/upload", d.base))
+                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                .header("origin", d.base.clone())
+                .body(body),
+        )
+        .await;
+    assert_eq!(p.status, 401);
+    assert!(
+        p.body.contains("Your session ended. Nothing was submitted."),
+        "{}",
+        p.body
+    );
+    assert_eq!(field_value(&p.body, "next").as_deref(), Some("add-account"));
+    let out = d.post("/dashboard/sign-out", &[]).await;
+    assert_eq!((out.status, out.location().as_str()), (303, "sign-in"));
+}
+
+/// R4, R9, V3, V7, V10, V11: the address follows the page, the issue count is current
+/// on any page, the Live label tells the truth, and smaller review items.
+#[tokio::test]
+async fn round_two_details_hold() {
+    let d = serve("round2", "", true, Default::default()).await;
+    with_history(&d).await;
+    // V10: the error sits above the field.
+    let wrong = d
+        .post_with(
+            "/dashboard/sign-in",
+            &[("key", "nope"), ("_csrf", "")],
+            &[("origin", d.base.as_str())],
+        )
+        .await;
+    assert!(wrong.body.find("signin-error\"").unwrap() < wrong.body.find("name=\"key\"").unwrap());
+    d.sign_in().await;
+    // R9: a fresh session's first page already counts the failed request.
+    let usage = d.get("/dashboard/usage").await.body;
+    assert!(usage.contains("class=\"issues-link\""), "{usage}");
+    // R4: the snippet says which address it assumed, for the script to correct.
+    let tools = d.get("/dashboard/tools").await.body;
+    assert!(tools.contains(&format!("data-base=\"{}\"", d.base)), "{tools}");
+    assert!(tools.contains("<noscript>") && tools.contains("reverse-proxy path prefix"));
+    assert!(tools.contains("Checked inside the server"));
+    // V3: the Live label.
+    assert!(
+        d.get("/dashboard/activity?span=60")
+            .await
+            .body
+            .contains("data-live-state><span class=\"dot live pulse\"></span><span>Live</span>")
+    );
+    assert!(
+        d.get("/dashboard/activity?span=60&open=1")
+            .await
+            .body
+            .contains("<span>Paused: a request is open</span>")
+    );
+    d.post("/dashboard/activity/watch", &[("action", "stop")]).await;
+    assert!(
+        d.get("/dashboard/activity?span=60")
+            .await
+            .body
+            .contains("<span>Stopped: not watching</span>")
+    );
+    // V11: a window other than 15 minutes says what issues cover.
+    assert!(
+        d.get("/dashboard/activity?span=60")
+            .await
+            .body
+            .contains("Issues cover the last 15 minutes")
+    );
+    // V7: every OAuth account is disabled, so there is nothing to check.
+    assert!(!d.get("/dashboard/accounts").await.body.contains("Check all limits"));
+}

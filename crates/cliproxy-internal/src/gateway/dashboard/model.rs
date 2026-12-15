@@ -76,7 +76,9 @@ pub(crate) fn key_hint(a: &Value) -> String {
 pub(crate) fn account_name(a: &Value) -> String {
     if is_api_key(a) {
         let group = Some(s(a, "label")).filter(|l| !l.is_empty()).unwrap_or("API key");
-        format!("{group} · {}", key_hint(a))
+        // Word joiners after the hyphen and the ellipsis keep the masked key on one line.
+        let hint = key_hint(a).replace('-', "-\u{2060}").replace('…', "…\u{2060}");
+        format!("{group} · {hint}")
     } else {
         cred_name(a)
     }
@@ -938,6 +940,11 @@ impl Request {
     pub(crate) fn ended(&self) -> i64 {
         self.at + self.latency
     }
+    /// How long it took: the latency, or the last stage the server timed if that came
+    /// later. One value for the list, the detail's header and its Timing.
+    pub(crate) fn took(&self) -> i64 {
+        self.stages.iter().map(|s| s.1).max().unwrap_or(0).max(self.latency)
+    }
     pub(crate) fn uncached(&self) -> i64 {
         (self.input - self.cache_read - self.cache_write).max(0)
     }
@@ -1519,6 +1526,17 @@ mod tests {
     fn components_encode_for_paths_not_forms() {
         assert_eq!(url_component("team a+b/c.json"), "team%20a%2Bb%2Fc.json");
         assert_eq!(url_component("é~_-."), "%C3%A9~_-.");
+    }
+
+    /// V5: one duration everywhere; a request never finishes before its last stage.
+    #[test]
+    fn a_request_takes_at_least_its_last_stage() {
+        let row = |timings: serde_json::Value| {
+            parse_history_row(&json!({"id": 1, "at": 10_000, "latency_ms": 2, "timings": timings})).unwrap()
+        };
+        assert_eq!(row(json!({"upstream_first_byte_ms": 7})).took(), 7);
+        assert_eq!(row(json!({"upstream_started_ms": 1})).took(), 2);
+        assert_eq!(row(json!({})).took(), 2);
     }
 
     #[test]

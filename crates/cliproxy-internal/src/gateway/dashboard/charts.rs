@@ -81,7 +81,12 @@ pub(crate) fn trend(title: &str, value: &str, note: &str, steps: &[(i64, i64)], 
 
 /// One lane of the timeline: an account and the requests that finished on it.
 pub(crate) struct Lane {
+    /// The account's auth index: lanes and marks are matched by it.
+    pub key: String,
+    /// The account or API-key group name; it may be cut short.
     pub name: String,
+    /// A masked API key shown whole after the name.
+    pub hint: String,
     pub sub: String,
     pub lamp: &'static str,
     /// `(start, end, failed, href, title)` per request.
@@ -98,9 +103,11 @@ pub(crate) fn timeline(lanes: &[Lane], from: i64, to: i64) -> Html {
                 div.lane {
                     div.lane-name {
                         span class={ "dot " (lane.lamp) } {}
-                        span.ellipsis { (lane.name) } @if !lane.sub.is_empty() { span.small.muted { " " (lane.sub) } }
+                        span.ellipsis { (lane.name) }
+                        @if !lane.hint.is_empty() { span.nowrap.mono.small { "· " (lane.hint) } }
+                        @if !lane.sub.is_empty() { span.small.muted.nowrap { (lane.sub) } }
                     }
-                    svg.lane-track viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label={ (lane.name) ": " (super::fmt::plural_s(lane.marks.len() as i64, "request")) } {
+                    svg.lane-track viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label={ (lane.name) @if !lane.hint.is_empty() { " · " (lane.hint) } ": " (super::fmt::plural_s(lane.marks.len() as i64, "request")) } {
                         line.axis x1="0" y1="5" x2="100" y2="5" {}
                         @for (start, end, failed, href, title) in &lane.marks {
                             @let x0 = x(*start);

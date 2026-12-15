@@ -7,7 +7,6 @@
 //! comes from the history store's events. Both refresh every 3 seconds while the page is
 //! open; one session's reads never overlap.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -65,6 +64,8 @@ pub(crate) struct Watch {
     pub problem: String,
     source: Source,
     next: u64,
+    /// When this session last read requests; other pages reuse a read this recent.
+    last_read: Option<std::time::Instant>,
 }
 
 fn history_uri(query: &str) -> String {
@@ -273,6 +274,7 @@ impl Watch {
 
     /// Reads for a page view: starts on the first visit, then polls.
     pub(crate) async fn refresh(&mut self, state: &Arc<Management>) {
+        self.last_read = Some(std::time::Instant::now());
         if self.since == 0 && !self.on {
             self.start(state).await;
         } else {
@@ -379,6 +381,7 @@ pub(crate) async fn watch(State(state): State<Arc<Management>>, req: Request) ->
 /// Without a client key the proxy is keyless (it serves only this machine), and the
 /// test asks as such a tool would.
 pub(crate) async fn setup_test(State(state): State<Arc<Management>>, req: Request) -> Response {
+    let vantage = data::Vantage::of(&req);
     let (ctx, form) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
@@ -397,7 +400,7 @@ pub(crate) async fn setup_test(State(state): State<Arc<Management>>, req: Reques
     } else {
         "your client key"
     };
-    match data::client_models(&state, &key).await {
+    match data::client_models(&state, &key, &vantage).await {
         Ok(models) if !models.is_empty() => {
             let mut st = ctx.session().state();
             st.setup_key_hash = Some(data::digest_hex(&key));
@@ -454,7 +457,12 @@ pub(crate) async fn badge(ctx: &Ctx) -> Option<(usize, bool)> {
         return None;
     }
     let snap = data::accounts(&ctx.state).await;
-    let watch = ctx.session().watch.lock().await;
+    let mut watch = ctx.session().watch.lock().await;
+    // Recent failures count on every page: read what finished since, at most once every
+    // few seconds per session.
+    if watch.last_read.is_none_or(|t| t.elapsed() >= BADGE_FRESH) {
+        watch.refresh(&ctx.state).await;
+    }
     issue_badge(&model::issues(
         &snap.list,
         &ctx.state.dashboard.limits.readings(),
@@ -464,6 +472,8 @@ pub(crate) async fn badge(ctx: &Ctx) -> Option<(usize, bool)> {
         fmt::now_ms(),
     ))
 }
+
+const BADGE_FRESH: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The issue count for the top bar.
 pub(crate) fn issue_badge(issues: &[model::Issue]) -> Option<(usize, bool)> {
@@ -606,6 +616,14 @@ pub(crate) async fn requests_page(State(state): State<Arc<Management>>, req: Req
     let open_id = opened
         .and_then(|n| watch.requests.iter().find(|r| r.n == n))
         .map(|r| r.id.clone());
+    let live_text = if open_id.is_some() {
+        "Paused: a request is open"
+    } else if !watch.on {
+        "Stopped: not watching"
+    } else {
+        "Live"
+    }
+    .to_owned();
     let live = requests_live(&ctx, &watch, &log, &snap, &issues, &filters, first_run, tested, now);
     let live = with_request_log(&ctx, &state, live, open_id.as_deref()).await;
     drop(log);
@@ -614,14 +632,27 @@ pub(crate) async fn requests_page(State(state): State<Arc<Management>>, req: Req
     respond(&ctx, "Activity", Nav::Activity, badge, live, |live| {
         html! {
             div.page.fill {
-                (toolbar(&ctx, &filters, &snap.list, first_run))
+                (toolbar(&ctx, &filters, &snap.list, first_run, &live_text))
                 (live)
             }
         }
     })
 }
 
-fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value], first_run: bool) -> Html {
+/// The Live label: whether this view refreshes now, and if not, why. The script updates
+/// it while it holds the list still.
+fn live_state(text: &str) -> Html {
+    let live = text == "Live";
+    html! {
+        span.live-state data-live-state {
+            span class={ "dot " (if live { "live pulse" } else { "off" }) } {}
+            span { (text) }
+            @if live { noscript { span.small.muted { " (reload to update)" } } }
+        }
+    }
+}
+
+fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value], first_run: bool, live: &str) -> Html {
     html! {
         div.toolbar {
             h1.sr { "Activity" }
@@ -663,9 +694,8 @@ fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value], first_run: bool) -> Html 
                 button.btn type="submit" data-js-hide { "Apply" }
             }
             div.end {
-                button.btn type="button" data-pause aria-pressed="false" title="Hold the list still; new entries wait" hidden {
-                    span.dot.live.pulse {} span { "Live" }
-                }
+                (live_state(live))
+                button.btn type="button" data-pause aria-pressed="false" title="Hold the list still; new entries wait" hidden { "Pause" }
                 a.btn.quiet href=(f.link(&ctx.to("activity"), &[])) data-refresh-link { "Refresh" }
                 @let charts = Filters { full: !f.full, q: f.q.clone(), account: f.account.clone(), failed: f.failed, span: f.span };
                 a.btn.quiet href=(charts.link(&ctx.to("activity"), &[])) { (if f.full { "Hide trends and timeline" } else { "Show trends and timeline" }) }
@@ -754,7 +784,7 @@ fn requests_live(
                         }
                     } @else {
                         div.scroll {
-                            (issue_list(ctx, issues, accounts, now))
+                            (issue_list(ctx, issues, accounts, now, f.span))
                             section.live-sum aria-label={ "Live requests, last " (window) } {
                                 dl.figures-inline {
                                     div.window { dt.sr { "Window" } dd { strong { "Last " (window) } } }
@@ -851,7 +881,7 @@ fn rate_text(count: i64, watched: i64) -> String {
     }
 }
 
-fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) -> Html {
+fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64, span: i64) -> Html {
     let serving = accounts
         .iter()
         .filter(|a| !b(a, "disabled") && model::cred_state(a, now).lamp == model::Lamp::Ok && !b(a, "configured_only"))
@@ -868,10 +898,11 @@ fn issue_list(ctx: &Ctx, issues: &[model::Issue], accounts: &[Value], now: i64) 
                     "No reported issues: " (plural_s(serving as i64, "account")) " reported ready"
                     @if unknown > 0 { "; " (plural_s(unknown as i64, "configured key")) " with unknown health" }
                     ". No retained request failed in the last 15 minutes."
+                    @if span != 15 { " Issues cover the last 15 minutes, whatever the window." }
                 }
             } @else {
                 details.issue-box open[issues.len() <= 3] {
-                    summary { h2 #issues-title { (plural_s(issues.len() as i64, "issue")) " now" } }
+                    summary { h2 #issues-title { (plural_s(issues.len() as i64, "issue")) " now" } @if span != 15 { span.small.muted { " Issues cover the last 15 minutes." } } }
                     ul {
                         @for i in issues {
                             li class=(if i.bad { "bad" } else { "warn" }) {
@@ -925,55 +956,9 @@ fn charts_section(
     });
     let output = steps(&|r| (if r.usage_reported { r.output } else { 0 }, 0));
     let ttft = steps(&|r| (if !r.failed && r.ttft > 0 { r.ttft } else { 0 }, 0));
-    let mut lanes: Vec<charts::Lane> = Vec::new();
-    for a in accounts {
-        let k = s(a, "auth_index");
-        if (!f.account.is_empty() && f.account != k) || (b(a, "disabled") && !shown.iter().any(|r| r.auth == k)) {
-            continue;
-        }
-        let lamp = if b(a, "disabled") || b(a, "configured_only") {
-            "off"
-        } else {
-            model::cred_state(a, to).lamp.class()
-        };
-        lanes.push(charts::Lane {
-            name: model::account_name(a),
-            sub: model::label(&model::provider(a)),
-            lamp,
-            marks: Vec::new(),
-        });
-    }
-    let mut extra: BTreeMap<String, charts::Lane> = BTreeMap::new();
-    for r in shown {
-        let href = format!("{}#detail", f.link(&ctx.to("activity"), &[("open", &r.n.to_string())]));
-        let title = format!(
-            "{}, {} {}, {}",
-            time(r.ended(), true),
-            if r.failed { "failed" } else { "" },
-            r.status,
-            r.model
-        );
-        let mark = (r.at, r.ended(), r.failed, href, title);
-        match accounts.iter().position(|a| s(a, "auth_index") == r.auth) {
-            Some(i) => {
-                let name = model::account_name(&accounts[i]);
-                if let Some(lane) = lanes.iter_mut().find(|l| l.name == name) {
-                    lane.marks.push(mark);
-                }
-            }
-            None => extra
-                .entry(r.auth.clone())
-                .or_insert_with(|| charts::Lane {
-                    name: name_of(accounts, &r.auth),
-                    sub: String::new(),
-                    lamp: "off",
-                    marks: Vec::new(),
-                })
-                .marks
-                .push(mark),
-        }
-    }
-    lanes.extend(extra.into_values());
+    let lanes = lanes(accounts, shown, &f.account, to, |r| {
+        format!("{}#detail", f.link(&ctx.to("activity"), &[("open", &r.n.to_string())]))
+    });
     html! {
         section.activity-charts aria-label="Trends and timeline" {
             div.trends {
@@ -985,6 +970,65 @@ fn charts_section(
             @if !lanes.is_empty() { (charts::timeline(&lanes, from, to)) }
         }
     }
+}
+
+/// The timeline's lanes: one per account that can take requests, in the server's
+/// order, then one per removed account a shown request names. Lanes and marks are keyed
+/// by auth index, never by display name, so accounts sharing a name keep their own.
+fn lanes(accounts: &[Value], shown: &[&Req], only: &str, to: i64, href: impl Fn(&Req) -> String) -> Vec<charts::Lane> {
+    let mut lanes: Vec<charts::Lane> = Vec::new();
+    for a in accounts {
+        let k = s(a, "auth_index");
+        if (!only.is_empty() && only != k) || (b(a, "disabled") && !shown.iter().any(|r| r.auth == k)) {
+            continue;
+        }
+        let lamp = if b(a, "disabled") || b(a, "configured_only") {
+            "off"
+        } else {
+            model::cred_state(a, to).lamp.class()
+        };
+        let (name, hint) = if model::is_api_key(a) {
+            (
+                Some(s(a, "label"))
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or("API key")
+                    .to_owned(),
+                model::key_hint(a),
+            )
+        } else {
+            (model::account_name(a), String::new())
+        };
+        lanes.push(charts::Lane {
+            key: k.to_owned(),
+            name,
+            hint,
+            sub: model::label(&model::provider(a)),
+            lamp,
+            marks: Vec::new(),
+        });
+    }
+    for r in shown {
+        let title = format!(
+            "{}, {} {}, {}",
+            time(r.ended(), true),
+            if r.failed { "failed" } else { "" },
+            r.status,
+            r.model
+        );
+        let mark = (r.at, r.ended(), r.failed, href(r), title);
+        match lanes.iter_mut().find(|l| l.key == r.auth) {
+            Some(lane) => lane.marks.push(mark),
+            None => lanes.push(charts::Lane {
+                key: r.auth.clone(),
+                name: name_of(accounts, &r.auth),
+                hint: String::new(),
+                sub: String::new(),
+                lamp: "off",
+                marks: vec![mark],
+            }),
+        }
+    }
+    lanes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1040,7 +1084,7 @@ fn request_table(
                                     td { span class={ "code-status" (if r.failed { " bad" } else { "" }) } { (if r.status > 0 { r.status.to_string() } else { "Failed".into() }) } }
                                     td { span.mono.model { (r.model) } div.acct-under.small.muted { (name) " · " (model::label(&r.provider)) } }
                                     td.c-acct { (name) " " span.faint { (model::label(&r.provider)) } }
-                                    td.num.c-dur { (duration(r.latency)) }
+                                    td.num.c-dur { (duration(r.took())) }
                                     td.num.c-wide { (if r.ttft > 0 { duration(r.ttft) } else { "—".into() }) }
                                     td.num.c-mid { (if r.usage_reported { num(r.input) } else { "—".into() }) }
                                     td.num.c-wide { (if r.usage_reported { percent(r.cache_read, r.input) } else { "—".into() }) }
@@ -1090,7 +1134,7 @@ fn request_detail(ctx: &Ctx, r: &Req, accounts: &[Value], log: &LogBuffer, f: &F
     let raw = serde_json::to_string_pretty(&r.raw).unwrap_or_default();
     let head = html! {
         h2 { span class={ "code-status" (if r.failed { " bad" } else { "" }) } { (if r.status > 0 { r.status.to_string() } else { "Failed".into() }) } " " span.mono { (r.model) } }
-        p.small.muted { "Started " (time(r.at, true)) ", finished " (time(r.ended(), true)) ", took " (duration(r.latency)) }
+        p.small.muted { "Started " (time(r.at, true)) ", finished " (time(r.ended(), true)) ", took " (duration(r.took())) }
     };
     let body = html! {
         @if r.failed {
@@ -1115,11 +1159,11 @@ fn request_detail(ctx: &Ctx, r: &Req, accounts: &[Value], log: &LogBuffer, f: &F
         section {
             h3 { "Timing" }
             @if r.stages.is_empty() {
-                p.small.muted { "Took " (duration(r.latency)) @if r.ttft > 0 { ", first token after " (duration(r.ttft)) } ". The server reported no stage timings for this request." }
+                p.small.muted { "Took " (duration(r.took())) @if r.ttft > 0 { ", first token after " (duration(r.ttft)) } ". The server reported no stage timings for this request." }
             } @else {
                 ol.stages {
                     // A request never finishes before the stages the server timed in it.
-                    @let finished = r.stages.iter().map(|s| s.1).max().unwrap_or(0).max(r.latency);
+                    @let finished = r.took();
                     @for (label, ms) in r.stages.iter().cloned().chain(std::iter::once(("Finished".to_owned(), finished))) {
                         li {
                             span { (label) }
@@ -1438,7 +1482,8 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                         button.btn type="submit" data-js-hide { "Apply" }
                     }
                     div.end {
-                        button.btn type="button" data-pause aria-pressed="false" hidden { span.dot.live.pulse {} span { "Live" } }
+                        (live_state(if held { "Paused: a detail is open" } else { "Live" }))
+                        button.btn type="button" data-pause aria-pressed="false" hidden { "Pause" }
                         @if files { a.btn href=(link(&[])) aria-current="true" { "Hide log files" } }
                         @else { a.btn href={ (link(&[("files", "1")])) "#detail" } { "Log files" } }
                     }
@@ -1550,7 +1595,8 @@ fn setup(ctx: &Ctx, snap: &data::Accounts, tested: bool) -> Html {
     ];
     let required = [0usize, 2];
     let left = required.iter().filter(|i| !steps[**i].0).count();
-    let next = steps.iter().position(|s| !s.0);
+    // The primary button is the next required step; the optional key never is.
+    let next = required.iter().copied().find(|i| !steps[*i].0);
     let finish = |label: &str, class: &str| {
         html! {
             form.inline method="post" action={ (ctx.root) "activity/setup" } {
@@ -1601,6 +1647,24 @@ fn setup(ctx: &Ctx, snap: &data::Accounts, tested: bool) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two credentials with the same display name keep separate lanes, each with its own
+    /// requests.
+    #[test]
+    fn timeline_lanes_are_keyed_by_auth_index() {
+        let account = |index: &str| serde_json::json!({"auth_index": index, "provider": "claude", "email": "same@example.invalid"});
+        let accounts = [account("a1"), account("b2")];
+        let row = |id: i64, auth: &str| {
+            model::parse_history_row(&serde_json::json!({"id": id, "at": 2_000, "latency_ms": 10, "auth_index": auth}))
+                .unwrap()
+        };
+        let (r1, r2, r3) = (row(1, "a1"), row(2, "b2"), row(3, "gone"));
+        let shown = [&r1, &r2, &r2, &r3];
+        let lanes = lanes(&accounts, &shown, "", 3_000, |r| r.row.to_string());
+        let marks: Vec<(&str, usize)> = lanes.iter().map(|l| (l.key.as_str(), l.marks.len())).collect();
+        assert_eq!(marks, [("a1", 1), ("b2", 2), ("gone", 1)]);
+        assert_eq!(lanes[0].name, lanes[1].name, "the same display name");
+    }
 
     #[test]
     fn watched_time_excludes_blind_spans() {
