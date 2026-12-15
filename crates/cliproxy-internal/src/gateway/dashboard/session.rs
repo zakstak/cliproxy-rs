@@ -108,10 +108,18 @@ pub(crate) struct SessionState {
     pub batch: Option<(String, bool, Vec<String>)>,
     /// The last update check: the latest version or why it failed.
     pub update: Option<Result<String, String>>,
+    /// The proxy address Tools shows, set only through its CSRF-protected form.
+    pub tools_address: Option<String>,
+    /// First-run setup was shown in this session (no accounts were configured), so it
+    /// stays until verified or skipped.
+    pub setup_started: bool,
 }
 
 pub(crate) struct Session {
     pub csrf: String,
+    /// The fingerprint of the management key the sign-in checked. The session is valid
+    /// only while the runtime's current key has the same fingerprint.
+    key: [u8; 32],
     created: Instant,
     last_seen: Mutex<Instant>,
     pub state: Mutex<SessionState>,
@@ -133,11 +141,16 @@ impl Session {
     }
 }
 
+/// The sessions of this process. The dashboard stores no key state of its own: each
+/// session carries the fingerprint of the key that authenticated it, and every check
+/// compares that with the key the runtime holds now, read through `current` while the
+/// sessions lock is held. Config publication (management writes, the file watcher,
+/// Home, startup) is therefore the only writer of the key a session is checked
+/// against, and a caller holding an older config snapshot can neither mint a session
+/// under a rotated-away key nor revoke the sessions of the new one.
 #[derive(Default)]
 pub(crate) struct Sessions {
     by_digest: Mutex<HashMap<[u8; 32], Arc<Session>>>,
-    /// The key fingerprint the sessions were issued under.
-    fingerprint: Mutex<Option<[u8; 32]>>,
 }
 
 impl Sessions {
@@ -145,42 +158,39 @@ impl Sessions {
         self.by_digest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Revokes every session when the management key differs from the one they were
-    /// issued under. Called on every config publication and every dashboard request.
-    pub(crate) fn key_is(&self, fingerprint: [u8; 32]) {
-        let mut current = self.fingerprint.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.is_some_and(|f| f != fingerprint) {
-            self.map().clear();
-        }
-        *current = Some(fingerprint);
+    /// Drops the sessions of another key, and expired ones. Called after each config
+    /// publication; only an optimization, as [`Self::get`] compares on every request.
+    pub(crate) fn prune(&self, current: impl FnOnce() -> [u8; 32]) {
+        let mut map = self.map();
+        let key = current();
+        let now = Instant::now();
+        map.retain(|_, s| s.key == key && live(s, now));
     }
 
-    /// A new session for a key checked against the config whose secret has fingerprint
-    /// `authenticated`; `current` is the secret's fingerprint now. Returns its id for the
-    /// cookie, or `None` when the key changed since the check: a sign-in that raced a
-    /// rotation must not outlive it. The comparison and the insertion hold the lock
-    /// [`Self::key_is`] revokes under, so a rotation lands either before (refused) or
-    /// after (revoked).
-    pub(crate) fn create(&self, authenticated: [u8; 32], current: [u8; 32]) -> Option<(String, Arc<Session>)> {
-        let mut stored = self.fingerprint.lock().unwrap_or_else(PoisonError::into_inner);
-        if stored.is_some_and(|f| f != current) {
-            self.map().clear();
-        }
-        *stored = Some(current);
-        if authenticated != current {
+    /// A new session for a key checked against a config whose secret has fingerprint
+    /// `authenticated`. `None` when the runtime's key is no longer that one: a sign-in
+    /// that raced a rotation gets nothing. If the rotation lands after the insertion,
+    /// the session is dead on its next use, because [`Self::get`] compares again.
+    pub(crate) fn create(
+        &self,
+        authenticated: [u8; 32],
+        current: impl FnOnce() -> [u8; 32],
+    ) -> Option<(String, Arc<Session>)> {
+        let mut map = self.map();
+        if current() != authenticated {
             return None;
         }
         let now = Instant::now();
         let id = random_token();
         let session = Arc::new(Session {
             csrf: random_token(),
+            key: authenticated,
             created: now,
             last_seen: Mutex::new(now),
             state: Mutex::default(),
             watch: tokio::sync::Mutex::default(),
             log: tokio::sync::Mutex::default(),
         });
-        let mut map = self.map();
         map.retain(|_, s| live(s, now));
         if map.len() >= MAX_SESSIONS
             && let Some(oldest) = map
@@ -191,19 +201,22 @@ impl Sessions {
             map.remove(&oldest);
         }
         map.insert(digest(&id), session.clone());
-        drop(map);
-        drop(stored);
         Some((id, session))
     }
 
-    /// The live session `id` names, touched; an expired one is removed.
-    pub(crate) fn get(&self, id: &str) -> Option<Arc<Session>> {
+    /// The live session `id` names under the runtime's current key, touched. An
+    /// expired session is removed; one of another key is refused but left for
+    /// [`Self::prune`], so a reader can never delete sessions it does not own.
+    pub(crate) fn get(&self, id: &str, current: impl FnOnce() -> [u8; 32]) -> Option<Arc<Session>> {
         let key = digest(id);
         let now = Instant::now();
         let mut map = self.map();
         let session = map.get(&key)?.clone();
         if !live(&session, now) {
             map.remove(&key);
+            return None;
+        }
+        if session.key != current() {
             return None;
         }
         *session.last_seen.lock().unwrap_or_else(PoisonError::into_inner) = now;
@@ -261,37 +274,56 @@ mod tests {
     fn sessions_expire_and_follow_the_key() {
         let sessions = Sessions::default();
         let a = key_fingerprint("a");
-        let (id, s) = sessions.create(a, a).unwrap();
+        let (id, s) = sessions.create(a, || a).unwrap();
         assert_eq!(id.len(), 64);
         assert_eq!(s.csrf.len(), 64);
-        assert!(sessions.get(&id).is_some());
+        assert!(sessions.get(&id, || a).is_some());
         assert!(s.csrf_ok(&s.csrf.clone()) && !s.csrf_ok("") && !s.csrf_ok("x"));
         *s.last_seen.lock().unwrap() = Instant::now() - IDLE - Duration::from_secs(1);
-        assert!(sessions.get(&id).is_none(), "idle expiry");
-        let (id, _) = sessions.create(a, a).unwrap();
-        sessions.key_is(key_fingerprint("a"));
-        assert!(sessions.get(&id).is_some(), "the same key keeps sessions");
-        sessions.key_is(key_fingerprint("b"));
-        assert!(sessions.get(&id).is_none(), "a new key revokes them");
+        assert!(sessions.get(&id, || a).is_none(), "idle expiry");
+        let (id, _) = sessions.create(a, || a).unwrap();
+        assert!(
+            sessions.get(&id, || key_fingerprint("b")).is_none(),
+            "a new key ends it"
+        );
+        sessions.prune(|| key_fingerprint("b"));
         assert_eq!(sessions.len(), 0);
     }
 
-    /// A sign-in whose key check ran against the old key while the key rotated gets no
-    /// session, and does not disturb sessions of the new key.
+    /// Every interleaving of a sign-in that checked the old key, a rotation, and readers
+    /// holding either snapshot: only the runtime's current key decides, and nobody but
+    /// that decides it.
     #[test]
-    fn a_sign_in_that_raced_a_key_rotation_gets_no_session() {
-        let sessions = Sessions::default();
+    fn stale_snapshots_neither_mint_nor_revoke_sessions() {
         let (old, new) = (key_fingerprint("old"), key_fingerprint("new"));
-        sessions.key_is(old);
-        sessions.key_is(new);
-        let (fresh, _) = sessions.create(new, new).unwrap();
-        assert!(sessions.create(old, new).is_none(), "checked against the old key");
-        assert!(sessions.get(&fresh).is_some(), "the new key's session stays");
-        // The rotation published while the check ran: the stale check still loses.
+        let runtime = std::cell::Cell::new(old);
+        let now = || runtime.get();
         let sessions = Sessions::default();
-        sessions.key_is(old);
-        assert!(sessions.create(old, new).is_none());
+        let (before, _) = sessions.create(old, now).unwrap();
+        // The rotation is published.
+        runtime.set(new);
+        // A sign-in that checked the old key, finishing after the rotation: refused.
+        assert!(sessions.create(old, now).is_none());
+        assert!(sessions.get(&before, now).is_none(), "the old key's session is dead");
+        let (after, _) = sessions.create(new, now).unwrap();
+        // A sign-in whose check passed under the old key and that read the old snapshot
+        // again cannot slip through either: the comparison reads the runtime, not it.
+        assert!(sessions.create(old, now).is_none());
+        // Readers (gates, get) only compare: the new session survives any of them.
+        for _ in 0..3 {
+            assert!(sessions.get(&after, now).is_some());
+        }
+        // A rotation published after a sign-in's insertion ends that session at once.
+        let (late, _) = sessions.create(new, now).unwrap();
+        runtime.set(key_fingerprint("newer"));
+        assert!(sessions.get(&late, now).is_none());
+        assert!(sessions.get(&after, now).is_none());
+        // Rotating back revives nothing that was pruned, and prune keeps current ones.
+        sessions.prune(now);
         assert_eq!(sessions.len(), 0);
+        let (fresh, _) = sessions.create(key_fingerprint("newer"), now).unwrap();
+        sessions.prune(now);
+        assert!(sessions.get(&fresh, now).is_some());
     }
 
     #[test]
@@ -299,6 +331,7 @@ mod tests {
         let now = Instant::now();
         let session = |created: Instant| Session {
             csrf: random_token(),
+            key: [0; 32],
             created,
             last_seen: Mutex::new(now),
             state: Mutex::default(),

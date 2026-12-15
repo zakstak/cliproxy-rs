@@ -54,6 +54,13 @@ impl Page {
     }
 }
 
+/// The value of the first hidden field `name` in a page.
+fn field_value(body: &str, name: &str) -> Option<String> {
+    let marker = format!("name=\"{name}\" value=\"");
+    let at = body.find(&marker)? + marker.len();
+    Some(body[at..at + body[at..].find('"')?].to_owned())
+}
+
 fn csrf_of(body: &str) -> Option<String> {
     let at = body.find("name=\"_csrf\" value=\"")? + "name=\"_csrf\" value=\"".len();
     Some(body[at..at + 64].to_owned())
@@ -340,7 +347,8 @@ async fn a_wrong_key_fails_and_counts_toward_the_lockout() {
         .await;
     assert_eq!(p.status, 403);
     assert!(
-        p.body.contains("IP banned due to too many failed attempts"),
+        p.body
+            .contains("Too many wrong keys came from this address. Try again in 30 minutes."),
         "{}",
         p.body
     );
@@ -433,7 +441,7 @@ async fn sessions_end_on_sign_out_and_on_a_new_key() {
     *d.cookie.lock().unwrap() = old;
     assert_eq!(
         d.get("/dashboard/activity").await.location(),
-        "sign-in",
+        "sign-in?next=activity",
         "the old cookie is dead"
     );
     assert_eq!(d.get("/dashboard/activity?fragment=1").await.status, 401);
@@ -446,7 +454,7 @@ async fn sessions_end_on_sign_out_and_on_a_new_key() {
             .await,
         200
     );
-    assert_eq!(d.get("/dashboard/activity").await.location(), "sign-in");
+    assert_eq!(d.get("/dashboard/activity").await.location(), "sign-in?next=activity");
 }
 
 #[tokio::test]
@@ -576,9 +584,14 @@ async fn every_screen_and_fragment_renders_with_fixture_data() {
     assert!(usage.contains("Last 200 minutes, per account"));
     assert_eq!(usage.matches("min ago: ").count() % 20, 0, "twenty buckets per account");
     assert!(
-        usage.contains("200 min ago: 0 requests"),
-        "a reported zero is drawn as zero"
+        usage.contains("No requests in this period"),
+        "a reported zero is drawn as an empty chart, not as unknown"
     );
+    assert!(
+        usage.contains("most requests first</caption>"),
+        "the table has a caption"
+    );
+    assert!(usage.contains("<th scope=\"col\">Account</th>"));
     // The live regions answer on their own for the refresh script.
     for (path, poll) in [
         ("/dashboard/activity?fragment=1", Some("3000")),
@@ -641,7 +654,13 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
     assert_eq!(review.status, 303);
     let reviewed = d.get("/dashboard/settings/config").await.body;
     assert!(reviewed.contains("Your changes to routing"), "review shows the diff");
-    let write = d.post("/dashboard/settings/config/write", &[("path", "routing")]).await;
+    let revision = field_value(&reviewed, "reviewed").unwrap();
+    let write = d
+        .post(
+            "/dashboard/settings/config/write",
+            &[("path", "routing"), ("reviewed", &revision)],
+        )
+        .await;
     assert_eq!(write.status, 412);
     assert!(
         write.body.contains("changed on the server since you started editing"),
@@ -684,7 +703,13 @@ async fn a_stale_config_save_shows_the_412_conflict_page() {
         &[("path", "routing"), ("text", &text)],
     )
     .await;
-    let write = d.post("/dashboard/settings/config/write", &[("path", "routing")]).await;
+    let revision = field_value(&d.get("/dashboard/settings/config").await.body, "reviewed").unwrap();
+    let write = d
+        .post(
+            "/dashboard/settings/config/write",
+            &[("path", "routing"), ("reviewed", &revision)],
+        )
+        .await;
     assert_eq!(write.status, 303, "{}", write.body);
     let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
     assert!(
@@ -963,6 +988,9 @@ async fn paste(d: &Dash, login: &Login, callback: &str) {
         )
         .await;
     assert_eq!(p.status, 303, "{}", p.body);
+    // The sign-in page says how it went; no message is stacked on top of it.
+    let page = d.get(&format!("/dashboard/add-account/{}", login.id)).await;
+    assert!(!page.body.contains("Address sent"), "{}", page.body);
 }
 
 /// Refreshes the sign-in page, as the page's script does, until it says `text`.
@@ -1206,4 +1234,271 @@ async fn template_client_keys_fail_the_setup_and_tools_checks() {
     assert!(!page.contains("Setup verified"));
     let tools = d.get("/dashboard/tools").await.body;
     assert!(tools.contains("Check failed: The proxy refuses clients"), "{tools}");
+}
+
+// ---- review round 1 -------------------------------------------------------------------------
+
+/// S1: the setup command beside a client key always aims at this server, as the browser
+/// reached it. A link can't change it, forwarding headers count only from a trusted
+/// proxy, and a custom address arrives only through the session's own form.
+#[tokio::test]
+async fn tools_never_aims_a_key_at_an_address_from_a_link() {
+    let d = serve("tools-address", "", true, Default::default()).await;
+    d.sign_in().await;
+    let page = d.get("/dashboard/tools?address=http://evil.example").await.body;
+    assert!(
+        !page.contains("evil.example"),
+        "a GET parameter changed the destination"
+    );
+    assert!(page.contains(&format!("ANTHROPIC_BASE_URL={}", d.base)), "{page}");
+    let forged = d
+        .send(
+            d.client
+                .get(format!("{}/dashboard/tools", d.base))
+                .header("x-forwarded-host", "evil.example")
+                .header("x-forwarded-proto", "https"),
+        )
+        .await
+        .body;
+    assert!(
+        !forged.contains("evil.example") && !forged.contains("https://"),
+        "untrusted forwarding headers"
+    );
+    // The address form: CSRF-protected, validated, kept in the session.
+    let p = d
+        .post(
+            "/dashboard/tools/address",
+            &[("address", "https://tunnel.example"), ("_csrf", "")],
+        )
+        .await;
+    assert_eq!(p.status, 403, "no token");
+    for bad in [
+        "https://user:pw@evil.example",
+        "javascript:alert(1)",
+        "evil.example",
+        "https://x.example/?k=1",
+    ] {
+        let p = d.post("/dashboard/tools/address", &[("address", bad)]).await;
+        assert_eq!(p.status, 303);
+        let page = d.get("/dashboard/tools").await.body;
+        assert!(page.contains("Use an absolute http:// or https:// address"), "{bad}");
+        assert!(
+            !page.contains("evil.example") || !page.contains("BASE_URL=https://user"),
+            "{bad}"
+        );
+    }
+    d.post(
+        "/dashboard/tools/address",
+        &[("address", "https://tunnel.example/proxy/")],
+    )
+    .await;
+    let page = d.get("/dashboard/tools").await.body;
+    assert!(
+        page.contains("ANTHROPIC_BASE_URL=https://tunnel.example/proxy"),
+        "{page}"
+    );
+    d.post("/dashboard/tools/address", &[("reset", "1")]).await;
+    assert!(!d.get("/dashboard/tools").await.body.contains("tunnel.example"));
+    // Behind a trusted proxy, its forwarding headers decide.
+    let t = serve(
+        "tools-trusted",
+        "server:\n  trusted-proxies: ['127.0.0.1']\n",
+        true,
+        Default::default(),
+    )
+    .await;
+    t.sign_in().await;
+    let page = t
+        .send(
+            t.client
+                .get(format!("{}/dashboard/tools", t.base))
+                .header("x-forwarded-host", "proxy.example")
+                .header("x-forwarded-proto", "https"),
+        )
+        .await
+        .body;
+    assert!(page.contains("ANTHROPIC_BASE_URL=https://proxy.example"), "{page}");
+}
+
+/// S2: "Write these changes" writes only the text that was reviewed. A draft changed
+/// since (in another tab) is refused with a page to review it again.
+#[tokio::test]
+async fn a_write_is_bound_to_the_reviewed_text() {
+    let d = serve("reviewed", "", true, Default::default()).await;
+    d.sign_in().await;
+    d.post("/dashboard/settings/config/open", &[("path", "routing")]).await;
+    let first = "{\n  \"retry\": {\n    \"request-retry\": 5\n  },\n  \"strategy\": \"round-robin\"\n}";
+    d.post(
+        "/dashboard/settings/config/review",
+        &[("path", "routing"), ("text", first)],
+    )
+    .await;
+    let reviewed = field_value(&d.get("/dashboard/settings/config").await.body, "reviewed").unwrap();
+    // Another tab keeps different text in the same draft.
+    let second = first.replace("round-robin", "fill-first");
+    d.post(
+        "/dashboard/settings/config/stash",
+        &[("path", "routing"), ("text", &second)],
+    )
+    .await;
+    let write = d
+        .post(
+            "/dashboard/settings/config/write",
+            &[("path", "routing"), ("reviewed", &reviewed)],
+        )
+        .await;
+    assert_eq!(write.status, 409);
+    assert!(write.body.contains("changed after you reviewed it"), "{}", write.body);
+    assert!(write.body.contains("fill-first"), "the new text is shown for review");
+    let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
+    assert!(!file.contains("request-retry: 5"), "nothing was written");
+    // A write without the reviewed revision is refused the same way.
+    let p = d.post("/dashboard/settings/config/write", &[("path", "routing")]).await;
+    assert_eq!(p.status, 409);
+    let again = field_value(&p.body, "reviewed").unwrap();
+    assert_ne!(again, reviewed);
+    let ok = d
+        .post(
+            "/dashboard/settings/config/write",
+            &[("path", "routing"), ("reviewed", &again)],
+        )
+        .await;
+    assert_eq!(ok.status, 303, "{}", ok.body);
+    let file = std::fs::read_to_string(d.dir.join("config.yaml")).unwrap();
+    assert!(
+        file.contains("request-retry: 5") && file.contains("fill-first"),
+        "{file}"
+    );
+}
+
+/// S4: a keyless proxy (no client keys) with accounts shows its requests; setup is for a
+/// proxy without accounts, and the client key in it is optional.
+#[tokio::test]
+async fn a_keyless_proxy_with_accounts_shows_its_requests() {
+    let d = serve("keyless", "", true, Default::default()).await;
+    with_history(&d).await;
+    d.sign_in().await;
+    assert_eq!(d.management_put("config/access/api-keys", "[]").await, 200);
+    let page = d.get("/dashboard/activity?span=60").await.body;
+    assert!(page.contains("Requests that finished in the last hour"), "{page}");
+    assert!(!page.contains("Set up the proxy"));
+    assert!(page.contains("Last hour"), "the window is named");
+}
+
+/// S6 and S7: a form sent after the session ended says nothing was submitted and offers
+/// to sign in again; signing in returns to the page asked for, and only to a dashboard
+/// page.
+#[tokio::test]
+async fn an_ended_session_returns_to_the_page_after_signing_in() {
+    let d = serve("return", "", true, Default::default()).await;
+    d.sign_in().await;
+    assert_eq!(d.get("/dashboard/ping").await.status, 204, "a live session");
+    // The key changes; the browser still holds the old cookie and token.
+    assert_eq!(
+        d.management_put("config/management/secret-key", "\"another-fake-key\"")
+            .await,
+        200
+    );
+    let p = d
+        .post(
+            "/dashboard/settings/general/strategy",
+            &[("strategy", "fill-first"), ("version", "x")],
+        )
+        .await;
+    assert_eq!(p.status, 401);
+    assert!(
+        p.body.contains("Your session ended. Nothing was submitted."),
+        "{}",
+        p.body
+    );
+    assert_eq!(field_value(&p.body, "next").as_deref(), Some("settings/general"));
+    assert_eq!(
+        d.get("/dashboard/settings/general").await.status,
+        303,
+        "a real page (sign-in first)"
+    );
+    let fragment = d.get("/dashboard/accounts?fragment=1").await;
+    assert_eq!(
+        (fragment.status, fragment.body.as_str()),
+        (401, ""),
+        "the script gets a bare 401"
+    );
+    assert_eq!(d.get("/dashboard/ping").await.status, 401);
+    // A page asks to sign in and comes back.
+    let p = d.get("/dashboard/settings/keys?provider=xai").await;
+    assert_eq!(p.location(), "../sign-in?next=settings%2Fkeys%3Fprovider%3Dxai");
+    let form = d.get("/dashboard/sign-in?next=settings%2Fkeys%3Fprovider%3Dxai").await;
+    assert_eq!(
+        field_value(&form.body, "next").as_deref(),
+        Some("settings/keys?provider=xai")
+    );
+    let key = "another-fake-key";
+    let signed = d
+        .post_with(
+            "/dashboard/sign-in",
+            &[("key", key), ("next", "settings/keys?provider=xai"), ("_csrf", "")],
+            &[("origin", d.base.as_str())],
+        )
+        .await;
+    assert_eq!(signed.location(), "settings/keys?provider=xai");
+    for bad in [
+        "//evil.example",
+        "https://evil.example/",
+        "/dashboard/activity",
+        "../v8/management/config",
+    ] {
+        let p = d
+            .post_with(
+                "/dashboard/sign-in",
+                &[("key", key), ("next", bad), ("_csrf", "")],
+                &[("origin", d.base.as_str())],
+            )
+            .await;
+        assert_eq!(p.location(), "activity", "{bad}");
+    }
+}
+
+/// U2, U9, U13, U14: a detail opens at #detail and closes to its row; the issue count is
+/// the same on every page; the key field suits a password manager.
+#[tokio::test]
+async fn details_badges_and_the_key_field_follow_the_review() {
+    let d = serve("polish", "", true, Default::default()).await;
+    with_history(&d).await;
+    assert!(
+        d.get("/dashboard/sign-in")
+            .await
+            .body
+            .contains("autocomplete=\"current-password\"")
+    );
+    d.sign_in().await;
+    let list = d.get("/dashboard/activity?span=60").await.body;
+    assert!(list.contains("#detail\""), "rows open the detail at #detail");
+    let detail = d.get("/dashboard/activity?span=60&open=1").await.body;
+    assert!(detail.contains("id=\"detail\" tabindex=\"-1\""), "{detail}");
+    assert!(
+        detail.contains("span=60#row-1\" data-close"),
+        "Close returns to the row"
+    );
+    assert!(
+        !detail.contains("aria-pressed=\"false\" href")
+            && !list.contains("<a class=\"btn quiet\" href=\"activity?span=60&amp;charts=full\" aria-pressed")
+    );
+    let badge = |page: &str| {
+        page.split("class=\"issues-link\"")
+            .nth(1)
+            .map(|s| s[..s.find("</a>").unwrap()].to_owned())
+    };
+    let expected = badge(&list).expect("the failed request is an issue");
+    for path in [
+        "/dashboard/usage",
+        "/dashboard/settings",
+        "/dashboard/tools",
+        "/dashboard/accounts",
+    ] {
+        assert_eq!(
+            badge(&d.get(path).await.body).as_deref(),
+            Some(expected.as_str()),
+            "{path}"
+        );
+    }
 }

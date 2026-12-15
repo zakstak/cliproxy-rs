@@ -37,24 +37,9 @@ fn id(key: &str) -> String {
 }
 
 pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> Response {
-    let host = super::header_str(req.headers(), "x-forwarded-host")
-        .split(',')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let host = if host.is_empty() {
-        super::header_str(req.headers(), "host").to_owned()
-    } else {
-        host
-    };
-    let scheme = if super::secure(&state, &req)
-        || super::header_str(req.headers(), "x-forwarded-proto").eq_ignore_ascii_case("https")
-    {
-        "https"
-    } else {
-        "http"
-    };
+    // This server as the browser reached it; forwarding headers count only from a
+    // trusted proxy.
+    let served = super::served_origin(&state, &req);
     let (ctx, _) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
@@ -76,15 +61,13 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
         .or(keys.first())
         .cloned()
         .unwrap_or_default();
-    let served = if host.is_empty() {
-        "http://127.0.0.1:8317".to_owned()
-    } else {
-        format!("{scheme}://{host}")
-    };
-    let address = Some(ctx.q("address").trim().trim_end_matches('/'))
-        .filter(|a| !a.is_empty())
-        .unwrap_or(&served)
-        .to_owned();
+    // Only the session's own form changes the address shown beside a key: a link can't.
+    let address = ctx
+        .session()
+        .state()
+        .tools_address
+        .clone()
+        .unwrap_or_else(|| served.clone());
     let local = ["://localhost", "://127.", "://[::1]"]
         .iter()
         .any(|p| address.contains(p));
@@ -113,9 +96,6 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
         q.append_pair("tool", tool);
         if !key.is_empty() {
             q.append_pair("key", &id(&key));
-        }
-        if address != served {
-            q.append_pair("address", &address);
         }
         for (k, v) in extra {
             q.append_pair(k, v);
@@ -157,7 +137,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                     (notice("warn", html! { "No account can serve requests right now, so a tool will connect and then get errors. " a href={ (ctx.root) "accounts" } { "Open Accounts" } }))
                 }
                 div.tool-layout {
-                    nav.tool-list aria-label="Tool" {
+                    nav.subnav aria-label="Tool" {
                         @for (tid, name) in model::TOOLS {
                             a href=(link_for(tid, &[])) aria-current=[(tid == tool).then_some("page")] { (name) }
                         }
@@ -187,7 +167,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                 div.card.key-manager #key-list {
                                     div.row.key-head {
                                         h3.grow { "Client keys" }
-                                        a.btn.small.quiet href=(link(&if reveal { vec![("manage", "1")] } else { vec![("manage", "1"), ("reveal", "1")] })) aria-pressed=(if reveal { "true" } else { "false" }) { (if reveal { "Hide full keys" } else { "Show full keys" }) }
+                                        a.btn.small.quiet href=(link(&if reveal { vec![("manage", "1")] } else { vec![("manage", "1"), ("reveal", "1")] })) { (if reveal { "Hide full keys" } else { "Show full keys" }) }
                                     }
                                     ul.keys {
                                         @for k in &keys {
@@ -201,8 +181,8 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                                             input type="hidden" name="action" value="remove";
                                                             input type="hidden" name="version" value=(version);
                                                             input type="hidden" name="target" value=(id(k));
+                                                            a.btn.small.keep href=(link(&[("manage", "1")])) autofocus { "Keep it" }
                                                             button.btn.small.danger type="submit" { "Remove " (mask(k)) }
-                                                            a.btn.small.keep href=(link(&[("manage", "1")])) { "Keep it" }
                                                         }
                                                     }
                                                 } @else {
@@ -216,9 +196,10 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                             }
                             p.row.small role="status" {
                                 @match &check {
-                                    Some(Ok(m)) if !m.is_empty() => { (dot("ok")) "The proxy accepts this key and offers it " (plural_s(m.len() as i64, "model")) "." }
-                                    Some(Ok(_)) => { (dot("warn")) "The proxy accepts this key, but no account can serve a model yet." }
-                                    Some(Err(e)) => { (dot("bad")) span.grow { "Check failed: " (e) } }
+                                    Some(Ok(m)) if !m.is_empty() => span.grow.state-line { (dot("ok")) span { "The proxy accepts this key and offers it " (plural_s(m.len() as i64, "model")) "." } },
+                                    Some(Ok(_)) if snap.list.is_empty() => span.grow.state-line { (dot("warn")) span { "The proxy accepts this key, but there is no account to serve a model. " a href={ (ctx.root) "add-account" } { "Add an account" } } },
+                                    Some(Ok(_)) => span.grow.state-line { (dot("warn")) span { "No model is available right now: accounts are cooling down or disabled. " a href={ (ctx.root) "accounts" } { "Open Accounts" } } },
+                                    Some(Err(e)) => span.grow.state-line { (dot("bad")) span { "Check failed: " (e) } },
                                     None => {}
                                 }
                                 a.link href=(link(&[])) { "Check again" }
@@ -227,13 +208,15 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                         }
                         div.step {
                             h2 { label for="address" { "Proxy address" } }
-                            form.row method="get" action={ (ctx.root) "tools" } {
+                            form.row method="post" action={ (ctx.root) "tools/address" } {
+                                (csrf(&ctx))
                                 input type="hidden" name="tool" value=(tool);
                                 input type="hidden" name="key" value=(id(&key));
-                                input #address.grow.mono type="url" name="address" value=(address) spellcheck="false";
+                                input #address.grow.mono type="url" name="address" value=(address) spellcheck="false" required;
                                 button.btn.small type="submit" { "Use this address" }
-                                @if address != served { a.link.small href={ (ctx.root) "tools?tool=" (tool) "&key=" (id(&key)) } { "Use this page's address" } }
+                                @if address != served { button.link.small type="submit" name="reset" value="1" formnovalidate { "Use this page's address" } }
                             }
+                            @if address != served { p.small.muted { "Set for this session only. This page's own address is " span.mono { (served) } "." } }
                             @if tool == "cursor" && local {
                                 (notice("warn", html! { "Cursor sends requests from its own servers, so it cannot reach an address on this computer. Replace the address with the proxy's public HTTPS address, for example a tunnel." }))
                             } @else if local {
@@ -243,12 +226,11 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                         @if needs_model {
                             div.step {
                                 h2 { label for="model" { "Model" } }
-                                @if models.is_empty() { p.small.muted { "No models to choose from yet, so the example below says MODEL_ID." } }
+                                @if models.is_empty() { p.small.muted { "No model is available right now, so the example below says MODEL_ID." } }
                                 @else {
                                     form.row method="get" action={ (ctx.root) "tools" } data-autosubmit {
                                         input type="hidden" name="tool" value=(tool);
                                         input type="hidden" name="key" value=(id(&key));
-                                        @if address != served { input type="hidden" name="address" value=(address); }
                                         select #model name="model" { @for m in &models { option selected[*m == model_id] { (m) } } }
                                         button.btn type="submit" data-js-hide { "Use this model" }
                                     }
@@ -270,22 +252,49 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
             }
         }
     };
-    let issues = model::issues(
-        &snap.list,
-        &state.dashboard.limits.readings(),
-        &[],
-        None,
-        "",
-        super::fmt::now_ms(),
+    let badge = super::activity::badge(&ctx).await;
+    respond(&ctx, "Use with tools", Nav::Tools, badge, main, |m| m)
+}
+
+/// A proxy address a tool can use: an absolute http(s) URL without credentials, query
+/// or fragment, kept without its trailing slash. `None` for anything else.
+pub(crate) fn valid_address(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let ok = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    ok.then(|| url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Sets (or resets) the proxy address Tools shows, for this session.
+pub(crate) async fn address(State(state): State<Arc<Management>>, req: Request) -> Response {
+    let (ctx, form) = match begin(&state, req).await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let back = format!(
+        "tools?tool={}&key={}",
+        model::url_component(form.get("tool")),
+        model::url_component(form.get("key"))
     );
-    respond(
-        &ctx,
-        "Use with tools",
-        Nav::Tools,
-        super::activity::issue_badge(&issues),
-        main,
-        |m| m,
-    )
+    if form.get("reset") == "1" {
+        ctx.session().state().tools_address = None;
+        return ctx.done(&back, "The setup uses this page's address again.", false);
+    }
+    match valid_address(form.get("address")) {
+        Some(a) => {
+            ctx.session().state().tools_address = Some(a.clone());
+            ctx.done(&back, format!("The setup now uses {a}."), false)
+        }
+        None => ctx.done(
+            &back,
+            "Use an absolute http:// or https:// address without a user name, password, query or fragment.",
+            true,
+        ),
+    }
 }
 
 /// A random client key: `sk-` and 48 hex characters.
@@ -351,5 +360,34 @@ pub(crate) async fn keys(State(state): State<Arc<Management>>, req: Request) -> 
             Some(k) => ctx.done(&format!("tools?key={}", id(&k)), done, false),
             None => ctx.done("tools?manage=1", "Client key removed.", false),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_absolute_http_urls_without_credentials() {
+        assert_eq!(
+            valid_address("https://proxy.example/").as_deref(),
+            Some("https://proxy.example")
+        );
+        assert_eq!(
+            valid_address(" http://10.0.0.2:8317/prefix/ ").as_deref(),
+            Some("http://10.0.0.2:8317/prefix")
+        );
+        for bad in [
+            "proxy.example",
+            "/relative",
+            "javascript:alert(1)",
+            "ftp://x",
+            "https://user:pw@x",
+            "https://x?q=1",
+            "https://x/#f",
+            "https://",
+        ] {
+            assert_eq!(valid_address(bad), None, "{bad}");
+        }
     }
 }

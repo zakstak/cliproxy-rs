@@ -435,6 +435,11 @@ impl Draft {
     pub(crate) fn shown(&self, text: &str) -> String {
         comparable(text, !self.yaml)
     }
+    /// A digest of the server copy and the text, which a review form carries so that
+    /// only the reviewed text can be written.
+    pub(crate) fn revision(&self) -> String {
+        super::data::digest_hex(&format!("{}\u{0}{}", self.base, self.text))
+    }
     /// The draft would change what the server has.
     pub(crate) fn changes_server(&self) -> bool {
         self.shown(&self.text) != self.shown(&self.base)

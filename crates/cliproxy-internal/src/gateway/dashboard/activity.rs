@@ -376,14 +376,26 @@ pub(crate) async fn watch(State(state): State<Arc<Management>>, req: Request) ->
 }
 
 /// First-run setup: asks this proxy for its model list with the first client key.
+/// Without a client key the proxy is keyless (it serves only this machine), and the
+/// test asks as such a tool would.
 pub(crate) async fn setup_test(State(state): State<Arc<Management>>, req: Request) -> Response {
-    let (ctx, _) = match begin(&state, req).await {
+    let (ctx, form) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if form.get("action") == "done" {
+        let mut st = ctx.session().state();
+        st.setup_started = false;
+        st.setup_verified = false;
+        drop(st);
+        return ctx.done("activity", "", false);
+    }
     let config = data::config_value(&state).await.unwrap_or(Value::Null);
-    let Some(key) = data::client_keys(&config).into_iter().next() else {
-        return ctx.done("activity", "Create a client key first.", true);
+    let key = data::client_keys(&config).into_iter().next().unwrap_or_default();
+    let with = if key.is_empty() {
+        "the proxy's keyless mode"
+    } else {
+        "your client key"
     };
     match data::client_models(&state, &key).await {
         Ok(models) if !models.is_empty() => {
@@ -394,7 +406,7 @@ pub(crate) async fn setup_test(State(state): State<Arc<Management>>, req: Reques
             ctx.done(
                 "activity",
                 format!(
-                    "Setup verified: the proxy answered your client key with {}.",
+                    "Setup verified: the proxy answered {with} with {}.",
                     plural_s(models.len() as i64, "model")
                 ),
                 false,
@@ -402,7 +414,7 @@ pub(crate) async fn setup_test(State(state): State<Arc<Management>>, req: Reques
         }
         Ok(_) => ctx.done(
             "activity",
-            "The proxy accepted the key, but no account can serve a model yet.",
+            "The proxy accepted the request, but no model is available right now: accounts are cooling down or disabled.",
             true,
         ),
         Err(e) => ctx.done("activity", e, true),
@@ -433,6 +445,24 @@ pub(crate) async fn error_log(
         }
     }
     response
+}
+
+/// The top bar's issue count, the same on every page: accounts, limit readings and the
+/// session's watched requests, as Activity lists them. Not needed for a live region.
+pub(crate) async fn badge(ctx: &Ctx) -> Option<(usize, bool)> {
+    if ctx.fragment {
+        return None;
+    }
+    let snap = data::accounts(&ctx.state).await;
+    let watch = ctx.session().watch.lock().await;
+    issue_badge(&model::issues(
+        &snap.list,
+        &ctx.state.dashboard.limits.readings(),
+        &watch.requests,
+        watch.recording,
+        &watch.problem,
+        fmt::now_ms(),
+    ))
 }
 
 /// The issue count for the top bar.
@@ -560,45 +590,50 @@ pub(crate) async fn requests_page(State(state): State<Arc<Management>>, req: Req
     );
     let filters = Filters::of(&ctx);
     let keys = data::client_keys(&snap.config);
-    let (setup_key, verified) = {
-        let st = session.state();
-        (st.setup_key_hash.clone(), st.setup_verified)
+    // First run, as the former dashboard had it: no accounts, or setup was started in
+    // this session (it saw no accounts) and is not finished. A client key is optional:
+    // a keyless proxy with accounts shows its requests.
+    let (setup_key, started) = {
+        let mut st = session.state();
+        if snap.error.is_none() && snap.list.is_empty() {
+            st.setup_started = true;
+        }
+        (st.setup_key_hash.clone(), st.setup_started)
     };
-    let tested = setup_key.is_some_and(|h| keys.iter().any(|k| data::digest_hex(k) == h));
-    let first_run = snap.error.is_none() && (snap.list.is_empty() || keys.is_empty() || (verified && tested));
+    let current_key = keys.first().cloned().unwrap_or_default();
+    let tested = setup_key.is_some_and(|h| data::digest_hex(&current_key) == h);
+    let first_run = snap.error.is_none() && (snap.list.is_empty() || started);
     let open_id = opened
         .and_then(|n| watch.requests.iter().find(|r| r.n == n))
         .map(|r| r.id.clone());
     let live = requests_live(&ctx, &watch, &log, &snap, &issues, &filters, first_run, tested, now);
     let live = with_request_log(&ctx, &state, live, open_id.as_deref()).await;
-    if verified {
-        session.state().setup_verified = false;
-    }
     drop(log);
     drop(watch);
     let badge = issue_badge(&issues);
     respond(&ctx, "Activity", Nav::Activity, badge, live, |live| {
         html! {
             div.page.fill {
-                (toolbar(&ctx, &filters, &snap.list))
+                (toolbar(&ctx, &filters, &snap.list, first_run))
                 (live)
             }
         }
     })
 }
 
-fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value]) -> Html {
+fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value], first_run: bool) -> Html {
     html! {
         div.toolbar {
             h1.sr { "Activity" }
             (source_tabs(ctx, false))
+            @if !first_run {
             form.filters-form method="get" action={ (ctx.root) "activity" } data-autosubmit {
                 label.search {
                     span.sr { "Search requests" }
                     input type="search" name="q" value=(f.q) placeholder="Search model, account, status or ID";
                 }
                 details.filters-box {
-                    summary.btn { "Filters" @if f.failed || !f.account.is_empty() { span.dot.live aria-hidden="true" {} span.sr { " (on)" } } }
+                    summary.btn { "Filters" @if f.failed || !f.account.is_empty() || f.span != 15 { span.dot.live aria-hidden="true" {} span.sr { " (on)" } } }
                     div.filters {
                         label.inline-field { span { "Window" }
                             select name="span" {
@@ -633,7 +668,8 @@ fn toolbar(ctx: &Ctx, f: &Filters, accounts: &[Value]) -> Html {
                 }
                 a.btn.quiet href=(f.link(&ctx.to("activity"), &[])) data-refresh-link { "Refresh" }
                 @let charts = Filters { full: !f.full, q: f.q.clone(), account: f.account.clone(), failed: f.failed, span: f.span };
-                a.btn.quiet href=(charts.link(&ctx.to("activity"), &[])) aria-pressed=(if f.full { "true" } else { "false" }) { "Trends and timeline" }
+                a.btn.quiet href=(charts.link(&ctx.to("activity"), &[])) { (if f.full { "Hide trends and timeline" } else { "Show trends and timeline" }) }
+            }
             }
         }
     }
@@ -721,6 +757,7 @@ fn requests_live(
                             (issue_list(ctx, issues, accounts, now))
                             section.live-sum aria-label={ "Live requests, last " (window) } {
                                 dl.figures-inline {
+                                    div.window { dt.sr { "Window" } dd { strong { "Last " (window) } } }
                                     div { dt.small.muted { "Requests" } dd { strong { (num(total.requests)) } } dd.small class=(if total.failed > 0 { "code-status bad" } else { "muted" }) { (num(total.failed)) " failed" } dd.small.muted { (rate_text(total.requests, watched)) } }
                                     div { dt.small.muted { "Input" } dd { strong { (if total.reported > 0 { compact(total.input) } else { "—".into() }) } } dd.small.muted { (if total.reported > 0 { format!("{} from cache", percent(total.cached, total.input)) } else { "no reported usage".into() }) } }
                                     div { dt.small.muted { "Output" } dd { strong { (if total.reported > 0 { compact(total.output) } else { "—".into() }) } } }
@@ -743,7 +780,7 @@ fn requests_live(
                     }
                     div.status-line {
                         span role="status" {
-                            @if first_run { (if accounts.is_empty() { "No accounts yet, so nothing is sent through the proxy." } else { "Finish setup to verify your tool can reach the proxy." }) }
+                            @if first_run { (if accounts.is_empty() { "No accounts, so nothing is sent through the proxy." } else { "Finish setup to verify your tool can reach the proxy." }) }
                             @else if !watch.on { (if watch.since > 0 { format!("Stopped watching at {}. Requests finishing now are not captured.", time(if watch.stopped_at > 0 { watch.stopped_at } else { now }, false)) } else { "Not watching.".into() }) }
                             @else if held { "Holding the list still while a request is open." }
                             @else if watch.resumed_at > 0 { "Watching again since " (time(watch.resumed_at, false)) "; first started at " (time(watch.since + HOUR, false)) "." }
@@ -801,8 +838,13 @@ fn rate_text(count: i64, watched: i64) -> String {
             "nothing watched in this window".into()
         };
     }
+    if count == 0 {
+        return "none in this window".into();
+    }
     let r = count as f64 / (watched as f64 / 60_000.0);
-    if r < 10.0 {
+    if r < 0.1 {
+        "under 0.1 a minute".into()
+    } else if r < 10.0 {
         format!("{r:.1} a minute")
     } else {
         format!("{} a minute", r.round())
@@ -903,7 +945,7 @@ fn charts_section(
     }
     let mut extra: BTreeMap<String, charts::Lane> = BTreeMap::new();
     for r in shown {
-        let href = f.link(&ctx.to("activity"), &[("open", &r.n.to_string())]);
+        let href = format!("{}#detail", f.link(&ctx.to("activity"), &[("open", &r.n.to_string())]));
         let title = format!(
             "{}, {} {}, {}",
             time(r.ended(), true),
@@ -993,8 +1035,8 @@ fn request_table(
                             Row::Gap(a, b2, retained) => tr.gap-row { td colspan="9" { (dot("warn")) " " (if *retained { "Discarded locally" } else { "Not captured" }) ": requests between " (time(*a, true)) " and " (time(*b2, true)) "." } },
                             Row::Request(r) => {
                                 @let name = name_of(accounts, &r.auth);
-                                tr class={ (if r.failed { "failed" } else { "" }) (if selected == Some(r.n) { " sel" } else { "" }) } {
-                                    td { a.cellbtn href=(f.link(&ctx.to("activity"), &[("open", &r.n.to_string())])) aria-label={ (time(r.ended(), true)) ", " (if r.failed { "failed " } else { "" }) (r.status) ", " (r.model) ": open this request" } { (time(r.ended(), true)) } }
+                                tr #{ "row-" (r.n) } class={ (if r.failed { "failed" } else { "" }) (if selected == Some(r.n) { " sel" } else { "" }) } {
+                                    td { a.cellbtn href={ (f.link(&ctx.to("activity"), &[("open", &r.n.to_string())])) "#detail" } aria-label={ (time(r.ended(), true)) ", " (if r.failed { "failed " } else { "" }) (r.status) ", " (r.model) ": open this request" } { (time(r.ended(), true)) } }
                                     td { span class={ "code-status" (if r.failed { " bad" } else { "" }) } { (if r.status > 0 { r.status.to_string() } else { "Failed".into() }) } }
                                     td { span.mono.model { (r.model) } div.acct-under.small.muted { (name) " · " (model::label(&r.provider)) } }
                                     td.c-acct { (name) " " span.faint { (model::label(&r.provider)) } }
@@ -1013,12 +1055,14 @@ fn request_table(
     }
 }
 
-fn detail_panel(close: &str, label: &str, head: Html, body: Html) -> Html {
+/// A detail beside its list (or over it, below 1100 px). Links open it at `#detail`, so
+/// focus lands in it; Close returns to the row that opened it.
+pub(crate) fn detail_panel(close: &str, label: &str, head: Html, body: Html) -> Html {
     html! {
-        aside.panel aria-label=(label) {
+        aside.panel #detail tabindex="-1" aria-label=(label) {
             header {
                 div.grow { (head) }
-                a.btn.small.quiet.close href=(close) { "Close" }
+                a.btn.small.quiet.close href=(close) data-close { "Close" }
             }
             div.body { (body) }
         }
@@ -1036,7 +1080,7 @@ fn log_body(l: &LogLine) -> Html {
 }
 
 fn request_detail(ctx: &Ctx, r: &Req, accounts: &[Value], log: &LogBuffer, f: &Filters) -> Html {
-    let close = f.link(&ctx.to("activity"), &[]);
+    let close = format!("{}#row-{}", f.link(&ctx.to("activity"), &[]), r.n);
     let related: Vec<&LogLine> = log
         .lines
         .iter()
@@ -1074,10 +1118,12 @@ fn request_detail(ctx: &Ctx, r: &Req, accounts: &[Value], log: &LogBuffer, f: &F
                 p.small.muted { "Took " (duration(r.latency)) @if r.ttft > 0 { ", first token after " (duration(r.ttft)) } ". The server reported no stage timings for this request." }
             } @else {
                 ol.stages {
-                    @for (label, ms) in r.stages.iter().cloned().chain(std::iter::once(("Finished".to_owned(), r.latency))) {
+                    // A request never finishes before the stages the server timed in it.
+                    @let finished = r.stages.iter().map(|s| s.1).max().unwrap_or(0).max(r.latency);
+                    @for (label, ms) in r.stages.iter().cloned().chain(std::iter::once(("Finished".to_owned(), finished))) {
                         li {
                             span { (label) }
-                            svg.track viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true" { rect x="0" y="0" height="4" width=(format!("{:.1}", (ms as f64 / r.latency.max(1) as f64 * 100.0).clamp(0.0, 100.0))) {} }
+                            svg.track viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true" { rect x="0" y="0" height="4" width=(format!("{:.1}", (ms as f64 / finished.max(1) as f64 * 100.0).clamp(0.0, 100.0))) {} }
                             span.num { (duration(ms)) }
                         }
                     }
@@ -1105,7 +1151,7 @@ fn request_detail(ctx: &Ctx, r: &Req, accounts: &[Value], log: &LogBuffer, f: &F
             } @else {
                 div.loglines.card {
                     @for l in &related {
-                        a class={ "logline " (l.level) } href={ (ctx.root) "activity/server?open=" (l.n) } { span.t { (log_time(l)) } span.lvl { (l.level) } (log_body(l)) }
+                        a class={ "logline " (l.level) } href={ (ctx.root) "activity/server?open=" (l.n) "#detail" } { span.t { (log_time(l)) } span.lvl { (l.level) } (log_body(l)) }
                     }
                 }
             }
@@ -1314,7 +1360,14 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
         .unwrap_or(false);
     let held = open.is_some() || files;
     let detail = match (open, &error_files) {
-        (Some(l), _) => Some(line_detail(&ctx, l, &log, &watch, &snap.list, &link(&[]))),
+        (Some(l), _) => Some(line_detail(
+            &ctx,
+            l,
+            &log,
+            &watch,
+            &snap.list,
+            &format!("{}#line-{}", link(&[]), l.n),
+        )),
         (None, Some(list)) => Some(files_detail(&ctx, list, request_log, &link(&[]))),
         _ => None,
     };
@@ -1347,7 +1400,7 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                                 @if i > 0 && !l.timestamp.is_empty() && !shown[i - 1].timestamp.is_empty() && l.timestamp.get(..10) != shown[i - 1].timestamp.get(..10) {
                                     div.logday { (l.timestamp.get(..10).unwrap_or_default()) }
                                 }
-                                a class={ "logline " (l.level) (if open.is_some_and(|o| o.n == l.n) { " sel" } else { "" }) } href=(link(&[("open", &l.n.to_string())])) {
+                                a #{ "line-" (l.n) } class={ "logline " (l.level) (if open.is_some_and(|o| o.n == l.n) { " sel" } else { "" }) } href={ (link(&[("open", &l.n.to_string())])) "#detail" } {
                                     span.t { (log_time(l)) } span.lvl { (l.level) } (log_body(l))
                                 }
                             }
@@ -1386,7 +1439,8 @@ pub(crate) async fn log_page(State(state): State<Arc<Management>>, req: Request)
                     }
                     div.end {
                         button.btn type="button" data-pause aria-pressed="false" hidden { span.dot.live.pulse {} span { "Live" } }
-                        a.btn href=(link(&[("files", "1")])) aria-pressed=(if files { "true" } else { "false" }) { "Log files" }
+                        @if files { a.btn href=(link(&[])) aria-current="true" { "Hide log files" } }
+                        @else { a.btn href={ (link(&[("files", "1")])) "#detail" } { "Log files" } }
                     }
                 }
                 (live)
@@ -1424,10 +1478,10 @@ fn line_detail(ctx: &Ctx, l: &LogLine, log: &LogBuffer, watch: &Watch, accounts:
                 h3 { "Same request " span.mono.faint { (l.id) } }
                 @if let Some(r) = seen {
                     p.small { "Recorded: " span.mono { (r.model) } " on " (name_of(accounts, &r.auth)) @if r.usage_reported { ", " (num(r.input + r.output)) " tokens" } ". "
-                        a href={ (ctx.root) "activity?span=60&open=" (r.n) } { "Model, timing and tokens" } }
+                        a href={ (ctx.root) "activity?span=60&open=" (r.n) "#detail" } { "Model, timing and tokens" } }
                 }
                 @if !related.is_empty() {
-                    div.loglines.card { @for x in &related { a class={ "logline " (x.level) } href={ (ctx.root) "activity/server?open=" (x.n) } { span.t { (log_time(x)) } span.lvl { (x.level) } (log_body(x)) } } }
+                    div.loglines.card { @for x in &related { a class={ "logline " (x.level) } href={ (ctx.root) "activity/server?open=" (x.n) "#detail" } { span.t { (log_time(x)) } span.lvl { (x.level) } (log_body(x)) } } }
                 } @else if seen.is_none() { p.small.muted { "No other loaded line has this request ID." } }
             }
             @if !l.own { (request_log_section(ctx, &l.id, &format!("{}?open={}&log=1", ctx.to("activity/server"), l.n))) }
@@ -1468,40 +1522,52 @@ fn files_detail(ctx: &Ctx, list: &Result<Vec<Value>, String>, request_log: bool,
 }
 
 /// First run: what to do before the proxy can serve anything. Each step is done when the
-/// server says so.
+/// server says so; the client key is optional (without one the proxy is keyless and
+/// serves only this machine).
 fn setup(ctx: &Ctx, snap: &data::Accounts, tested: bool) -> Html {
     let keys = data::client_keys(&snap.config);
     let verified = ctx.session().state().setup_verified;
+    let has_accounts = !snap.list.is_empty();
     let steps = [
         (
-            !snap.list.is_empty(),
+            has_accounts,
             "Add an account",
             "Sign in to a Claude, Codex, xAI or Meta subscription, or add a provider API key.",
             Some(("add-account", "Add an account")),
         ),
         (
             !keys.is_empty(),
-            "Create a client key",
-            "Tools prove themselves to this proxy with a client key. It is separate from your management key.",
+            "Create a client key (optional)",
+            "Tools prove themselves to this proxy with a client key, separate from your management key. Without one the proxy serves only tools on this machine.",
             Some(("tools", "Create a client key")),
         ),
         (
             tested,
             "Send a test request",
-            "Asks this proxy for its model list with your client key, as a tool would. It uses none of your plan's limits.",
+            "Asks this proxy for its model list, as a tool would. It uses none of your plan's limits.",
             None,
         ),
     ];
-    let left = steps.iter().filter(|s| !s.0).count();
+    let required = [0usize, 2];
+    let left = required.iter().filter(|i| !steps[**i].0).count();
     let next = steps.iter().position(|s| !s.0);
+    let finish = |label: &str, class: &str| {
+        html! {
+            form.inline method="post" action={ (ctx.root) "activity/setup" } {
+                (csrf(ctx))
+                input type="hidden" name="action" value="done";
+                button type="submit" class=(class) { (label) }
+            }
+        }
+    };
     html! {
         section.setup {
             @if verified && tested {
                 h2.row { (dot("ok")) "Setup verified" }
-                p { "The proxy answered your client key with its model list. Your tools can use it now; their requests appear here as they finish." }
-                div { a.btn.primary href={ (ctx.root) "activity" } { "Show live requests" } }
+                p { "The proxy answered with its model list. Your tools can use it now; their requests appear here as they finish." }
+                div { (finish("Show live requests", "btn primary")) }
             } @else {
-                h2 { "Set up the proxy " span.muted.small { (3 - left) " of 3 done" } }
+                h2 { "Set up the proxy " span.muted.small { (2 - left) " of 2 required steps done" } }
                 p.small.muted { "Complete these steps to connect a tool and verify that it can reach the proxy." }
                 ol {
                     @for (i, (done, title, text, href)) in steps.iter().enumerate() {
@@ -1509,13 +1575,13 @@ fn setup(ctx: &Ctx, snap: &data::Accounts, tested: bool) -> Html {
                             span.mark aria-hidden="true" { (if *done { "✓".to_owned() } else { (i + 1).to_string() }) }
                             div {
                                 strong { (title) } @if *done { span.sr { ", done" } }
-                                @if !*done { p.small.muted { (text) @if i == 2 && (keys.is_empty() || snap.list.is_empty()) { " Available once steps 1 and 2 are done." } } }
+                                @if !*done { p.small.muted { (text) @if i == 2 && !has_accounts { " Available once an account is added." } } }
                             }
                             @if !*done {
                                 div {
                                     @if let Some((href, label)) = href {
                                         a class={ "btn small" (if Some(i) == next { " primary" } else { "" }) } href={ (ctx.root) (href) } { (label) }
-                                    } @else if !keys.is_empty() && !snap.list.is_empty() {
+                                    } @else if has_accounts {
                                         form.inline method="post" action={ (ctx.root) "activity/setup" } {
                                             (csrf(ctx))
                                             button type="submit" class={ "btn small" (if Some(i) == next { " primary" } else { "" }) } { "Send test request" }
@@ -1526,6 +1592,7 @@ fn setup(ctx: &Ctx, snap: &data::Accounts, tested: bool) -> Html {
                         }
                     }
                 }
+                @if has_accounts { p.small { (finish("Skip setup and show live requests", "link")) } }
             }
         }
     }

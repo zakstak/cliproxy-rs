@@ -48,12 +48,18 @@ pub(crate) struct Dashboard {
 }
 
 impl Dashboard {
-    /// A published config may carry another management key: sessions issued under the
-    /// old one end.
-    pub(crate) fn config_published(&self, cfg: &crate::config::Config) {
-        self.sessions
-            .key_is(session::key_fingerprint(&cfg.management.secret_key));
+    /// After a config publication: drops the sessions of a key the runtime no longer
+    /// holds. Sessions are checked against the runtime's key on every request anyway
+    /// ([`session::Sessions::get`]), so a path that publishes without this (Home) is
+    /// still safe.
+    pub(crate) fn config_published(&self, rt: &crate::runtime::Runtime) {
+        self.sessions.prune(|| current_key(rt));
     }
+}
+
+/// The fingerprint of the management key the runtime holds now.
+pub(crate) fn current_key(rt: &crate::runtime::Runtime) -> [u8; 32] {
+    session::key_fingerprint(&rt.config().management.secret_key)
 }
 
 /// The dashboard's routes, for the management router.
@@ -64,6 +70,7 @@ pub(crate) fn router() -> Router<Arc<Management>> {
         .route("/dashboard/sign-in", get(auth::sign_in_page).post(auth::sign_in))
         .route("/dashboard/sign-out", get(auth::sign_out_page).post(auth::sign_out))
         .route("/dashboard/theme", post(auth::theme))
+        .route("/dashboard/ping", get(auth::ping))
         .route("/dashboard/static/{file}", get(asset))
         .route("/dashboard/activity", get(activity::requests_page))
         .route("/dashboard/activity/server", get(activity::log_page))
@@ -87,6 +94,7 @@ pub(crate) fn router() -> Router<Arc<Management>> {
         .route("/dashboard/add-account/{login}/{action}", post(accounts::login_act))
         .route("/dashboard/tools", get(tools::page))
         .route("/dashboard/tools/keys", post(tools::keys))
+        .route("/dashboard/tools/address", post(tools::address))
         .route("/dashboard/settings", get(settings::page))
         .route("/dashboard/settings/config.yaml", get(settings::download_yaml))
         .route("/dashboard/settings/{section}", get(settings::page))
@@ -213,7 +221,8 @@ const TABS: [(Nav, &str, &str, &str, &str); 4] = [
     ),
     (Nav::Tools, "tools", "Use with tools", "Tools", "M5 8l4 4-4 4M12 16h7"),
 ];
-const SETTINGS_ICON: &str = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19 12h2M3 12h2M12 3v2M12 19v2M17 7l1.5-1.5M5.5 18.5 7 17M17 17l1.5 1.5M5.5 5.5 7 7";
+/// Sliders: three tracks with a knob each.
+const SETTINGS_ICON: &str = "M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4";
 
 pub(crate) fn icon(path: &str) -> Html {
     html! { svg.icon viewBox="0 0 24 24" aria-hidden="true" { path d=(path) {} } }
@@ -242,7 +251,7 @@ pub(crate) fn document(ctx: &Ctx, title: &str, nav: Nav, issues: Option<(usize, 
                 link rel="stylesheet" href={ (root) "static/dashboard.css" };
                 script src={ (root) "static/dashboard.js" } defer {}
             }
-            body {
+            body data-ping=[ctx.session.as_ref().map(|_| format!("{}ping", ctx.root))] {
                 @if let Some(session) = &ctx.session {
                     a.skip href="#main" { "Skip to content" }
                     div.shell {
@@ -264,7 +273,7 @@ pub(crate) fn document(ctx: &Ctx, title: &str, nav: Nav, issues: Option<(usize, 
                                 }
                             }
                             a.btn.quiet.small href={ (root) "settings" } aria-current=[(nav == Nav::Settings).then_some("page")] {
-                                (icon(SETTINGS_ICON)) span.label { "Settings" }
+                                (icon(SETTINGS_ICON)) span.label.sr-narrow { "Settings" }
                                 @if unsaved > 0 {
                                     span.dot.warn aria-hidden="true" {}
                                     span.sr { ", " (fmt::plural_s(unsaved as i64, "unsaved draft")) }
@@ -283,7 +292,7 @@ pub(crate) fn document(ctx: &Ctx, title: &str, nav: Nav, issues: Option<(usize, 
                 @if let Some(f) = flash {
                     div class={ "toast" (if f.bad { " bad" } else { "" }) } role=(if f.bad { "alert" } else { "status" }) data-toast=(if f.bad { "stay" } else { "fade" }) {
                         span.toast-message { (f.text) }
-                        @if f.bad { div.toast-actions { button type="button" data-dismiss { "Dismiss" } } }
+                        @if f.bad { div.toast-actions { button type="button" data-dismiss hidden { "Dismiss" } } }
                     }
                 }
             }
@@ -354,6 +363,33 @@ pub(crate) fn action_button(ctx: &Ctx, action: &str, label: Html, class: &str, f
             button type="submit" class={ "btn " (class) } { (label) }
         }
     }
+}
+
+/// This server's origin as the browser reached it: the `Host` (or HTTP/2 authority), or
+/// the first `X-Forwarded-Host` when the peer is a trusted proxy; `https` when
+/// [`secure`]. A forwarding header from any other peer is ignored.
+pub(crate) fn served_origin(state: &Management, req: &Request) -> String {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let forwarded = state
+        .is_trusted_proxy(peer)
+        .then(|| {
+            header_str(req.headers(), "x-forwarded-host")
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+        })
+        .filter(|h| !h.is_empty());
+    let host = forwarded
+        .or_else(|| Some(header_str(req.headers(), "host")).filter(|h| !h.is_empty()))
+        .map(str::to_owned)
+        .or_else(|| req.uri().authority().map(|a| a.to_string()))
+        .filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b)))
+        .unwrap_or_else(|| "127.0.0.1:8317".into());
+    format!("{}://{host}", if secure(state, req) { "https" } else { "http" })
 }
 
 /// Whether the browser reached this server over HTTPS: TLS on this listener, or a

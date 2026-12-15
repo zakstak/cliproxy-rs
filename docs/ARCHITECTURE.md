@@ -86,19 +86,22 @@ management router, so it shares its listener, body limits and CORS policy (none)
 
 | Path | Screen or action |
 | --- | --- |
-| `/dashboard/`, `/dashboard/sign-in`, `/dashboard/sign-out`, `/dashboard/theme` | Sign-in, sign-out, appearance |
+| `/dashboard/`, `/dashboard/sign-in`, `/dashboard/sign-out`, `/dashboard/theme`, `/dashboard/ping` | Sign-in (with a validated return path), sign-out, appearance, keeping a session alive during a long edit |
 | `/dashboard/activity`, `/dashboard/activity/server` | Live requests and request detail; the server log and log files |
 | `/dashboard/usage` | History totals per hour or day, and the twenty ten-minute buckets per account |
 | `/dashboard/accounts`, `/dashboard/accounts/{key}` | Accounts, limits, routing fields, batch actions |
 | `/dashboard/add-account`, `/dashboard/add-account/{login}` | Sign-in flows, API keys and uploads |
-| `/dashboard/tools` | Client keys and tool configuration |
+| `/dashboard/tools`, `/dashboard/tools/keys`, `/dashboard/tools/address` | Client keys and tool configuration; the shown address changes only through its form |
 | `/dashboard/settings`, `/dashboard/settings/{section}` | General, provider keys, models, payload rules, config drafts, system |
 | `/dashboard/static/{file}` | `dashboard.css`, `dashboard.js`, `legacy.js`, the font, its licence and the favicon |
 | `/management.html` | Forwards the former panel's address and hash routes to `dashboard/` |
 
 - `session.rs` and `auth.rs`: sign-in through `Management::authenticate_key`, the
-  in-memory sessions (random 256-bit ids, idle and absolute expiry, revoked when the
-  management key changes), per-session CSRF tokens and the same-origin check.
+  in-memory sessions (random 256-bit ids, idle and absolute expiry), per-session CSRF
+  tokens and the same-origin check. Each session carries the fingerprint of the key
+  that signed it in and is checked against the runtime's current key on every request,
+  so every config publication path (management writes, the watcher, Home, startup)
+  revokes it without the dashboard keeping key state of its own.
 - `data.rs`: every read and write runs the Management API's own handler in process
   (`axum::handler::Handler::call`), so both front ends share their rules. Config writes
   are compare-and-swap: a digest of the value shown, a reread, then `If-Match`.

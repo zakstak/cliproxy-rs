@@ -19,13 +19,14 @@ pub(crate) fn bars(steps: &[Step], summary: &str) -> Html {
         .max()
         .unwrap_or(0);
     let top = super::fmt::nice_max(max) as f64;
+    let empty = max == 0 && steps.iter().all(|s| s.value.is_some());
     let n = steps.len().max(1) as f64;
     let w = 100.0 / n;
     html! {
         figure.chart {
             svg.bars viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label=(summary) {
                 line.axis x1="0" y1="40" x2="100" y2="40" {}
-                @for (i, s) in steps.iter().enumerate() {
+                @for (i, s) in steps.iter().enumerate().filter(|_| !empty) {
                     @let x = i as f64 * w + w * 0.12;
                     @let bw = w * 0.76;
                     @match s.value {
@@ -43,9 +44,10 @@ pub(crate) fn bars(steps: &[Step], summary: &str) -> Html {
                     }
                 }
             }
+            @if empty { p.chart-empty.small.muted { "No requests in this period" } }
             figcaption.chart-axis.small.muted {
                 span { (steps.first().map(|s| s.label.as_str()).unwrap_or_default()) }
-                span { "max " (super::fmt::num(top as i64)) }
+                @if !empty { span { "peak " (super::fmt::num(max)) } }
                 span { (steps.last().map(|s| s.label.as_str()).unwrap_or_default()) }
             }
         }

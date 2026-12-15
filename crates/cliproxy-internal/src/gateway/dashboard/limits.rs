@@ -51,6 +51,52 @@ impl Checks {
     }
 }
 
+/// A check waiting for its turn or running. Dropping it, also when the request that
+/// started the check goes away mid-way, clears the account's pending state, so an
+/// abandoned check never leaves it stuck at "Checking…".
+pub(crate) struct Pending<'a> {
+    checks: &'a Checks,
+    key: String,
+}
+
+impl Pending<'_> {
+    fn running(&self) {
+        lock(&self.checks.pending).insert(self.key.clone(), "Checking…");
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        lock(&self.checks.pending).remove(&self.key);
+    }
+}
+
+impl Checks {
+    /// Queues a check of `key`, or says why it is not due. Deciding and queueing hold one
+    /// lock, so two requests cannot both pass.
+    pub(crate) fn queue_check(&self, key: &str) -> Result<Pending<'_>, String> {
+        let mut pending = lock(&self.pending);
+        let wait = if pending.contains_key(key) {
+            WAIT
+        } else {
+            lock(&self.tried)
+                .get(key)
+                .map_or(Duration::ZERO, |t| WAIT.saturating_sub(t.elapsed()))
+        };
+        if !wait.is_zero() {
+            return Err(format!(
+                "One check per account every 2 minutes; check again in {}.",
+                super::fmt::span(wait.as_millis() as i64)
+            ));
+        }
+        pending.insert(key.to_owned(), "Queued");
+        Ok(Pending {
+            checks: self,
+            key: key.to_owned(),
+        })
+    }
+}
+
 fn usage_url(state: &Management, provider: &str) -> Option<String> {
     // Tests point every provider endpoint at one local fake (`Options::login_base`).
     let (base, path) = match provider {
@@ -69,29 +115,12 @@ pub(crate) async fn check(state: &Arc<Management>, account: &Value) -> Result<()
     if !model::can_check(account) {
         return Err("This account has no usage the proxy can read.".into());
     }
-    {
-        // Deciding and queueing under one lock: two requests cannot both pass.
-        let mut pending = lock(&checks.pending);
-        let wait = if pending.contains_key(&key) {
-            WAIT
-        } else {
-            lock(&checks.tried)
-                .get(&key)
-                .map_or(Duration::ZERO, |t| WAIT.saturating_sub(t.elapsed()))
-        };
-        if !wait.is_zero() {
-            return Err(format!(
-                "One check per account every 2 minutes; check again in {}.",
-                super::fmt::span(wait.as_millis() as i64)
-            ));
-        }
-        pending.insert(key.clone(), "Queued");
-    }
+    let pending = checks.queue_check(&key)?;
     let _turn = checks.queue.lock().await;
     lock(&checks.tried).insert(key.clone(), Instant::now());
-    lock(&checks.pending).insert(key.clone(), "Checking…");
+    pending.running();
     let reading = read(state, account).await;
-    lock(&checks.pending).remove(&key);
+    drop(pending);
     let mut readings = lock(&checks.readings);
     let entry = readings.entry(key).or_default();
     match reading {
@@ -167,4 +196,40 @@ async fn read(state: &Arc<Management>, a: &Value) -> Result<Vec<model::Window>, 
         None => Value::Null,
     };
     Ok(model::quota_windows(&p, &payload, super::fmt::now_ms()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A check abandoned while queued or running (the browser left, the request was
+    /// dropped) clears its pending state; one that ran still counts towards the wait.
+    #[tokio::test]
+    async fn an_abandoned_check_does_not_stay_pending() {
+        let checks = Checks::default();
+        let held = checks.queue.lock().await;
+        let queued = async {
+            let pending = checks.queue_check("a").unwrap();
+            let _turn = checks.queue.lock().await;
+            pending.running();
+        };
+        tokio::select! {
+            () = queued => unreachable!("the queue is held"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(checks.pending("a"), None, "the dropped future cleared it");
+        assert!(checks.wait("a").is_zero(), "nothing ran, so nothing to wait for");
+        drop(held);
+        let pending = checks.queue_check("a").unwrap();
+        lock(&checks.tried).insert("a".into(), Instant::now());
+        pending.running();
+        assert_eq!(checks.pending("a"), Some("Checking…"));
+        assert!(checks.queue_check("a").is_err(), "one at a time");
+        drop(pending);
+        assert_eq!(checks.pending("a"), None);
+        assert!(
+            !checks.wait("a").is_zero(),
+            "the check ran: two minutes before the next"
+        );
+    }
 }

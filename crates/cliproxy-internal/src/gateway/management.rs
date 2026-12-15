@@ -153,6 +153,11 @@ impl Management {
         Ok(cfg)
     }
 
+    /// Whether `peer` is one of `server.trusted-proxies`, whose forwarding headers count.
+    pub(crate) fn is_trusted_proxy(&self, peer: Option<std::net::SocketAddr>) -> bool {
+        self.access.trusted_peer(peer)
+    }
+
     /// Whether the request reached a trusted proxy over HTTPS: the peer is one of
     /// `server.trusted-proxies` and its `X-Forwarded-Proto` says `https`.
     pub(crate) fn forwarded_https(&self, peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> bool {
@@ -210,7 +215,6 @@ impl Management {
             log_zone,
             dashboard: crate::gateway::dashboard::Dashboard::default(),
         });
-        state.dashboard.config_published(&cfg);
         oauth::install_callback_sink(&state);
         access::start_purge(&state);
         state
@@ -302,7 +306,6 @@ impl Management {
         }
         all.extend(credentials::from_config(&cfg));
         self.access.config_published(&cfg);
-        self.dashboard.config_published(&cfg);
         crate::gateway::logging::configure(&cfg);
         self.rt.usage_queue().configure(self.access.available(), &cfg);
         // Retention applies live; another backend or path needs a restart.
@@ -314,6 +317,7 @@ impl Management {
         }
         let policy = policy(&cfg);
         self.rt.publish_config_and_policy(cfg, policy);
+        self.dashboard.config_published(&self.rt);
         let rejected = self.rt.store().reconcile_scanned(all, &read, &unsettled);
         // A synthesizer claimed the file but its credential was rejected as stale, so the
         // fallback stays live: keep tracking it, or the next reload would drop it.

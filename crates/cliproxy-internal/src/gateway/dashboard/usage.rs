@@ -162,8 +162,8 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                 p.muted.small.scope { (name) ", per " (step) ", from the server's history. It survives restarts and is kept for as long as the server's retention allows." }
                 div.figures {
                     div.figure { span.k { "Requests" } span.v { (compact(total.requests)) } }
-                    div.figure { span.k { "Failed" } span.v { (compact(total.failed)) } span.k { (percent(total.failed, total.requests)) " of requests" } }
-                    div.figure { span.k { "Input tokens" } span.v { (compact(total.input)) } span.k { (percent(total.cache_read, total.input)) " read from cache" } }
+                    div.figure { span.k { "Failed" } span.v { (compact(total.failed)) } span.k { (if total.requests > 0 { format!("{} of requests", percent(total.failed, total.requests)) } else { "no requests".to_owned() }) } }
+                    div.figure { span.k { "Input tokens" } span.v { (compact(total.input)) } span.k { (if total.input > 0 { format!("{} read from cache", percent(total.cache_read, total.input)) } else { "no input tokens".to_owned() }) } }
                     div.figure { span.k { "Output tokens" } span.v { (compact(total.output)) } }
                 }
                 section.section {
@@ -181,9 +181,10 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                     }
                     @if rows.is_empty() { p.empty.muted { "No requests in this period." } } @else {
                         div.card.table-wrap { table {
+                            caption.sr { (name) ", by " (group) ", most requests first" }
                             thead { tr {
-                                th { (match group { "provider" => "Provider", "model" => "Model", _ => "Account" }) }
-                                th.num { "Requests" } th.num { "Failed" } th.num.c-mid { "Input" } th.num.c-wide { "Cache read" } th.num.c-mid { "Output" }
+                                th scope="col" { (match group { "provider" => "Provider", "model" => "Model", _ => "Account" }) }
+                                th.num scope="col" { "Requests" } th.num scope="col" { "Failed" } th.num.c-mid scope="col" { "Input" } th.num.c-wide scope="col" { "Cache read" } th.num.c-mid scope="col" { "Output" }
                             } }
                             tbody { @for (key, t) in &rows {
                                 tr {
@@ -214,37 +215,30 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     };
     let recent = recent_section(&ctx, &snap.list, &scope);
     let live = html! { div #live .live { (history) (recent) } };
-    let issues = model::issues(&snap.list, &state.dashboard.limits.readings(), &[], None, "", now);
-    respond(
-        &ctx,
-        "Usage",
-        Nav::Usage,
-        super::activity::issue_badge(&issues),
-        live,
-        |live| {
-            html! {
-                div.page {
-                    div.head {
-                        h1 { "Usage" }
-                        form.row method="get" action={ (ctx.root) "usage" } data-autosubmit {
-                            label { span.sr { "Period" }
-                                select name="period" { @for (id, label) in [("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days")] { option value=(id) selected[period == id] { (label) } } }
-                            }
-                            label.min-w-0 { span.sr { "Accounts to count" }
-                                select name="account" {
-                                    option value="" { "All accounts" }
-                                    @for a in &snap.list { @let k = s(a, "auth_index"); option value=(k) selected[k == scope] { (model::label(&model::provider(a))) ": " (model::account_name(a)) } }
-                                }
-                            }
-                            @if group != "account" { input type="hidden" name="group" value=(group); }
-                            button.btn type="submit" data-js-hide { "Apply" }
+    let badge = super::activity::badge(&ctx).await;
+    respond(&ctx, "Usage", Nav::Usage, badge, live, |live| {
+        html! {
+            div.page {
+                div.head {
+                    h1 { "Usage" }
+                    form.row method="get" action={ (ctx.root) "usage" } data-autosubmit {
+                        label { span.sr { "Period" }
+                            select name="period" { @for (id, label) in [("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days")] { option value=(id) selected[period == id] { (label) } } }
                         }
+                        label.min-w-0 { span.sr { "Accounts to count" }
+                            select name="account" {
+                                option value="" { "All accounts" }
+                                @for a in &snap.list { @let k = s(a, "auth_index"); option value=(k) selected[k == scope] { (model::label(&model::provider(a))) ": " (model::account_name(a)) } }
+                            }
+                        }
+                        @if group != "account" { input type="hidden" name="group" value=(group); }
+                        button.btn type="submit" data-js-hide { "Apply" }
                     }
-                    (live)
                 }
+                (live)
             }
-        },
-    )
+        }
+    })
 }
 
 use chrono::TimeZone;
@@ -259,7 +253,7 @@ fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str) -> Html {
     html! {
         section.section {
             h2 { "Last 200 minutes, per account" }
-            p.small.muted { "The server's own counters: twenty ten-minute buckets per account, oldest first. An account the server reports no buckets for is unknown, not idle." }
+            p.small.muted.section-lead { "The server's own counters: twenty ten-minute buckets per account, oldest first. An account the server reports no buckets for is unknown, not idle." }
             @if shown.is_empty() { p.empty.muted { "No accounts." } } @else {
                 ul.recent {
                     @for a in shown {

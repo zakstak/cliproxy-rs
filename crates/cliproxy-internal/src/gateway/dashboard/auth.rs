@@ -133,13 +133,99 @@ fn help(status: StatusCode, message: &str) -> String {
     } else if message.contains("remote management disabled") {
         "This server accepts the dashboard only from its own machine. Open it there, or set management.allow-remote: true in config.yaml with a strong key.".into()
     } else if message.to_lowercase().contains("banned") {
-        format!("{message}. Too many wrong keys came from this address.")
+        format!(
+            "Too many wrong keys came from this address. Try again in {}.",
+            human_wait(message.rsplit(' ').next().unwrap_or_default())
+        )
     } else if message.contains("missing management key") {
         "Enter the management key.".into()
     } else if status == StatusCode::UNAUTHORIZED {
         "That key is not right. Use the plain text you set as management.secret-key: the server replaces it in config.yaml with a hash on first start.".into()
     } else {
         message.into()
+    }
+}
+
+/// A Go duration such as `29m59s` or `1h0m0s`, rounded up to whole minutes, in words.
+fn human_wait(go: &str) -> String {
+    let (mut secs, mut n) = (0u64, 0u64);
+    for c in go.chars() {
+        match c {
+            '0'..='9' => n = n * 10 + u64::from(c as u8 - b'0'),
+            'h' => (secs, n) = (secs + n * 3600, 0),
+            'm' => (secs, n) = (secs + n * 60, 0),
+            's' => (secs, n) = (secs + n, 0),
+            _ => {}
+        }
+    }
+    let minutes = secs.div_ceil(60).max(1);
+    if minutes == 1 {
+        "1 minute".into()
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
+/// A dashboard path to return to after signing in: relative to `/dashboard/`, naming a
+/// screen, with an optional query. Anything else (absolute, protocol-relative, a
+/// scheme, `..`, an action path) is refused, so the value can only ever lead back into
+/// the dashboard.
+pub(crate) fn safe_next(raw: &str) -> Option<String> {
+    const SCREENS: [&str; 6] = ["activity", "usage", "accounts", "tools", "settings", "add-account"];
+    const ACTIONS: [(&str, &str); 8] = [
+        ("activity", "watch"),
+        ("activity", "setup"),
+        ("activity", "error-logs"),
+        ("accounts", "batch"),
+        ("accounts", "check-all"),
+        ("tools", "keys"),
+        ("tools", "address"),
+        ("settings", "config.yaml"),
+    ];
+    let (path, query) = raw.split_once('?').map_or((raw, None), |(p, q)| (p, Some(q)));
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || "-._~%".contains(c);
+    let segments: Vec<&str> = path.split('/').collect();
+    let valid = !raw.is_empty()
+        && raw.len() <= 512
+        && !raw.contains(['\\', '#', ':'])
+        && !raw.contains("..")
+        && (1..=2).contains(&segments.len())
+        && SCREENS.contains(&segments[0])
+        && segments.iter().skip(1).all(|s| !s.is_empty() && s.chars().all(ok_char))
+        && !ACTIONS
+            .iter()
+            .any(|(screen, action)| segments[0] == *screen && segments.get(1) == Some(action))
+        && query.is_none_or(|q| q.chars().all(|c| ok_char(c) || "=&+".contains(c)))
+        && !(segments[0] == "add-account" && segments.len() > 1);
+    valid.then(|| raw.to_owned())
+}
+
+/// Where a request came from, as a return path: its screen and query, with the refresh
+/// flag dropped, trimmed to the screen an action path belongs to.
+fn return_path(uri: &Uri) -> Option<String> {
+    let rest = uri.path().strip_prefix("/dashboard/")?;
+    let mut segments: Vec<&str> = rest.split('/').take(2).collect();
+    let query: Vec<(String, String)> = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .into_owned()
+        .filter(|(k, _)| k != "fragment")
+        .collect();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(query)
+        .finish();
+    loop {
+        let path = segments.join("/");
+        let candidate = if query.is_empty() {
+            path
+        } else {
+            format!("{path}?{query}")
+        };
+        if let Some(ok) = safe_next(&candidate) {
+            return Some(ok);
+        }
+        if segments.len() <= 1 {
+            return None;
+        }
+        segments.pop();
     }
 }
 
@@ -184,10 +270,6 @@ fn gates(state: &Arc<Management>, req: &Request) -> Result<(), Box<Response>> {
     if let Err((status, message)) = state.admits(&cfg, local) {
         return Err(refusal(state, req, status, &message));
     }
-    state
-        .dashboard
-        .sessions
-        .key_is(session::key_fingerprint(&cfg.management.secret_key));
     Ok(())
 }
 
@@ -212,14 +294,38 @@ pub(crate) async fn begin(state: &Arc<Management>, req: Request) -> Result<(Ctx,
     let mut ctx = bare_ctx(state, &req);
     ctx.fragment = ctx.query.get("fragment") == "1";
     let get = super::is_get(req.method());
-    let session = session::cookie(req.headers(), session::COOKIE).and_then(|id| state.dashboard.sessions.get(id));
+    let session = session_of(state, req.headers());
     let Some(session) = session else {
-        // The refresh script reloads the page on 401, which then signs in.
-        return Err(Box::new(if get && !ctx.fragment {
-            see_other(&ctx.to("sign-in"))
-        } else {
-            StatusCode::UNAUTHORIZED.into_response()
-        }));
+        let next = return_path(req.uri());
+        let to = match &next {
+            Some(next) => format!("{}?next={}", ctx.to("sign-in"), super::model::url_component(next)),
+            None => ctx.to("sign-in"),
+        };
+        // The refresh script and fetches get a bare 401 and reload; a page asks to
+        // sign in and comes back; a form says nothing was sent.
+        return Err(Box::new(
+            if ctx.fragment || req.headers().contains_key("x-dashboard-fetch") {
+                StatusCode::UNAUTHORIZED.into_response()
+            } else if get {
+                see_other(&to)
+            } else {
+                html_response(
+                    StatusCode::UNAUTHORIZED,
+                    document(
+                        &ctx,
+                        "Sign in",
+                        Nav::None,
+                        None,
+                        sign_in_form(
+                            &ctx,
+                            "",
+                            Some("Your session ended. Nothing was submitted. Sign in and try again."),
+                            next.as_deref(),
+                        ),
+                    ),
+                )
+            },
+        ));
     };
     ctx.session = Some(session.clone());
     if get {
@@ -253,8 +359,7 @@ pub(crate) async fn begin_multipart(
 ) -> Result<(Ctx, String, Bytes), Box<Response>> {
     gates(state, &req)?;
     let ctx = bare_ctx(state, &req);
-    let Some(session) = session::cookie(req.headers(), session::COOKIE).and_then(|id| state.dashboard.sessions.get(id))
-    else {
+    let Some(session) = session_of(state, req.headers()) else {
         return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
     };
     let ctx = Ctx {
@@ -304,6 +409,23 @@ fn forbidden(ctx: &Ctx, text: &str) -> Box<Response> {
     ))
 }
 
+/// The live session the request's cookie names, under the runtime's current key.
+fn session_of(state: &Management, headers: &HeaderMap) -> Option<Arc<Session>> {
+    let id = session::cookie(headers, session::COOKIE)?;
+    state.dashboard.sessions.get(id, || super::current_key(&state.rt))
+}
+
+/// `/dashboard/ping`: keeps a session alive while a long edit is typed (the script
+/// calls it while a draft form holds unsubmitted text). 204, or 401 once it ended.
+pub(crate) async fn ping(State(state): State<Arc<Management>>, req: Request) -> Response {
+    match begin(&state, req).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        // Not a page: no sign-in redirect for the script to follow.
+        Err(r) if r.status() == StatusCode::SEE_OTHER => StatusCode::UNAUTHORIZED.into_response(),
+        Err(r) => *r,
+    }
+}
+
 /// `/dashboard/`: the first screen, or sign-in.
 pub(crate) async fn home(State(state): State<Arc<Management>>, req: Request) -> Response {
     match begin(&state, req).await {
@@ -312,14 +434,18 @@ pub(crate) async fn home(State(state): State<Arc<Management>>, req: Request) -> 
     }
 }
 
-fn sign_in_form(ctx: &Ctx, error: &str) -> maud::Html {
+fn sign_in_form(ctx: &Ctx, error: &str, note: Option<&str>, next: Option<&str>) -> maud::Html {
     html! {
         main.gate {
             form.gate-box method="post" action={ (ctx.root) "sign-in" } {
                 h1 { "cliproxy" }
+                @if let Some(note) = note { (notice("warn", html! { (note) })) }
+                @if let Some(next) = next { input type="hidden" name="next" value=(next); }
+                // A hidden user name keeps password managers from guessing one.
+                input type="text" name="username" value="management" autocomplete="username" hidden;
                 label.field {
                     "Management key"
-                    input type="password" name="key" autocomplete="off" required autofocus
+                    input type="password" name="key" autocomplete="current-password" required autofocus
                         aria-invalid=[(!error.is_empty()).then_some("true")]
                         aria-describedby=[(!error.is_empty()).then_some("signin-error")];
                 }
@@ -338,12 +464,19 @@ pub(crate) async fn sign_in_page(State(state): State<Arc<Management>>, req: Requ
         return *r;
     }
     let ctx = bare_ctx(&state, &req);
-    if session::cookie(req.headers(), session::COOKIE).is_some_and(|id| state.dashboard.sessions.get(id).is_some()) {
-        return see_other("activity");
+    let next = safe_next(ctx.q("next"));
+    if session_of(&state, req.headers()).is_some() {
+        return see_other(next.as_deref().unwrap_or("activity"));
     }
     let mut response = html_response(
         StatusCode::OK,
-        document(&ctx, "Sign in", Nav::None, None, sign_in_form(&ctx, "")),
+        document(
+            &ctx,
+            "Sign in",
+            Nav::None,
+            None,
+            sign_in_form(&ctx, "", None, next.as_deref()),
+        ),
     );
     // A stale cookie from an ended session goes, under the same default scope.
     if session::cookie(req.headers(), session::COOKIE).is_some() {
@@ -375,12 +508,16 @@ pub(crate) async fn sign_in(State(state): State<Arc<Management>>, req: Request) 
     };
     let form = Form::parse(&body);
     let key = form.get("key");
+    let next = safe_next(form.get("next"));
     match state.authenticate_key_against(&ip, local, key.as_bytes()).await {
         Ok(checked) => {
-            // Bound to the key that was checked; refused if it rotated meanwhile.
+            // Bound to the key that was checked; refused if the runtime holds another.
             let authenticated = session::key_fingerprint(&checked.management.secret_key);
-            let current = session::key_fingerprint(&state.rt.config().management.secret_key);
-            let Some((id, _)) = state.dashboard.sessions.create(authenticated, current) else {
+            let created = state
+                .dashboard
+                .sessions
+                .create(authenticated, || super::current_key(&state.rt));
+            let Some((id, _)) = created else {
                 return html_response(
                     StatusCode::CONFLICT,
                     document(
@@ -391,11 +528,13 @@ pub(crate) async fn sign_in(State(state): State<Arc<Management>>, req: Request) 
                         sign_in_form(
                             &ctx,
                             "The management key changed while you signed in. Sign in with the current key.",
+                            None,
+                            next.as_deref(),
                         ),
                     ),
                 );
             };
-            let mut response = see_other("activity");
+            let mut response = see_other(next.as_deref().unwrap_or("activity"));
             response
                 .headers_mut()
                 .insert(header::SET_COOKIE, session::session_cookie(&id, secure));
@@ -408,7 +547,7 @@ pub(crate) async fn sign_in(State(state): State<Arc<Management>>, req: Request) 
                 "Sign in",
                 Nav::None,
                 None,
-                sign_in_form(&ctx, &help(status, &message)),
+                sign_in_form(&ctx, &help(status, &message), None, next.as_deref()),
             ),
         ),
     }
@@ -446,13 +585,14 @@ pub(crate) async fn sign_out_page(State(state): State<Arc<Management>>, req: Req
                 ul.bullets { @for d in &drafts { li.mono { (d) } } }
                 p.small.muted { "Nothing has been written to the server." }
                 div.row {
-                    a.btn.primary href={ (ctx.root) "settings/config" } { "Keep editing" }
+                    a.btn.primary href={ (ctx.root) "settings/config" } autofocus { "Keep editing" }
                     (super::action_button(&ctx, &ctx.to("sign-out"), html! { "Discard and sign out" }, "danger", &[("confirm", "1")]))
                 }
             }
         }
     };
-    html_response(StatusCode::OK, document(&ctx, "Sign out", Nav::None, None, main))
+    let badge = super::activity::badge(&ctx).await;
+    html_response(StatusCode::OK, document(&ctx, "Sign out", Nav::None, badge, main))
 }
 
 pub(crate) async fn sign_out(State(state): State<Arc<Management>>, req: Request) -> Response {
@@ -526,6 +666,51 @@ mod tests {
         assert_eq!(root("/dashboard/settings/keys"), "../");
         assert_eq!(root("/dashboard/add-account/x/cancel"), "../../");
         assert_eq!(root("/dashboard/"), "");
+    }
+
+    #[test]
+    fn return_paths_stay_inside_the_dashboard() {
+        for ok in [
+            "activity",
+            "activity/server?open=3",
+            "accounts/abc%20d",
+            "settings/keys?provider=xai",
+            "usage?period=7d",
+        ] {
+            assert_eq!(safe_next(ok).as_deref(), Some(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "//evil.example",
+            "/dashboard/activity",
+            "https://evil.example",
+            "javascript:alert(1)",
+            "../v8/management/config",
+            "activity/../../x",
+            "accounts/a/b",
+            "nowhere",
+            "activity/watch",
+            "tools/address",
+            "add-account/0123",
+            "activity\\evil",
+            "activity#x",
+        ] {
+            assert_eq!(safe_next(bad), None, "{bad}");
+        }
+        let path = |p: &str| return_path(&p.parse().unwrap());
+        assert_eq!(path("/dashboard/accounts/k/enable").as_deref(), Some("accounts/k"));
+        assert_eq!(
+            path("/dashboard/activity?fragment=1&span=60").as_deref(),
+            Some("activity?span=60")
+        );
+        assert_eq!(path("/dashboard/activity/watch").as_deref(), Some("activity"));
+        assert_eq!(
+            path("/dashboard/settings/config/write").as_deref(),
+            Some("settings/config")
+        );
+        assert_eq!(human_wait("29m59s"), "30 minutes");
+        assert_eq!(human_wait("1h0m0s"), "60 minutes");
+        assert_eq!(human_wait("12s"), "1 minute");
     }
 
     #[test]

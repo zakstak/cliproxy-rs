@@ -27,6 +27,8 @@
   --warn-wash: #292010;
   --live-wash: #152038;
   --warn-text: var(--warn);
+  /* Field borders: at least 3:1 against the surface around them (WCAG 1.4.11). */
+  --field-line: #66726c;
   --sans: "Host Grotesk", ui-sans-serif, system-ui, sans-serif;
   --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
   --top: 48px;
@@ -52,6 +54,7 @@
   --warn-wash: #fbf2de;
   --live-wash: #e8eefb;
   --warn-text: #7a4b00;
+  --field-line: #7d8680;
   color-scheme: light;
 }
 @media (prefers-color-scheme: light) {
@@ -72,6 +75,7 @@
     --warn-wash: #fbf2de;
     --live-wash: #e8eefb;
     --warn-text: #7a4b00;
+    --field-line: #7d8680;
     color-scheme: light;
   }
 }
@@ -316,7 +320,7 @@ select,
 textarea {
   min-height: 32px;
   padding: 4px 9px;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--field-line);
   border-radius: 6px;
   background: var(--surface);
   min-width: 0;
@@ -1334,30 +1338,10 @@ pre.code.tall {
   gap: 24px;
   align-items: start;
 }
-.tool-list {
-  display: grid;
-  gap: 2px;
-}
-.tool-list a {
-  display: flex;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 10px;
-  border-left: 2px solid transparent;
-  border-radius: 0 6px 6px 0;
-  color: var(--ink-2);
-  text-decoration: none;
-}
-.tool-list a:hover {
-  color: var(--ink);
-  background: var(--sunk);
-}
-.tool-list a[aria-current="page"] {
-  border-left-color: var(--accent);
-  color: var(--ink);
-  font-weight: 600;
-  background: var(--surface);
-}
+
+
+
+
 .steps {
   display: grid;
   gap: 22px;
@@ -1396,33 +1380,10 @@ pre.code.tall {
   align-items: start;
   gap: 28px;
 }
-.settings-nav {
-  position: sticky;
-  top: calc(var(--top) + 16px);
-  display: grid;
-  gap: 2px;
-}
-.settings-nav a {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  color: var(--ink-2);
-  text-decoration: none;
-}
-.settings-nav a:hover {
-  background: var(--sunk);
-  color: var(--ink);
-}
-.settings-nav a[aria-current="page"] {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 600;
-}
+
+
+
+
 .settings-body {
   display: grid;
   gap: 14px;
@@ -1578,7 +1539,7 @@ details[open] > summary {
   input[type="text"], input[type="search"], input[type="password"], input[type="url"], input[type="number"], select {
     min-height: 44px;
   }
-  .link, .cellbtn, .tool-list a, .settings-nav a {
+  .link, .cellbtn {
     min-height: 44px;
   }
   .logline {
@@ -1658,29 +1619,11 @@ details[open] > summary {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
   }
-  .settings-nav {
-    position: static;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .settings-nav a {
-    border-color: var(--line-2);
-  }
-  .tool-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .tool-list a, .tool-list a[aria-current="page"] {
-    border: 1px solid var(--line-2);
-    border-radius: 6px;
-  }
-  .tool-list a[aria-current="page"] {
-    background: var(--ink);
-    color: var(--paper);
-    border-color: var(--ink);
-  }
+
+
+
+
+
   .three {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1707,4 +1650,218 @@ details[open] > summary {
   .toolbar .end {
     margin-left: 0;
   }
+}
+
+/* ---- Round 2: shared patterns ---------------------------------------------------- */
+
+/* One width policy: every screen starts at the top bar's edge and stops at 1440 px. */
+.page,
+.page.narrow {
+  max-width: 1440px;
+}
+.page.fill {
+  max-width: none;
+}
+.btn,
+.seg,
+.choice {
+  border-color: var(--field-line);
+}
+.btn.quiet {
+  border-color: transparent;
+}
+.btn.primary {
+  border-color: var(--accent);
+}
+
+/* The Settings label is read at every width; below 900 px only the icon shows. */
+@media (max-width: 899px) {
+  .sr-narrow {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .top .btn .icon {
+    display: block;
+  }
+}
+@media (min-width: 900px) {
+  .top .btn .icon {
+    display: none;
+  }
+}
+.top .label {
+  display: inline;
+}
+
+/* One sub-navigation for Tools and Settings, marked like the main tabs. */
+.subnav {
+  display: grid;
+  gap: 2px;
+  align-self: start;
+  position: sticky;
+  top: calc(var(--top) + 16px);
+}
+.subnav a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  color: var(--ink-2);
+  text-decoration: none;
+}
+.subnav a:hover {
+  color: var(--ink);
+  background: var(--sunk);
+}
+.subnav a[aria-current="page"] {
+  border-left-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+  background: var(--sunk);
+}
+.tool-layout,
+.settings-layout {
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 28px;
+}
+
+/* A detail and its list. */
+.panel:focus {
+  outline: none;
+}
+.panel:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--live);
+}
+@media (max-width: 1099px) {
+  /* The covered list leaves the tab order and the accessibility tree. */
+  .split.open > .list {
+    visibility: hidden;
+  }
+}
+tbody tr:target,
+.logline:target {
+  box-shadow: inset 3px 0 0 var(--live);
+}
+
+/* Activity's summary names its window. */
+.figures-inline .window strong {
+  font-weight: 600;
+}
+
+/* Charts. */
+.chart {
+  position: relative;
+}
+.chart-empty {
+  position: absolute;
+  inset: 0 0 22px 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+}
+.section-lead {
+  margin-bottom: 12px;
+}
+
+/* Payload rule kinds scroll sideways on a phone instead of orphaning one. */
+.seg.wrap {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.draft-text > summary {
+  font-weight: 520;
+}
+
+.batch .hint {
+  flex-basis: 100%;
+}
+
+/* Accounts at 600 px and below: each row is a card. */
+@container (max-width: 600px) {
+  .acct-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .acct-table tbody tr {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 4px 0;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .acct-table td {
+    display: block;
+    border: 0;
+    padding: 0 10px 0 0;
+  }
+  .acct-table td.pickcol {
+    grid-row: 1 / span 2;
+    padding-left: 6px;
+  }
+  .acct-table td.c-lim,
+  .acct-table td.c-read {
+    display: none;
+  }
+  .acct-table td.num {
+    grid-column: 1 / -1;
+    padding: 6px 10px 0 50px;
+    text-align: left;
+  }
+  .acct-table td.num form,
+  .acct-table td.num .btn {
+    width: 100%;
+  }
+}
+
+@media (max-width: 760px) {
+  .tool-layout,
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .subnav {
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .subnav a,
+  .subnav a[aria-current="page"] {
+    border: 1px solid var(--field-line);
+    border-radius: 6px;
+    min-height: 44px;
+  }
+  .subnav a[aria-current="page"] {
+    border-color: var(--accent);
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+  /* Log lines wrap on a phone; warnings keep their mark. */
+  .logline .msg {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+.logline.warn {
+  border-left-color: var(--warn);
+}
+
+/* Settings in the top bar is marked as the main tabs are: an underline, not a box. */
+.top .btn.quiet[aria-current="page"] {
+  background: none;
+  border-color: transparent;
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 var(--accent);
+  font-weight: 600;
 }
