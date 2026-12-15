@@ -474,14 +474,18 @@ impl LibpqNames {
 
 /// libpq `wildcard_certificate_match` and plain names, ASCII case-insensitively.
 fn libpq_name_matches(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix('*') {
-        Some(suffix) => {
-            host.len() >= suffix.len()
-                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-                && !host[..host.len() - suffix.len()].contains('.')
-        }
-        None => pattern.eq_ignore_ascii_case(host),
+    if !pattern.starts_with('*') {
+        return pattern.eq_ignore_ascii_case(host);
     }
+    // libpq: only `*.` plus a non-empty suffix is a wildcard, and it stands for exactly
+    // one non-empty label. Any other pattern starting with `*` matches nothing.
+    let Some(suffix) = pattern.strip_prefix('*').filter(|s| s.len() >= 2 && s.starts_with('.')) else {
+        return false;
+    };
+    host.len() > suffix.len()
+        && host.is_char_boundary(host.len() - suffix.len())
+        && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        && !host[..host.len() - suffix.len()].contains('.')
 }
 
 /// Whether libpq would accept `cert` for `host` after webpki found no matching SAN.
@@ -762,8 +766,28 @@ mod tests {
             .is_ok()
     }
 
+    /// libpq `wildcard_certificate_match`: only `*.` plus a non-empty suffix is a
+    /// wildcard, standing for exactly one non-empty label.
+    #[test]
+    fn wildcards_follow_libpq() {
+        assert!(libpq_name_matches("*.pg.test", "db.pg.test"));
+        assert!(libpq_name_matches("*.PG.test", "DB.pg.TEST"));
+        assert!(!libpq_name_matches("*.pg.test", "a.db.pg.test"), "one label only");
+        assert!(!libpq_name_matches("*.pg.test", ".pg.test"), "the label is not empty");
+        assert!(!libpq_name_matches("*.pg.test", "pg.test"));
+        assert!(!libpq_name_matches("*", "db"), "a bare star matches nothing");
+        assert!(!libpq_name_matches("*", "localhost"));
+        assert!(!libpq_name_matches("*.", "db."));
+        assert!(!libpq_name_matches("*test", "mytest"), "only `*.` is a wildcard");
+        assert!(
+            !libpq_name_matches("*.ab", "\u{e9}\u{e9}"),
+            "no panic off a char boundary"
+        );
+        assert!(libpq_name_matches("db.test", "DB.TEST"));
+    }
+
     /// `verify-full` follows libpq's name rule over a trusted chain: a certificate
-    /// without dNSName SANs is matched by its Common Name (a leading `*` covering one
+    /// without dNSName SANs is matched by its Common Name (a leading `*.` covering one
     /// label), one with dNSName SANs by them alone; an address host matches iPAddress
     /// SANs, or the Common Name without any. An untrusted chain fails whatever the name.
     #[tokio::test]
