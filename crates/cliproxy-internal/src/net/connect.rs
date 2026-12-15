@@ -203,11 +203,11 @@ impl Dialer {
             // Plain HTTP through an HTTP proxy: the proxy gets the request itself.
             "http" | "https" if !https => self.to_proxy(proxy).await.map_err(proxy_error)?.into_inner(),
             "http" | "https" => {
-                let mut tunnel = Tunnel::new(proxy, self.proxy_stream());
+                let mut tunnel = Tunnel::new(proxy, FlushingProxyStream(self.proxy_stream()));
                 if let Some(auth) = intercept.basic_auth() {
                     tunnel = tunnel.with_auth(auth.clone());
                 }
-                tunnel.call(target).await.map_err(proxy_error)?.into_inner()
+                tunnel.call(target).await.map_err(proxy_error)?.into_inner().0
             }
             "socks5" | "socks5h" => {
                 let mut socks = SocksV5::new(proxy, self.proxy_stream())
@@ -303,6 +303,60 @@ pub(crate) async fn handshake(
         .map_err(|e| Box::new(Tls(Box::new(e))) as BoxError)
 }
 
+/// A stream whose reads first flush everything written to it.
+///
+/// hyper-util's `Tunnel` writes the `CONNECT` request and then reads the answer without
+/// flushing. Over TLS to an `https://` proxy, tokio-rustls may still hold the request's
+/// ciphertext when the socket pushed back, and a read never sends it, so the tunnel would
+/// wait forever. The tunnel's stream flushes before each read; the wrapper is removed
+/// once the tunnel is up, so later traffic is unaffected. No byte is copied: a read
+/// waits for the flush, then reads from the stream itself.
+pub(crate) struct FlushFirst<T>(pub(crate) T);
+
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for FlushFirst<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::task::ready!(Pin::new(&mut self.0).poll_flush(cx))?;
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for FlushFirst<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// [`ProxyStream`] for a `CONNECT` tunnel: its stream flushes before reading.
+#[derive(Clone)]
+struct FlushingProxyStream(ProxyStream);
+
+impl Service<Uri> for FlushingProxyStream {
+    type Response = TokioIo<FlushFirst<Box<dyn Io>>>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, proxy: Uri) -> Self::Future {
+        let connecting = self.0.call(proxy);
+        Box::pin(async move { Ok(TokioIo::new(FlushFirst(connecting.await?.into_inner()))) })
+    }
+}
+
 /// The connection to a proxy itself: TCP, then TLS for an `https://` proxy.
 #[derive(Clone)]
 struct ProxyStream {
@@ -348,5 +402,111 @@ mod tests {
         assert_eq!(port("http://h/x", 0), "http://h:80/x");
         assert_eq!(port("http://h:8080/x", 0), "http://h:8080/x");
         assert!(with_default_port(&"ftp://h/".parse().unwrap(), 1080).is_err());
+    }
+
+    /// A stream whose next write, once armed, reports `Pending` (as a socket that
+    /// pushes back), so tokio-rustls keeps that record's ciphertext buffered.
+    struct PushBackOnce {
+        inner: tokio::net::TcpStream,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for PushBackOnce {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PushBackOnce {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A TLS stream to a local `https://` proxy whose `CONNECT` record will be held back
+    /// by the TLS writer, and a task that answers the `CONNECT` once it arrives.
+    async fn pushed_back_proxy() -> tokio_rustls::client::TlsStream<PushBackOnce> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = crate::net::tls::testing::Server::new(&["127.0.0.1".to_owned()], &[]);
+        let roots = crate::net::tls::CertStore::from_pem_stack(server.ca_pem())
+            .unwrap()
+            .roots();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = server.accept(tcp).await.unwrap().stream;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(tls.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"CONNECT target.invalid:443 HTTP/1.1\r\n"));
+            tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            let _ = tls.read_to_end(&mut rest).await;
+        });
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = PushBackOnce {
+            inner: tokio::net::TcpStream::connect(addr).await.unwrap(),
+            armed: armed.clone(),
+        };
+        let config = Arc::new(crate::net::tls::client_config(roots, &[]));
+        let tls = tokio_rustls::TlsConnector::from(config)
+            .connect(crate::net::tls::server_name("127.0.0.1").unwrap(), stream)
+            .await
+            .unwrap();
+        // The socket pushes back the next write: the CONNECT stays in the TLS writer.
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        tls
+    }
+
+    /// A `CONNECT` the TLS writer still holds reaches an `https://` proxy: the tunnel's
+    /// stream flushes before it reads the answer. Without the flush the tunnel waits.
+    #[tokio::test]
+    async fn the_connect_request_is_flushed_before_its_answer_is_read() {
+        let target: Uri = "https://target.invalid:443/".parse().unwrap();
+        let proxy: Uri = "https://127.0.0.1/".parse().unwrap();
+
+        let stream = std::sync::Mutex::new(Some(pushed_back_proxy().await));
+        let connector = tower::service_fn(move |_: Uri| {
+            let tls = stream.lock().unwrap().take().unwrap();
+            async move { Ok::<_, BoxError>(TokioIo::new(FlushFirst(tls))) }
+        });
+        let tunnel = Tunnel::new(proxy.clone(), connector).call(target.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), tunnel)
+            .await
+            .expect("the tunnel opens")
+            .unwrap();
+
+        let stream = std::sync::Mutex::new(Some(pushed_back_proxy().await));
+        let unflushed = tower::service_fn(move |_: Uri| {
+            let tls = stream.lock().unwrap().take().unwrap();
+            async move { Ok::<_, BoxError>(TokioIo::new(tls)) }
+        });
+        let stalled = Tunnel::new(proxy, unflushed).call(target);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), stalled)
+                .await
+                .is_err(),
+            "without the flush the CONNECT never leaves the TLS writer"
+        );
     }
 }

@@ -490,6 +490,11 @@ async fn http_connect(mut conn: Conn, target: SocketAddr, auth: Option<&str>) ->
     conn.write_all(request.as_bytes())
         .await
         .map_err(|e| format!("write CONNECT request failed: {e}"))?;
+    // Over TLS to the proxy the request may still sit in the TLS writer; a read never
+    // flushes it.
+    conn.flush()
+        .await
+        .map_err(|e| format!("write CONNECT request failed: {e}"))?;
     let mut reader = Lines {
         conn,
         buf: Vec::with_capacity(512),
