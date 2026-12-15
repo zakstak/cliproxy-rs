@@ -17,20 +17,19 @@
 //!   Go's environment rules are built by [`crate::providers::proxy`].
 //! - Request headers go out in the order they were added, after `Host`, unless
 //!   [`RequestBuilder::header_order`] names an order, which may place `Host` and
-//!   `Content-Length` too. HTTP/1.1 header names are written in title case
-//!   (`Content-Type`, `X-Api-Key`), Go's canonical form. No header is added that the
-//!   caller did not set, except `Host`, `Content-Length`/`Transfer-Encoding`, a forward
-//!   proxy's `Proxy-Authorization`, and the client's default headers.
+//!   `Content-Length` too. On HTTP/1.1 every name `header_order` lists goes out exactly
+//!   as spelled there, mixed case included (Claude Code's `anthropic-beta` next to
+//!   `X-Stainless-OS`): hyper writes title case, and the connection's writer puts the
+//!   request's spellings in place ([`case`]). Other names are title case (`Content-Type`,
+//!   `X-Api-Key`), Go's canonical form. HTTP/2 names are lowercase, as the protocol
+//!   requires. No header is added that the caller did not set, except `Host`,
+//!   `Content-Length`/`Transfer-Encoding`, a forward proxy's `Proxy-Authorization`, and
+//!   the client's default headers.
 //! - Redirects are never followed, responses are never decompressed, and a request's
 //!   timeout is one deadline for the response headers and the whole body.
-//!
-//! ponytail: HTTP/1.1 header names are title case or nothing: hyper writes a name in
-//! the caller's exact spelling only from its private `HeaderCaseMap`, so a mixed-case
-//! spelling (Claude Code's `anthropic-beta` next to `X-Stainless-OS`) goes out as
-//! `Anthropic-Beta` and `X-Stainless-Os`. Upgrade path: hyper exposing a way to build
-//! that map, or a length-preserving head rewrite in the connection's writer.
 
 mod body;
+mod case;
 pub mod connect;
 mod error;
 mod pool;
@@ -145,6 +144,7 @@ impl Client {
                 body: Body::empty(),
                 timeout: None,
                 order: None,
+                names: None,
                 upgrade: false,
             }
         });
@@ -213,15 +213,19 @@ impl Client {
             };
             let body_now = body.take().unwrap_or_default();
             let (unsent, refused, error) = match sender {
-                Sender::H1(mut sender) => {
+                Sender::H1(mut sender, spellings) => {
                     if std::future::poll_fn(|cx| sender.poll_ready(cx)).await.is_err() {
                         (Some(body_now), None, None)
                     } else {
                         let prepared = prepare_h1(&request, body_now, forward.as_ref())?;
+                        // hyper writes this request's head next on this connection
+                        // (case.rs): queue its spellings first. A request that comes back
+                        // unwritten leaves the connection unused afterwards.
+                        spellings.push(request.names.clone());
                         match sender.try_send_request(prepared).await {
                             // An upgraded connection never returns to the pool.
                             Ok(response) if request.upgrade => return Ok(response.map(Body::wrap)),
-                            Ok(response) => return Ok(self.inner.pool.release_h1(key, sender, response)),
+                            Ok(response) => return Ok(self.inner.pool.release_h1(key, sender, spellings, response)),
                             Err(mut error) => (
                                 error.take_message().map(http::Request::into_body),
                                 None,
@@ -287,13 +291,17 @@ impl Client {
             self.inner.pool.share_h2(key.clone(), &sender);
             Ok(Sender::H2(sender))
         } else {
+            // hyper writes names in title case; the writer puts each request's own
+            // spellings in their place (case.rs).
+            let spellings = case::Spellings::default();
+            let io = TokioIo::new(case::CaseWriter::new(io.into_inner(), spellings.clone()));
             let (sender, connection) = Box::pin(http1::Builder::new().title_case_headers(true).handshake(io))
                 .await
                 .map_err(Error::connect)?;
             tokio::spawn(async move {
                 let _ = connection.with_upgrades().await;
             });
-            Ok(Sender::H1(sender))
+            Ok(Sender::H1(sender, spellings))
         }
     }
 }
@@ -322,6 +330,8 @@ pub(crate) struct Request {
     body: Body,
     timeout: Option<Duration>,
     order: Option<Vec<HeaderName>>,
+    /// The HTTP/1.1 spellings of the names in `order`, as the caller wrote them.
+    names: Option<Arc<case::Names>>,
     /// An HTTP/1.1 upgrade (WebSocket): a dedicated connection that never returns to
     /// the pool.
     upgrade: bool,
@@ -910,14 +920,19 @@ impl RequestBuilder {
         })
     }
 
-    /// The HTTP/1.1 wire order of these header names; see [`ordered`].
+    /// The HTTP/1.1 wire order and spelling of these header names: listed names go
+    /// first in this order ([`ordered`]) and are written exactly as given here, mixed
+    /// case included (case.rs). A name listed twice in two spellings gives its first
+    /// value the first spelling and later ones the second. HTTP/2 names stay lowercase.
     pub fn header_order<S: AsRef<str>>(self, names: &[S]) -> Self {
         let order: Vec<HeaderName> = names
             .iter()
             .filter_map(|n| HeaderName::from_bytes(n.as_ref().as_bytes()).ok())
             .collect();
+        let spellings = case::Names::new(names);
         self.map(|request| {
             request.order = Some(order);
+            request.names = spellings;
             Ok(())
         })
     }

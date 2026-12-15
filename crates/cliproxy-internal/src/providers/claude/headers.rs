@@ -128,9 +128,8 @@ pub(crate) const MESSAGES_ORDER: &[&str] = &[
     "Content-Length",
 ];
 
-/// Wire casing Claude Code uses where Go canonicalization differs. The HTTP/1.1 writer
-/// spells every name in title case ([`crate::net`]'s ponytail), so this casing reaches
-/// the request log and the order lookup, not the wire.
+/// Wire casing Claude Code uses where Go canonicalization differs; the order list carries
+/// it to the wire ([`crate::net::RequestBuilder::header_order`]).
 const WIRE_CASING: &[(&str, &str)] = &[
     ("X-Stainless-Os", "X-Stainless-OS"),
     ("Anthropic-Beta", "anthropic-beta"),
@@ -905,6 +904,121 @@ mod version_tests {
                 ),
                 "{refused}"
             );
+        }
+    }
+
+    /// The cloaked Messages request goes out with Claude Code 2.1.325's header names as
+    /// spelled in its capture, mixed case included (`anthropic-beta` next to
+    /// `X-Stainless-OS`), in the capture's order, on the raw HTTP/1.1 wire.
+    #[tokio::test]
+    async fn cloaked_headers_reach_the_wire_in_claude_code_spelling_and_order() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let doc = include_str!("testdata/claude_code_2_1_325.json");
+        let settings = Settings::default();
+        let attributes = Default::default();
+        let incoming = HeaderMap::new();
+        let capture = rawjson::get(doc, "captures.0");
+        let captured: Vec<String> = capture
+            .get("headers")
+            .array()
+            .iter()
+            .map(|h| h.get("0").str().to_owned())
+            .collect();
+        let bearer = captured.iter().any(|k| k == "Authorization");
+        let body = capture.get("body");
+        let h = build(&Plan {
+            api_key: "fake-credential",
+            bearer,
+            first_party: true,
+            count_tokens: false,
+            stream: true,
+            extra_betas: &[],
+            body: body.json(),
+            incoming: &incoming,
+            confirmed: false,
+            helper: false,
+            cli_fingerprint: true,
+            use_oauth_betas: bearer,
+            session_id: "00000000-0000-4000-8000-000000000325",
+            settings: &settings,
+            attributes: &attributes,
+            cpa_session: "",
+            device_profile: None,
+            cached_session_id: "",
+        });
+        let (pairs, order) = wire(h, true, false);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut io = tokio::io::BufReader::new(tcp);
+            let mut names = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let line = line.trim_end().to_owned();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(": ") {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.parse().unwrap();
+                    }
+                    names.push(name.to_owned());
+                }
+            }
+            let mut body = vec![0; length];
+            io.read_exact(&mut body).await.unwrap();
+            io.get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            names
+        });
+        let mut headers = crate::providers::proxy::GoHeaders::new();
+        for (name, value) in &pairs {
+            headers.add_raw(name, value.as_str());
+        }
+        let client = crate::net::Client::new();
+        let route = |_: &url::Url| {
+            Ok(crate::providers::proxy::Route {
+                client: client.clone(),
+                order: Some(order.clone()),
+            })
+        };
+        let body = body.json().to_owned();
+        crate::providers::proxy::send_routed(
+            &route,
+            &format!("http://{addr}/v1/messages?beta=true"),
+            headers,
+            bytes::Bytes::from(body),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let on_wire = server.await.unwrap();
+        // Every listed name present on this request, in the listed order and spelling.
+        let sent: Vec<&str> = order
+            .iter()
+            .map(String::as_str)
+            .filter(|n| matches!(*n, "Host" | "Content-Length") || pairs.iter().any(|(k, _)| k == n))
+            .collect();
+        assert_eq!(on_wire, sent);
+        // And that is the capture's spelling and order, for the names both carry.
+        let common: Vec<&String> = captured.iter().filter(|n| on_wire.contains(n)).collect();
+        let ours: Vec<&String> = on_wire.iter().filter(|n| captured.contains(n)).collect();
+        assert_eq!(ours, common);
+        for spelling in [
+            "anthropic-beta",
+            "anthropic-version",
+            "X-Stainless-OS",
+            "x-app",
+            "User-Agent",
+        ] {
+            assert!(on_wire.iter().any(|n| n == spelling), "{spelling}: {on_wire:?}");
         }
     }
 }

@@ -882,3 +882,60 @@ async fn home_device_pools_reuse_identity_and_isolate_other_credentials() {
         );
     }
 }
+
+/// Claude OAuth requests go out with Claude Code's axios header order and spelling
+/// (auth/claude/utls_transport.go) on the raw HTTP/1.1 wire: the token POST and the
+/// profile GET.
+#[tokio::test]
+async fn oauth_requests_keep_their_wire_order_and_spelling() {
+    use tokio::io::AsyncBufReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut heads = Vec::new();
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut io = tokio::io::BufReader::new(tcp);
+            let (mut names, mut length) = (Vec::new(), 0);
+            loop {
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let line = line.trim_end().to_owned();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(": ") {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.parse().unwrap();
+                    }
+                    names.push(name.to_owned());
+                }
+            }
+            let mut body = vec![0; length];
+            io.read_exact(&mut body).await.unwrap();
+            io.get_mut()
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            heads.push(names);
+        }
+        heads
+    });
+    let oauth = OAuth::with_endpoints(
+        crate::net::Client::builder().http1_only().build().unwrap(),
+        &format!("{base}/token"),
+        &format!("{base}/profile"),
+        &format!("{base}/roles"),
+    );
+    let token = oauth.request(crate::net::Method::POST, &oauth.token_url).unwrap();
+    token.body("{}").send().await.unwrap();
+    let profile = oauth
+        .request(crate::net::Method::GET, &oauth.profile_url)
+        .unwrap()
+        .header("authorization", "Bearer fake-token")
+        .header("cache-control", "no-cache");
+    profile.send().await.unwrap();
+    let heads = server.await.unwrap();
+    assert_eq!(heads[0], crate::providers::wire::OAUTH_TOKEN);
+    assert_eq!(heads[1], crate::providers::wire::OAUTH_INSPECT);
+}
