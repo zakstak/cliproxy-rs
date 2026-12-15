@@ -204,8 +204,10 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
             }
         }
     };
-    let recent = recent_section(&ctx, &snap.list, &scope);
-    let live = html! { div #live .live { (history) (recent) } };
+    let here = link(period, group, &scope);
+    let poll = format!("{here}{}fragment=1", if here.contains('?') { '&' } else { '?' });
+    let recent = recent_section(&ctx, &snap.list, &scope, &here);
+    let live = html! { div #live .live data-poll="60000" data-src=(poll) { (history) (recent) } };
     let badge = super::activity::badge(&ctx).await;
     respond(&ctx, "Usage", Nav::Usage, badge, live, |live| {
         html! {
@@ -233,7 +235,7 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
 }
 
 /// The last 200 minutes per account, in the server's ten-minute buckets.
-fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str) -> Html {
+fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str, here: &str) -> Html {
     let now = fmt::now_ms();
     let shown: Vec<&Value> = accounts
         .iter()
@@ -269,7 +271,7 @@ fn recent_section(ctx: &super::Ctx, accounts: &[Value], scope: &str) -> Html {
                     }
                 }
             }
-            p.small.muted { "Read " (fmt::time(now, true)) ", server local time." }
+            p.small.muted.read-at { "Read " (fmt::time(now, true)) ", server local time. " a href=(here) { "Refresh" } }
         }
     }
 }

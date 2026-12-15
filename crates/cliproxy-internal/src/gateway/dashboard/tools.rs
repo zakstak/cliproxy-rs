@@ -182,12 +182,12 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                                             input type="hidden" name="action" value="remove";
                                                             input type="hidden" name="version" value=(version);
                                                             input type="hidden" name="target" value=(id(k));
-                                                            a.btn.small.keep href=(link(&[("manage", "1")])) autofocus { "Keep it" }
+                                                            a.btn.small.keep #keep href=(link(&[("manage", "1")])) autofocus { "Keep it" }
                                                             button.btn.small.danger type="submit" { "Remove " (mask(k)) }
                                                         }
                                                     }
                                                 } @else {
-                                                    a.btn.small.quiet.danger href=(link(&[("manage", "1"), ("remove", &id(k))])) { "Remove…" span.sr { " " (mask(k)) } }
+                                                    a.btn.small.quiet.danger href={ (link(&[("manage", "1"), ("remove", &id(k))])) "#keep" } { "Remove…" span.sr { " " (mask(k)) } }
                                                 }
                                             }
                                         }
@@ -213,11 +213,12 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                                 (csrf(&ctx))
                                 input type="hidden" name="tool" value=(tool);
                                 input type="hidden" name="key" value=(id(&key));
+                                input type="hidden" name="page_base" value="" data-page-base;
                                 input #address.grow.mono type="url" name="address" value=(address) spellcheck="false" required data-base=[(address == served).then_some(served.as_str())];
                                 button.btn.small type="submit" { "Use this address" }
-                                @if address != served { button.link.small type="submit" name="reset" value="1" formnovalidate { "Use this page's address" } }
+                                @if address != served { button.link.small type="submit" name="reset" value="1" formnovalidate data-hide-at=(address) { "Use this page's address" } }
                             }
-                            @if address != served { p.small.muted { "Set for this session only. This page's own address is " span.mono data-base=(served) { (served) } "." } }
+                            @if address != served { p.small.muted data-hide-at=(address) { "Set for this session only. This page's own address is " span.mono data-page-base-text { (served) } "." } }
                             @else {
                                 noscript { p.small.muted { "This address assumes the dashboard is not behind a reverse-proxy path prefix. If it is, add the prefix here." } }
                             }
@@ -244,10 +245,10 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
                         div.step {
                             h2 { (if tool == "curl" { "Command".to_owned() } else { format!("{tool_name} configuration") }) }
                             p.small.muted { (note(&tool)) }
-                            pre.code.tall aria-label={ (tool_name) " configuration, with the key shortened" } data-base=[(address == served).then_some(served.as_str())] { (model::snippet(&tool, &address, &mask(&key), &model_id)) }
+                            pre.code.tall aria-label={ (tool_name) " configuration, with the key shortened" } { (snippet_html(&model::snippet(&tool, &mask(&key), &model_id), &address, address == served)) }
                             details {
                                 summary.small { "Show it with the full key" }
-                                pre.code.tall #full-snippet data-base=[(address == served).then_some(served.as_str())] { (model::snippet(&tool, &address, &key, &model_id)) }
+                                pre.code.tall #full-snippet { (snippet_html(&model::snippet(&tool, &key, &model_id), &address, address == served)) }
                                 div.row { (copy_button("#full-snippet", "Copy with the full key")) span.small.muted { "The copy holds the full key: paste it only where it belongs." } }
                             }
                         }
@@ -258,6 +259,25 @@ pub(crate) async fn page(State(state): State<Arc<Management>>, req: Request) -> 
     };
     let badge = super::activity::badge(&ctx).await;
     respond(&ctx, "Use with tools", Nav::Tools, badge, main, |m| m)
+}
+
+/// A tool's setup text. When the address is the one this page was served from, the
+/// script may put a reverse-proxy path prefix into it: each address is marked with how
+/// its language quotes it and the path after it.
+fn snippet_html(parts: &[model::Part], address: &str, follow: bool) -> maud::Html {
+    if !follow {
+        return html! { (model::snippet_text(parts, address)) };
+    }
+    html! {
+        @for p in parts {
+            @match p {
+                model::Part::Text(t) => (t),
+                model::Part::Base { suffix, quote } => span data-base=(address) data-quote=(quote.name()) data-suffix=(suffix) {
+                    (quote.apply(&format!("{address}{suffix}")))
+                },
+            }
+        }
+    }
 }
 
 /// A proxy address a tool can use: an absolute http(s) URL without credentials, query
@@ -275,6 +295,7 @@ pub(crate) fn valid_address(raw: &str) -> Option<String> {
 
 /// Sets (or resets) the proxy address Tools shows, for this session.
 pub(crate) async fn address(State(state): State<Arc<Management>>, req: Request) -> Response {
+    let served = super::served_origin(&state, &req);
     let (ctx, form) = match begin(&state, req).await {
         Ok(v) => v,
         Err(r) => return *r,
@@ -284,11 +305,15 @@ pub(crate) async fn address(State(state): State<Arc<Management>>, req: Request) 
         model::url_component(form.get("tool")),
         model::url_component(form.get("key"))
     );
-    if form.get("reset") == "1" {
+    // The page's own address, as the browser saw it (prefix included), is the default:
+    // choosing it resets rather than pins it.
+    let chosen = valid_address(form.get("address"));
+    let own = |a: &str| a == served || valid_address(form.get("page_base")).as_deref() == Some(a);
+    if form.get("reset") == "1" || chosen.as_deref().is_some_and(own) {
         ctx.session().state().tools_address = None;
         return ctx.done(&back, "The setup uses this page's address again.", false);
     }
-    match valid_address(form.get("address")) {
+    match chosen {
         Some(a) => {
             ctx.session().state().tools_address = Some(a.clone());
             ctx.done(&back, format!("The setup now uses {a}."), false)

@@ -24,8 +24,8 @@
   const label = doc.querySelector("[data-live-state]");
   const words = label && label.querySelector(".dot + span");
   const dot = label && label.querySelector(".dot");
-  const original = words ? words.textContent : "";
-  const originalDot = dot ? dot.className : "";
+  let original = words ? words.textContent : "";
+  let originalDot = dot ? dot.className : "";
   const say = (why) => {
     if (!words || !dot) return;
     words.textContent = why ?? original;
@@ -41,6 +41,21 @@
   }
 
   const typing = 'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), select, textarea, details > summary';
+  const focusable = "a[href], button, input, select, textarea, summary, [tabindex]";
+  // How a focused control in `region` is found again after a refresh: its own id, or
+  // the nearest element with an id and its place among that element's controls.
+  const keyOf = (region, el) => {
+    if (el.id) return { id: el.id };
+    const owner = el.parentElement && el.parentElement.closest("[id]");
+    if (!owner || owner === region || !region.contains(owner)) return null;
+    return { owner: owner.id, i: Array.from(owner.querySelectorAll(focusable)).indexOf(el) };
+  };
+  const find = (key) => {
+    if (!key) return null;
+    if (key.id) return doc.getElementById(key.id);
+    const owner = doc.getElementById(key.owner);
+    return owner ? owner.querySelectorAll(focusable)[key.i] || null : null;
+  };
   // Why a refresh of `region` waits now; null when it may run.
   const holding = (region) => {
     if (paused) return "Paused";
@@ -48,7 +63,7 @@
     const sel = doc.getSelection();
     if (sel && !sel.isCollapsed && sel.anchorNode && region.contains(sel.anchorNode)) return "Paused while you select text";
     const active = doc.activeElement;
-    if (active && region.contains(active) && active.matches(typing)) return "Paused while you use a control";
+    if (active && active !== region && region.contains(active) && (active.matches(typing) || !keyOf(region, active))) return "Paused while you use a control";
     if (region.querySelector('input[type="checkbox"]:checked')) return "Paused while rows are selected";
     return null;
   };
@@ -76,22 +91,33 @@
     const scroller = current.querySelector(".scroll");
     const top = scroller ? scroller.scrollTop : 0;
     const active = doc.activeElement;
-    const focusedInside = !!active && current.contains(active);
-    const focusedId = focusedInside ? active.id : "";
+    const focusedInside = !!active && active !== current && current.contains(active);
+    const key = focusedInside ? keyOf(current, active) : null;
     current.replaceWith(next);
     const s = next.querySelector(".scroll");
     if (s) s.scrollTop = top;
     enhance(next);
-    // Focus stays where it was, or on the region when that control is gone.
+    live(next);
+    // Focus stays on the same control, or moves to the region's status notice when
+    // that control is gone.
     if (focusedInside) {
-      const again = focusedId && doc.getElementById(focusedId);
+      const again = find(key) || next.querySelector("[data-status]");
       if (again) again.focus({ preventScroll: true });
-      else {
-        next.tabIndex = -1;
-        next.focus({ preventScroll: true });
-      }
     }
     return next;
+  };
+
+  // A refreshed region says whether it is still live; Pause goes when it is not.
+  const live = (region) => {
+    const text = region.dataset.liveText;
+    if (!text) return;
+    original = text;
+    originalDot = text === "Live" ? "dot live pulse" : "dot off";
+    if (!region.dataset.poll) {
+      paused = false;
+      for (const b of doc.querySelectorAll("[data-pause]")) b.remove();
+    }
+    if (!paused) say(null);
   };
 
   // One loop per region: the next read is scheduled only after the last one ended.
@@ -165,9 +191,13 @@
   const autofocus = doc.querySelector("[autofocus]");
   if (location.hash && autofocus) autofocus.focus();
   else if (detail && location.hash === "#detail") detail.focus();
-  else if (/^#(row|line)-/.test(location.hash)) {
-    const row = doc.getElementById(decodeURIComponent(location.hash.slice(1)));
-    const opener = row && (row.matches("a") ? row : row.querySelector("a"));
+  else if (/^#(req|acct|line)-/.test(location.hash)) {
+    // Ids carry percent-encoded keys, as the links that return to them do.
+    const raw = location.hash.slice(1);
+    let opener = doc.getElementById(raw);
+    try {
+      opener = opener || doc.getElementById(decodeURIComponent(raw));
+    } catch {}
     if (opener) opener.focus();
   }
   // Escape closes a detail, but not while typing: there it clears a search field.
@@ -183,13 +213,26 @@
   });
 
   // Tools: the server knows the address it was reached at, not a path prefix a reverse
-  // proxy strips; this page's location has both.
-  const base = location.origin + location.pathname.replace(/\/dashboard\/.*$/, "");
-  for (const el of doc.querySelectorAll("[data-base]")) {
-    const from = el.dataset.base;
-    if (!from || from === base) continue;
-    if (el.matches("input")) el.value = el.value.split(from).join(base);
-    else el.textContent = el.textContent.split(from).join(base);
+  // proxy strips; this page's location has both. The prefix is whatever comes before
+  // the Tools route, which may itself contain "dashboard" or characters a shell or a
+  // string literal would read, so each address is quoted for its language here.
+  const route = /^(.*)\/dashboard\/tools\/?$/.exec(location.pathname);
+  if (route) {
+    const base = location.origin + route[1];
+    const quote = (how, s) => {
+      if (how === "json") return JSON.stringify(s);
+      if (how !== "shell" || /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(s)) return s;
+      return "'" + s.split("'").join("'\\''") + "'";
+    };
+    for (const el of doc.querySelectorAll("[data-base]")) {
+      if (el.dataset.base === base) continue;
+      if (el.matches("input")) el.value = base;
+      else if (el.dataset.quote) el.textContent = quote(el.dataset.quote, base + (el.dataset.suffix || ""));
+    }
+    for (const el of doc.querySelectorAll("[data-page-base]")) el.value = base;
+    for (const el of doc.querySelectorAll("[data-page-base-text]")) el.textContent = base;
+    // An address set for the session that is this page's own needs no way back to it.
+    for (const el of doc.querySelectorAll("[data-hide-at]")) if (el.dataset.hideAt === base) el.hidden = true;
   }
 
   // Theme: apply on choice, then the form saves it.

@@ -280,7 +280,7 @@ async fn keys(ctx: &Ctx, config: &Value) -> Html {
                     li.card.pad.stack.tight #{ "group-" (gi) } {
                         div.row {
                             h4.grow.wrap-anywhere { (group_name(g, gi)) }
-                            a.btn.small.quiet.danger href={ (link(&format!("&confirm=g:{gi}"))) "#group-" (gi) } { "Delete group…" span.sr { " " (group_name(g, gi)) } }
+                            a.btn.small.quiet.danger href={ (link(&format!("&confirm=g:{gi}"))) "#keep" } { "Delete group…" span.sr { " " (group_name(g, gi)) } }
                         }
                         p.small.muted.mono.break-all { (Some(s(g, "base-url")).filter(|u| !u.is_empty()).unwrap_or("Provider default endpoint")) }
                         @if confirm == format!("g:{gi}") {
@@ -288,7 +288,7 @@ async fn keys(ctx: &Ctx, config: &Value) -> Html {
                                 (dot("warn"))
                                 div.stack.tight {
                                     span { "Delete " strong { (group_name(g, gi)) } " and its " (plural_s(keys.len() as i64, "key")) " (" (keys.iter().map(|k| mask(s(k, "api-key"))).collect::<Vec<_>>().join(", ")) ")? Requests stop using them at once." }
-                                    div.row { a.btn.small.keep href={ (link("")) "#group-" (gi) } autofocus { "Keep it" } (post("remove-group", &[("group", gi.to_string())], html! { "Delete group" }, "small danger")) }
+                                    div.row { a.btn.small.keep #keep href={ (link("")) "#group-" (gi) } autofocus { "Keep it" } (post("remove-group", &[("group", gi.to_string())], html! { "Delete group" }, "small danger")) }
                                 }
                             }
                         }
@@ -307,11 +307,11 @@ async fn keys(ctx: &Ctx, config: &Value) -> Html {
                                     @if confirm == format!("k:{gi}:{ki}") {
                                         div.stack.tight.basis-full role="group" aria-label={ "Remove " (mask(s(k, "api-key"))) } {
                                             p.small.wrap-anywhere { "Remove " span.mono { (mask(s(k, "api-key"))) } " from " (group_name(g, gi)) "?" @if keys.len() == 1 { " It is the group's only key." } }
-                                            div.row { a.btn.small.keep href={ (link("")) "#key-" (gi) "-" (ki) } autofocus { "Keep it" } (post("remove-key", &[("group", gi.to_string()), ("key", ki.to_string())], html! { "Remove " (mask(s(k, "api-key"))) }, "small danger")) }
+                                            div.row { a.btn.small.keep #keep href={ (link("")) "#key-" (gi) "-" (ki) } autofocus { "Keep it" } (post("remove-key", &[("group", gi.to_string()), ("key", ki.to_string())], html! { "Remove " (mask(s(k, "api-key"))) }, "small danger")) }
                                         }
                                     } @else {
                                         @if !index.is_empty() { a.btn.small.quiet href={ (ctx.root) "accounts/" (url_component(index)) } { "Account" } }
-                                        a.btn.small.quiet.danger href={ (link(&format!("&confirm=k:{gi}:{ki}"))) "#key-" (gi) "-" (ki) } { "Remove…" span.sr { " " (mask(s(k, "api-key"))) } }
+                                        a.btn.small.quiet.danger href={ (link(&format!("&confirm=k:{gi}:{ki}"))) "#keep" } { "Remove…" span.sr { " " (mask(s(k, "api-key"))) } }
                                     }
                                 }
                             }
@@ -404,12 +404,12 @@ async fn models(ctx: &Ctx, config: &Value) -> Html {
                                     p.small { "Remove the alias " span.mono { (s(a, "alias")) } "? Tools that ask for " (s(a, "alias")) " stop getting " (s(a, "name")) "." }
                                     form.row method="post" action={ (ctx.root) "settings/models/remove-alias" } {
                                         (hidden(&alias_ver)) input type="hidden" name="index" value=(i);
-                                        a.btn.small.keep href={ (ctx.root) "settings/models?channel=" (channel) } autofocus { "Keep it" }
+                                        a.btn.small.keep #keep href={ (ctx.root) "settings/models?channel=" (channel) } autofocus { "Keep it" }
                                         button.btn.small.danger type="submit" { "Remove " (s(a, "alias")) }
                                     }
                                 }
                             } @else {
-                                a.btn.small.quiet.danger href={ (ctx.root) "settings/models?channel=" (channel) "&remove=" (i) } { "Remove…" span.sr { " alias " (s(a, "alias")) } }
+                                a.btn.small.quiet.danger href={ (ctx.root) "settings/models?channel=" (channel) "&remove=" (i) "#keep" } { "Remove…" span.sr { " alias " (s(a, "alias")) } }
                             }
                         }
                     }
@@ -531,12 +531,12 @@ fn payload(ctx: &Ctx, config: &Value) -> Html {
                                 p.small { "Remove the " (kind) " rule for " (rule_name(rule)) "? Matching requests are sent without it from the next request." }
                                 form.row method="post" action={ (ctx.root) "settings/payload/remove-rule" } {
                                     (csrf(ctx)) input type="hidden" name="kind" value=(kind); input type="hidden" name="version" value=(ver); input type="hidden" name="index" value=(i);
-                                    a.btn.small.keep href={ (ctx.root) "settings/payload?kind=" (kind) } autofocus { "Keep it" }
+                                    a.btn.small.keep #keep href={ (ctx.root) "settings/payload?kind=" (kind) } autofocus { "Keep it" }
                                     button.btn.small.danger type="submit" { "Remove rule" }
                                 }
                             }
                         } @else {
-                            a.btn.small.quiet.danger href={ (ctx.root) "settings/payload?kind=" (kind) "&remove=" (i) } { "Remove…" span.sr { " the " (kind) " rule for " (rule_name(rule)) } }
+                            a.btn.small.quiet.danger href={ (ctx.root) "settings/payload?kind=" (kind) "&remove=" (i) "#keep" } { "Remove…" span.sr { " the " (kind) " rule for " (rule_name(rule)) } }
                         }
                     }
                 }
@@ -682,7 +682,7 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                 span { "Continuing keeps your current text as version " (d.applied_version + 1) " and starts again from the server's copy, with each of your changes that does not touch the server's already applied. Changes that do touch them are listed for you to redo." }
                                 div.row {
                                     form.inline method="post" action=(action("continue")) { (hidden) button.btn.small.primary type="submit" { "Continue from the server's copy" } }
-                                    a.btn.small.quiet.danger href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#ed-" (id) } { "Discard my draft…" }
+                                    a.btn.small.quiet.danger href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#keep" } { "Discard my draft…" }
                                 }
                             }
                         }
@@ -698,8 +698,8 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                         div.stack.tight {
                             span { "Discard your draft of " span.mono { (title) } @if !d.versions.is_empty() { ", including your " (version_word(d.versions.len())) } "? None of it was written to the server." }
                             div.row {
-                                a.btn.small.primary href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep editing" }
-                                form.inline method="post" action=(action("discard")) { (hidden) button.btn.small.danger type="submit" { "Discard" @if !d.versions.is_empty() { " all" } } }
+                                a.btn.small.primary #keep href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep editing" }
+                                form.inline method="post" action=(action("discard")) { (hidden) input type="hidden" name="revision" value=(d.revision()); button.btn.small.danger type="submit" { "Discard" @if !d.versions.is_empty() { " all" } } }
                             }
                         }
                     }
@@ -751,13 +751,13 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                                         @if removing == v.n.to_string() {
                                             div.row role="group" {
                                                 span.small { "Remove version " (v.n) "? It was never written to the server." }
-                                                a.btn.small href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep it" }
+                                                a.btn.small #keep href={ (ctx.root) "settings/config#ed-" (id) } autofocus { "Keep it" }
                                                 form.inline method="post" action=(action("drop-version")) { (hidden) input type="hidden" name="n" value=(v.n); button.btn.small.danger type="submit" { "Remove version " (v.n) } }
                                             }
                                         } @else {
                                             div.row {
                                                 (super::activity::copy_button(&format!("#{id}-v{}", v.n), &format!("Copy version {}", v.n)))
-                                                a.btn.small.quiet.danger href={ (ctx.root) "settings/config?remove-version=" (v.n) "#ed-" (id) } { "Remove…" span.sr { " version " (v.n) } }
+                                                a.btn.small.quiet.danger href={ (ctx.root) "settings/config?remove-version=" (v.n) "#keep" } { "Remove…" span.sr { " version " (v.n) } }
                                             }
                                         }
                                     }
@@ -767,13 +767,7 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                     }
                     form.stack.tight method="post" action=(action("review")) data-draft {
                         (hidden)
-                        // The saved draft, readable and copyable without script.
-                        @if d.unsaved() {
-                            details.draft-text {
-                                summary.small { "Full text of the saved draft" }
-                                pre.code { (d.text) }
-                            }
-                        }
+                        input type="hidden" name="revision" value=(d.revision());
                         label.field for={ (id) "-text" } { (if d.versions.is_empty() { format!("{title}, {}", if yaml { "YAML" } else { "JSON" }) } else { "Text to write".into() }) }
                         textarea #{ (id) "-text" } name="text" rows=(if yaml { "18" } else { "10" }) spellcheck="false" aria-invalid=[(!e.invalid.is_empty()).then_some("true")] { (d.text) }
                         @if !e.invalid.is_empty() { p.small.code-status.bad role="alert" { (e.invalid) } }
@@ -785,7 +779,7 @@ fn editor(ctx: &Ctx, path: &str, title: &str, help: &str, yaml: bool, ed: Option
                             div.row {
                                 button.btn.small.primary type="submit" { "Review changes" }
                                 button.btn.small type="submit" formaction=(action("stash")) { "Keep as draft" }
-                                @if d.unsaved() { a.btn.small.quiet href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#ed-" (id) } { "Discard draft…" } }
+                                @if d.unsaved() { a.btn.small.quiet href={ (ctx.root) "settings/config?discard=" (url_component(path)) "#keep" } { "Discard draft…" } }
                                 @else { button.btn.small.quiet type="submit" formaction=(action("close")) { "Close" } }
                             }
                         }
@@ -1228,11 +1222,52 @@ async fn payload_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
     }
 }
 
+/// Whether a draft may be closed or discarded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Leave {
+    /// Nothing is lost: the caller removes the editor.
+    Left,
+    /// The draft is not the one the page showed (`revision`); it stays as it is.
+    Changed,
+    /// Close was asked with text that was never written; the text is kept in the draft.
+    Unsaved,
+}
+
+/// Decides a Close (`typed` holds the form's text) or a Discard (`typed` is `None`) of
+/// the draft of `path`. Both are bound to the revision the page showed; a Close never
+/// drops text that differs from the server's copy.
+pub(crate) fn leave(
+    editors: &mut std::collections::BTreeMap<String, Editor>,
+    path: &str,
+    revision: &str,
+    typed: Option<String>,
+) -> Leave {
+    let Some(e) = editors.get_mut(path) else {
+        return Leave::Left;
+    };
+    if e.draft.revision() != revision {
+        return Leave::Changed;
+    }
+    match typed {
+        Some(text) if text != e.draft.base || e.draft.unsaved() => {
+            e.draft.text = text;
+            e.phase = Phase::Edit;
+            Leave::Unsaved
+        }
+        _ => Leave::Left,
+    }
+}
+
 /// What a finished write did to the session's draft of `path`.
 pub(crate) enum Settled {
-    Saved { already: bool, newer_kept: bool },
+    Saved {
+        already: bool,
+        newer_kept: bool,
+    },
     Conflict,
     Failed,
+    /// Not written, and the draft it was written from is gone or changed: why.
+    Unmatched(String),
 }
 
 /// Applies a write's outcome to the session's editors, but only to the draft the write
@@ -1263,6 +1298,7 @@ pub(crate) fn settle(
             newer_kept: editors.contains_key(path),
         },
         (data::Saved::Changed(latest), Some(e)) => {
+            e.invalid.clear();
             e.phase = Phase::Conflict {
                 latest,
                 at: fmt::now_ms(),
@@ -1270,12 +1306,15 @@ pub(crate) fn settle(
             Settled::Conflict
         }
         (data::Saved::Refused(why), Some(e)) => {
+            e.invalid.clear();
             e.phase = Phase::Failed(why);
             Settled::Failed
         }
         // The draft that was written is gone or changed: its outcome has no draft to mark.
-        (data::Saved::Changed(_), None) => Settled::Conflict,
-        (data::Saved::Refused(_), None) => Settled::Failed,
+        (data::Saved::Changed(_), None) => {
+            Settled::Unmatched("it changed on the server since you started editing".into())
+        }
+        (data::Saved::Refused(why), None) => Settled::Unmatched(why.trim_end_matches('.').to_owned()),
     }
 }
 
@@ -1370,6 +1409,11 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
                 // The conflict page itself, with 412: the write's precondition failed.
                 Settled::Conflict => render(ctx, "config", StatusCode::PRECONDITION_FAILED).await,
                 Settled::Failed => super::see_other(&ctx.to(&anchor)),
+                Settled::Unmatched(why) => ctx.done(
+                    &anchor,
+                    format!("{path} was not written: {why}. Your newer draft is kept."),
+                    true,
+                ),
             }
         }
         "continue" => {
@@ -1385,16 +1429,29 @@ async fn config_act(ctx: &Ctx, action: &str, form: &Form) -> Response {
             super::see_other(&ctx.to(&anchor))
         }
         "discard" | "close" => {
-            session.state().editors.remove(&path);
-            ctx.done(
-                "settings/config",
-                if action == "discard" {
-                    format!("Draft of {path} discarded.")
-                } else {
-                    String::new()
-                },
-                false,
-            )
+            let typed = (action == "close").then(|| form.get("text").replace("\r\n", "\n"));
+            let leave = {
+                let mut st = session.state();
+                let out = leave(&mut st.editors, &path, form.get("revision"), typed);
+                if matches!(out, Leave::Left) {
+                    st.editors.remove(&path);
+                }
+                out
+            };
+            match leave {
+                Leave::Left if action == "discard" => ctx.done("settings/config", format!("Draft of {path} discarded."), false),
+                Leave::Left => ctx.done("settings/config", "", false),
+                Leave::Changed => ctx.done(
+                    &anchor,
+                    format!("Your draft of {path} changed since this page was shown, for example in another tab. Nothing was discarded."),
+                    true,
+                ),
+                Leave::Unsaved => ctx.done(
+                    &anchor,
+                    format!("Not closed: your draft of {path} holds text that was not written. Review it, keep it as a draft or discard it."),
+                    true,
+                ),
+            }
         }
         "drop-version" => {
             if let (Some(mut e), Some(n)) = (get(&session), index(form, "n")) {
@@ -1453,8 +1510,10 @@ mod tests {
             let settled = settle(&mut map, "routing", &snapshot, saved);
             assert_eq!(map["routing"].draft.text, before, "B's draft kept");
             assert!(matches!(map["routing"].phase, Phase::Review), "and not marked");
-            if let Settled::Saved { newer_kept, .. } = settled {
-                assert!(newer_kept);
+            match settled {
+                Settled::Saved { newer_kept, .. } => assert!(newer_kept),
+                Settled::Unmatched(why) => assert!(!why.is_empty()),
+                _ => panic!("an outcome without its draft is not marked on another"),
             }
         }
         // Without a newer draft, A's own outcome applies.
@@ -1465,7 +1524,55 @@ mod tests {
         ));
         assert!(map.is_empty());
         let mut map = editors("{\"a\":1}");
+        map.get_mut("routing").unwrap().invalid = "stale warning".into();
         settle(&mut map, "routing", &snapshot, data::Saved::Changed("{}".into()));
         assert!(matches!(map["routing"].phase, Phase::Conflict { .. }));
+        assert!(
+            map["routing"].invalid.is_empty(),
+            "Q3: an old warning goes with the outcome"
+        );
+        let mut map = editors("{\"a\":1}");
+        map.get_mut("routing").unwrap().invalid = "stale warning".into();
+        settle(&mut map, "routing", &snapshot, data::Saved::Refused("no".into()));
+        assert!(map["routing"].invalid.is_empty());
+    }
+
+    /// Q1: Close and Discard act only on the draft the page showed, and Close never
+    /// drops text that was not written.
+    #[test]
+    fn close_and_discard_are_bound_to_the_shown_draft() {
+        // A saved draft equal to the server copy closes.
+        let mut map = editors("{}");
+        let shown = map["routing"].draft.revision();
+        assert_eq!(leave(&mut map, "routing", &shown, Some("{}".into())), Leave::Left);
+        // Close with typed text keeps the text in the draft.
+        assert_eq!(
+            leave(&mut map, "routing", &shown, Some("{\"x\":1}".into())),
+            Leave::Unsaved
+        );
+        assert_eq!(map["routing"].draft.text, "{\"x\":1}");
+        assert!(matches!(map["routing"].phase, Phase::Edit));
+        // Now the draft holds unsaved text: Close refuses even with that same text.
+        let now = map["routing"].draft.revision();
+        assert_eq!(
+            leave(&mut map, "routing", &now, Some("{\"x\":1}".into())),
+            Leave::Unsaved
+        );
+        // Another tab changed the draft: neither Close nor Discard acts on it.
+        let mut map = editors("{\"a\":1}");
+        let stale = map["routing"].draft.revision();
+        map.get_mut("routing").unwrap().draft.text = "{\"b\":2}".into();
+        assert_eq!(leave(&mut map, "routing", &stale, None), Leave::Changed);
+        assert_eq!(leave(&mut map, "routing", &stale, Some("{}".into())), Leave::Changed);
+        assert_eq!(map["routing"].draft.text, "{\"b\":2}");
+        // Discard of the shown revision goes ahead, versions included in the revision.
+        let current = map["routing"].draft.revision();
+        assert_eq!(leave(&mut map, "routing", &current, None), Leave::Left);
+        map.get_mut("routing").unwrap().draft.reconcile("{\"c\":3}".into(), 1);
+        assert_eq!(
+            leave(&mut map, "routing", &current, None),
+            Leave::Changed,
+            "a new version changes the revision"
+        );
     }
 }

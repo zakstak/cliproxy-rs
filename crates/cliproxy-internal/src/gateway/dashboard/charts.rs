@@ -24,6 +24,7 @@ pub(crate) fn bars(steps: &[Step], summary: &str) -> Html {
     let w = 100.0 / n;
     html! {
         figure.chart {
+            div.chart-plot {
             svg.bars viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label=(summary) {
                 line.axis x1="0" y1="40" x2="100" y2="40" {}
                 @for (i, s) in steps.iter().enumerate().filter(|_| !empty) {
@@ -45,10 +46,27 @@ pub(crate) fn bars(steps: &[Step], summary: &str) -> Html {
                 }
             }
             @if empty { p.chart-empty.small.muted { "No requests in this period" } }
+            }
             figcaption.chart-axis.small.muted {
                 span { (steps.first().map(|s| s.label.as_str()).unwrap_or_default()) }
                 @if !empty { span { "peak " (super::fmt::num(max)) } }
                 span { (steps.last().map(|s| s.label.as_str()).unwrap_or_default()) }
+            }
+            details.chart-table {
+                summary.small { "Show as table" }
+                div.table-wrap { table {
+                    caption.sr { (summary) }
+                    thead { tr { th scope="col" { "Time" } th.num scope="col" { "Requests" } th.num scope="col" { "Failed" } } }
+                    tbody { @for s in steps {
+                        tr {
+                            th scope="row" { (s.label) }
+                            @match s.value {
+                                None => { td.num.muted { "unknown" } td.num.muted { "unknown" } },
+                                Some((ok, failed)) => { td.num { (super::fmt::num(ok + failed)) } td.num { (super::fmt::num(failed)) } },
+                            }
+                        }
+                    } }
+                } }
             }
         }
     }
@@ -103,8 +121,10 @@ pub(crate) fn timeline(lanes: &[Lane], from: i64, to: i64) -> Html {
                 div.lane {
                     div.lane-name {
                         span class={ "dot " (lane.lamp) } {}
-                        span.ellipsis { (lane.name) }
-                        @if !lane.hint.is_empty() { span.nowrap.mono.small { "· " (lane.hint) } }
+                        span.lane-label {
+                            span.ellipsis { (lane.name) }
+                            @if !lane.hint.is_empty() { span.nowrap { "\u{a0}· " (lane.hint) } }
+                        }
                         @if !lane.sub.is_empty() { span.small.muted.nowrap { (lane.sub) } }
                     }
                     svg.lane-track viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label={ (lane.name) @if !lane.hint.is_empty() { " · " (lane.hint) } ": " (super::fmt::plural_s(lane.marks.len() as i64, "request")) } {
