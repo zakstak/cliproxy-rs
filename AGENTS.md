@@ -24,6 +24,7 @@ independent build target or an actual external consumer requires one.
 - `crates/cliproxy-internal/src/gateway`: axum routes, client auth, management API and HTTP response handling.
 - `crates/cliproxy-internal/src/runtime`: credential selection, scheduling, refresh, model registration and request lifecycle.
 - `crates/cliproxy-internal/src/providers`: Claude, Codex, xAI and Meta upstream I/O, authentication and provider profiles.
+- `crates/cliproxy-internal/src/net`: the HTTP and WebSocket client every upstream uses (hyper over rustls on ring), and the shared TLS configuration. The build needs only the Rust toolchain and the system C compiler and linker; `crates/cliproxy/tests/build_dependencies.rs` keeps BoringSSL, aws-lc, OpenSSL, cmake and bindgen out of `Cargo.lock`.
 - `crates/cliproxy-internal/src/translation`: format conversion and the client-rewrite entry point in `client.rs`.
 - `crates/cliproxy-internal/src/protocol`: byte-preserving JSON, payload rules, thinking, signatures and session identity.
 - `crates/cliproxy-internal/src/persistence`: the history store contract (`history`, with its conformance suite) and cooldown records. `storage` implements the history store in SQLite and PostgreSQL; `home` implements the Home control-plane protocol.
@@ -38,7 +39,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the request path and test l
 
 ## Rules
 
-- The full test suite is slow and memory-heavy (the BoringSSL build and the release link). While iterating, run the affected crate or a filter, for example `cargo test -p cliproxy-internal providers::xai`. Run fmt, `clippy -D warnings` and the whole suite locally before merging (see `CONTRIBUTING.md`). On a shared or small machine, add `CARGO_BUILD_JOBS=2 nice -n 19`.
+- The full test suite is slow and memory-heavy (many large test binaries and the release link). While iterating, run the affected crate or a filter, for example `cargo test -p cliproxy-internal providers::xai`. Run fmt, `clippy -D warnings` and the whole suite locally before merging (see `CONTRIBUTING.md`). On a shared or small machine, add `CARGO_BUILD_JOBS=2 nice -n 19`.
 - The PostgreSQL store tests run only when `CPA_TEST_PG_BIN` names a PostgreSQL `bin` directory; with `CPA_TEST_NO_SKIP=1`, a missing cluster fails instead of skipping. Run the suite with external network access blocked and loopback available.
 - Choose case handling from the input's contract. Use Rust's Unicode case conversion for Unicode text and ASCII methods for protocol tokens or an explicitly ASCII comparison. Existing simple-case adapters remain where configuration, saved credentials, or shared identities depend on their behavior; Go's case tables are not a reason to require them for new code. Do not change an existing identity or trust comparison without checking its callers and compatibility requirements.
 - Request bodies are forwarded byte for byte unless a ported rule rewrites them. Never re-serialize JSON just to pass it through.

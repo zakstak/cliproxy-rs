@@ -119,7 +119,6 @@ unshare --user --map-current-user --net --keep-caps sh -c '
 '
 ```
 
-Use the installed CMake binary if the shell's CMake shim has no selected version.
 Downloaded test-only PostgreSQL binaries can be extracted under a temporary directory;
 no system database service is needed.
 

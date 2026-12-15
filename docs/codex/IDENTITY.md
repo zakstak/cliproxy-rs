@@ -55,15 +55,20 @@ The pinned first-party HTTP client uses reqwest with rustls and aws-lc-rs
 `tokio-tungstenite` with rustls (`Cargo.toml:541-543`). Neither the source nor
 OpenAI's documentation requires a Chrome ClientHello.
 
-cliproxy-rs uses BoringSSL through wreq for `https://chatgpt.com`, without a browser
-emulation profile. It does not copy the first-party rustls fingerprint. The local
+cliproxy-rs uses rustls with the ring provider for `https://chatgpt.com`, as for every
+upstream, without a browser emulation profile. The first-party client's rustls uses
+aws-lc-rs, so the two ClientHellos share rustls's structure, including its shuffled
+extension order, but not necessarily every cipher suite or key-exchange group; the
+proxy does not copy them. The local
 `codex_tls_tests::chatgpt_clienthello_has_no_browser_fingerprint` regression checks
-for browser-only extensions and preserves HTTP/2, HTTP/1.1, and TLS 1.3/1.2 support.
+for browser-only extensions and a stable extension set, and preserves HTTP/2,
+HTTP/1.1, and TLS 1.3/1.2 support.
 
 The chatgpt.com client uses an explicit configured proxy or connects directly. It
 does not use environment proxies or follow redirects. Client caches are bounded
 64-entry LRUs, keyed by effective proxy, keep-alive setting, and handshake bound.
-`requests.tls-handshake-timeout-seconds` bounds connection setup.
+`requests.tls-handshake-timeout-seconds` bounds each TLS handshake, as Go's
+`TLSHandshakeTimeout` does.
 
 Ordinary requests reuse up to two idle chatgpt.com connections per host and proxy
 for 90 seconds, with HTTP/2 multiplexing. Set

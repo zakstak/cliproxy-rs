@@ -17,10 +17,10 @@ This fork, [zakstak/cliproxy-rs](https://github.com/zakstak/cliproxy-rs), uses l
 
 ## From source
 
-Build this fork on a Linux host. You need a Rust toolchain (stable, 1.88 or newer) and the tools to build BoringSSL: `cmake`, `clang` and `perl`. On Debian or Ubuntu:
+Build this fork on a Linux host. You need a Rust toolchain (stable, 1.88 or newer) and a C compiler and linker; no `cmake`, `clang` or `perl`. On Debian or Ubuntu:
 
 ```sh
-sudo apt-get install -y build-essential cmake clang perl git
+sudo apt-get install -y build-essential git
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
@@ -48,7 +48,7 @@ The dashboard in `ui/dist` is committed, so Node is not needed for a normal buil
 
 ## Docker
 
-The repository's `Dockerfile` builds the binary and copies it into a small Debian image that runs as an unprivileged user (uid and gid 10001). The build compiles BoringSSL and needs about 2 GB of memory; on a small machine add `--build-arg BUILD_JOBS=1`. This is also how to run the proxy on Windows and macOS; see [Windows and macOS: run the Linux container](#windows-and-macos-run-the-linux-container).
+The repository's `Dockerfile` builds the binary and copies it into a small Debian image that runs as an unprivileged user (uid and gid 10001). The release link needs about 2 GB of memory; on a small machine add `--build-arg BUILD_JOBS=1`. This is also how to run the proxy on Windows and macOS; see [Windows and macOS: run the Linux container](#windows-and-macos-run-the-linux-container).
 
 On a Linux host, a bind mount keeps the config and credentials in a folder you can read:
 

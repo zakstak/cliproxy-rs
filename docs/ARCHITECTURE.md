@@ -24,6 +24,15 @@ The converters and streaming translators live together under `translation/`.
 The native Codex route keeps its own byte-preserving request boundary, as required
 by [the Codex contract](codex/CONTRACT.md).
 
+Every upstream exchange, management call and test peer uses `net::Client`: hyper's
+HTTP/1.1 and HTTP/2 connections over rustls with the ring provider, with the crate's
+own dialing (DNS overrides for tests, HTTP `CONNECT`, forwarding and SOCKS5 proxies),
+connection pool, header ordering and WebSocket handshakes. `providers::proxy` builds
+the Go-transport clients per effective proxy, `providers::tls` the Claude clients and
+`providers::codex_tls` the chatgpt.com clients on top of it. The HTTPS listener,
+Home's mTLS, the media relay's HTTPS proxy dialer and PostgreSQL use rustls through
+`net::tls` too. No ClientHello imitates another client's.
+
 Providers return the execution response or stream. Dispatch and the handler render
 the client response and settle the lease. Upstream capture goes through
 `gateway/request_logging.rs`; provider code must not log captured bytes itself.
@@ -35,6 +44,7 @@ the client response and settle the lease. Upstream capture goes through
 | HTTP routes, client auth and management | `gateway` |
 | Credential lifecycle, scheduling and registration | `runtime` |
 | Upstream authentication and I/O | `providers` |
+| HTTP and WebSocket client, TLS configuration | `net` |
 | Client/provider format conversion | `translation` |
 | JSON span editing, payload rules, thinking and signatures | `protocol` |
 | Config documents, credentials and execution envelopes | `config`, `credential`, `execution`, `format` |

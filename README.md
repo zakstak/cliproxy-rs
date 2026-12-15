@@ -61,7 +61,7 @@ Provider documentation, first-party clients, and verified wire behaviour decide 
 
 [Documentation index](docs/README.md) links setup, configuration, client settings, routing, telemetry, and the Codex contract. [CONTRIBUTING.md](CONTRIBUTING.md) covers local checks, [ui/README.md](ui/README.md) covers the dashboard, and [FORK.md](docs/FORK.md) covers branches and upstream integration.
 
-The Rust workspace is under `crates/`. Tests use loopback mock upstreams and private credential directories. Run checks locally; this fork has no GitHub Actions workflows.
+The Rust workspace is under `crates/`. Building it needs only the Rust toolchain and a C compiler and linker: every TLS connection, upstream or listener, uses rustls with the ring provider, and no upstream ClientHello imitates another client's. Tests use loopback mock upstreams and private credential directories. Run checks locally; this fork has no GitHub Actions workflows.
 
 ```sh
 cargo fmt --all --check
