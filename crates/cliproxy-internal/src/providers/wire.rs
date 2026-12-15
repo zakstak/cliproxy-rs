@@ -1,5 +1,5 @@
-//! Ordered HTTP/1 headers for Claude OAuth acquisition (auth/claude/utls_transport.go),
-//! written in title case like every HTTP/1.1 header name ([`crate::net`]).
+//! Ordered/cased HTTP/1 headers for Claude OAuth acquisition (auth/claude/utls_transport.go),
+//! written as spelled here ([`crate::net::RequestBuilder::header_order`]).
 //! The Messages/count_tokens order lives in claude/headers.rs.
 
 pub(crate) const OAUTH_TOKEN: &[&str] = &[

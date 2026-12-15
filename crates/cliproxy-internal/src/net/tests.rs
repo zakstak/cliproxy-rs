@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Reads one HTTP/1.1 request head (and a Content-Length body) from `io`.
+/// Reads one HTTP/1.1 request head and its body (Content-Length or chunked) from `io`.
 async fn read_request<S: tokio::io::AsyncRead + Unpin>(io: &mut BufReader<S>) -> Option<(Vec<String>, Vec<u8>)> {
     let mut lines = Vec::new();
     loop {
@@ -20,13 +20,27 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(io: &mut BufReader<S>) ->
         }
         lines.push(line);
     }
-    let length = lines
-        .iter()
-        .find_map(|l| {
-            l.split_once(':')
-                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        })
-        .map_or(0, |(_, v)| v.trim().parse().unwrap());
+    let header = |name: &str| {
+        lines
+            .iter()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        let mut body = Vec::new();
+        loop {
+            let mut size = String::new();
+            io.read_line(&mut size).await.ok()?;
+            let size = usize::from_str_radix(size.trim(), 16).ok()?;
+            let mut chunk = vec![0; size + 2];
+            io.read_exact(&mut chunk).await.ok()?;
+            if size == 0 {
+                return Some((lines, body));
+            }
+            body.extend_from_slice(&chunk[..size]);
+        }
+    }
+    let length = header("content-length").map_or(0, |v| v.parse().unwrap());
     let mut body = vec![0; length];
     io.read_exact(&mut body).await.ok()?;
     Some((lines, body))
@@ -518,4 +532,84 @@ async fn a_refused_http2_stream_is_resent_once_on_a_new_connection() {
     let error = client.post(&url).body(streamed).send().await.unwrap_err();
     assert!(error.is_request(), "{error:?}");
     assert_eq!(streams.load(SeqCst), 3, "a streamed body is not resent");
+}
+
+/// `header_order` spellings reach the wire exactly, mixed case included, request after
+/// request on one kept connection (a streamed, chunked body in between), while names it
+/// does not list and requests without an order stay in title case.
+#[tokio::test]
+async fn http1_names_keep_the_spellings_the_request_lists() {
+    let (addr, mut seen, connections) = recording_peer().await;
+    let client = Client::new();
+    let url = format!("http://{addr}/v1/messages?beta=true");
+    let claude = || {
+        client
+            .post(&url)
+            .header("x-api-key", "fake-key")
+            .header("anthropic-version", "2023-06-01")
+            .header("x-stainless-os", "Linux")
+            .header("x-unlisted", "1")
+            .header_order(&[
+                "Host",
+                "X-Stainless-OS",
+                "anthropic-version",
+                "x-api-key",
+                "Content-Length",
+            ])
+            .body("{}")
+    };
+    claude().send().await.unwrap().bytes().await.unwrap();
+    let want = [
+        "POST /v1/messages?beta=true HTTP/1.1".to_owned(),
+        format!("Host: {addr}"),
+        "X-Stainless-OS: Linux".into(),
+        "anthropic-version: 2023-06-01".into(),
+        "x-api-key: fake-key".into(),
+        "Content-Length: 2".into(),
+        "X-Unlisted: 1".into(),
+    ];
+    assert_eq!(seen.recv().await.unwrap(), want);
+
+    let streamed = Body::wrap_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
+        Bytes::from_static(b"x-api-key: in a chunk"),
+    )]));
+    client
+        .post(&url)
+        .header("x-app", "cli")
+        .body(streamed)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let head = seen.recv().await.unwrap();
+    assert!(head.contains(&"X-App: cli".to_owned()), "{head:?}");
+    assert!(head.contains(&"Transfer-Encoding: chunked".to_owned()), "{head:?}");
+
+    claude().send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(seen.recv().await.unwrap(), want);
+    assert_eq!(connections.load(SeqCst), 1, "one kept connection");
+}
+
+/// A plain-HTTP request forwarded to a proxy (absolute form) keeps its spellings too.
+#[tokio::test]
+async fn forwarded_requests_keep_their_spellings() {
+    let (proxy, mut seen, _) = recording_peer().await;
+    let client = Client::builder().proxy(format!("http://{proxy}")).build().unwrap();
+    client
+        .get("http://origin.invalid/p")
+        .header("anthropic-beta", "b")
+        .header_order(&["anthropic-beta", "Host"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.recv().await.unwrap(),
+        [
+            "GET http://origin.invalid/p HTTP/1.1",
+            "anthropic-beta: b",
+            "Host: origin.invalid",
+        ]
+    );
 }

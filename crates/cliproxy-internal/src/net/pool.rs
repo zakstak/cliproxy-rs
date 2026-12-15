@@ -25,7 +25,8 @@ pub(crate) fn key(uri: &Uri) -> Key {
 }
 
 pub(crate) enum Sender {
-    H1(http1::SendRequest<super::Body>),
+    /// The sender and the spellings queue of its connection's writer.
+    H1(http1::SendRequest<super::Body>, super::case::Spellings),
     H2(http2::SendRequest<super::Body>),
 }
 
@@ -90,7 +91,7 @@ impl Pool {
                 idle.since = now;
                 match &idle.sender {
                     Sender::H2(sender) => Some(Sender::H2(sender.clone())),
-                    Sender::H1(_) => None,
+                    Sender::H1(..) => None,
                 }
             }
             None => conns.pop().map(|idle| idle.sender),
@@ -130,12 +131,14 @@ impl Pool {
         &self,
         key: Key,
         sender: http1::SendRequest<super::Body>,
+        spellings: super::case::Spellings,
         response: http::Response<hyper::body::Incoming>,
     ) -> http::Response<super::Body> {
         let release = self.keeps().then(|| Release {
             pool: Arc::downgrade(&self.inner),
             key,
             sender,
+            spellings,
         });
         response.map(|body| super::Body::wrap(Returning::new(body, release)))
     }
@@ -145,6 +148,7 @@ struct Release {
     pool: Weak<Inner>,
     key: Key,
     sender: http1::SendRequest<super::Body>,
+    spellings: super::case::Spellings,
 }
 
 /// A response body that hands its connection back at its end.
@@ -166,7 +170,7 @@ impl Returning {
         if let Some(release) = self.release.take()
             && let Some(pool) = release.pool.upgrade()
         {
-            pool.put(release.key, Sender::H1(release.sender));
+            pool.put(release.key, Sender::H1(release.sender, release.spellings));
         }
     }
 }
@@ -244,7 +248,7 @@ async fn sweep(pool: Weak<Inner>, timeout: Duration) {
 
 fn is_closed(sender: &Sender) -> bool {
     match sender {
-        Sender::H1(s) => s.is_closed(),
+        Sender::H1(s, _) => s.is_closed(),
         Sender::H2(s) => s.is_closed(),
     }
 }
