@@ -96,6 +96,9 @@ pub struct SteeringInput {
     /// Whether the connection's or the process's client frame budget is spent: a frame
     /// that would wait in this stream's create queue then ends the connection.
     spent: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Whether the downstream reader already ended the connection over that budget: a
+    /// frame still queued then never goes on.
+    input_ended: Box<dyn Fn() -> bool + Send + Sync>,
     /// Fires when the server starts draining for shutdown ([`SteeringInput::draining`]).
     draining: Arc<crate::execution::DrainAdmission>,
 }
@@ -110,6 +113,7 @@ impl SteeringInput {
             enabled: Box::new(enabled),
             admission: Box::new(|| None),
             spent: Box::new(|| false),
+            input_ended: Box::new(|| false),
             draining: Arc::default(),
         }
     }
@@ -123,8 +127,13 @@ impl SteeringInput {
     /// The client frame budget (`docs/codex/CONTRACT.md`, the duplex queue bounds). Frames
     /// waiting in the stream keep their charge, so they count against it.
     #[must_use]
-    pub(crate) fn frame_budget(mut self, spent: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+    pub(crate) fn frame_budget(
+        mut self,
+        spent: impl Fn() -> bool + Send + Sync + 'static,
+        ended: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
         self.spent = Box::new(spent);
+        self.input_ended = Box::new(ended);
         self
     }
 
@@ -1053,7 +1062,9 @@ impl Duplex {
 
     /// One client frame (the writer's input loop).
     fn client(&mut self, frame: Option<Bytes>) {
-        let Some(frame) = frame else {
+        // A frame queued before the reader ended the connection over the frame budget is
+        // the client gone, not new input.
+        let Some(frame) = frame.filter(|_| !(self.input.input_ended)()) else {
             // The downstream reader stopped: Go's writer fails with `context.Canceled`,
             // a connection error that does not cool the credential. Responses still
             // running are the client's cancellation, not this error.

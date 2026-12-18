@@ -972,6 +972,54 @@ async fn input_failure_is_a_connection_error() {
     up.finish().await;
 }
 
+/// A frame still queued when the downstream reader ended the connection over the frame
+/// budget never reaches the upstream: the duplex reads it as the client gone.
+#[tokio::test]
+async fn a_frame_queued_after_the_reader_ended_never_goes_upstream() {
+    use std::sync::atomic::AtomicBool;
+    let up = Scripted::start(|mut c: Peer| async move {
+        c.read().await;
+        c.write(r#"{"type":"response.created","response":{"id":"r1"}}"#).await;
+        c.write(r#"{"type":"response.completed","response":{"id":"r1","output":[]}}"#)
+            .await;
+        if let Ok(Some(Ok(AxMessage::Text(text)))) = tokio::time::timeout(Duration::from_secs(2), c.socket.recv()).await
+        {
+            c.error(format!("a frame queued after the reader ended went upstream: {text}"));
+        }
+    })
+    .await;
+    let session = "duplex-ended-session";
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut client = Client::new(session);
+    client.executor.attach_steering(
+        session,
+        SteeringInput::new(client.frames.clone(), |_| true).frame_budget(|| false, {
+            let ended = ended.clone();
+            move || ended.load(Ordering::SeqCst)
+        }),
+    );
+    let mut stream = client
+        .start(&up.url, r#"{"model":"duplex-ended-model","input":[]}"#, Format::Codex)
+        .await;
+    let mut error = None;
+    while let Some(chunk) = next(&mut stream).await {
+        match chunk {
+            Ok(chunk) if get(&chunk, "type") == "response.completed" => {
+                ended.store(true, Ordering::SeqCst);
+                client
+                    .send(r#"{"type":"response.create","model":"duplex-ended-model","input":[]}"#)
+                    .await;
+                let (closed, _) = tokio::sync::mpsc::channel(1);
+                drop(std::mem::replace(&mut client.input, closed));
+            }
+            Ok(_) => {}
+            Err(e) => error = Some(e),
+        }
+    }
+    assert!(error.is_some(), "the stream ends as for a client that left");
+    up.finish().await;
+}
+
 /// Upstream capture in the duplex (`codex_websockets_duplex.go`): each frame the writer
 /// sends is `api.websocket.request` with only the URL, method, body, provider and
 /// account ID; each upstream message is recorded as received.

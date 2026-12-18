@@ -700,11 +700,13 @@ impl Client {
     /// before the client left would start a turn that the cancellation ends at once;
     /// skip it.
     async fn next(&mut self) -> Option<Bytes> {
-        let Self { frames, ended, .. } = self;
+        let Self {
+            frames, ended, budgets, ..
+        } = self;
         tokio::select! {
             biased;
             () = gone(ended) => None,
-            frame = async { frames.lock().await.recv().await } => frame,
+            frame = async { frames.lock().await.recv().await } => frame.filter(|_| !budgets.ended()),
         }
     }
 
@@ -804,6 +806,9 @@ fn retain_frame(bytes: Bytes, connection: &Arc<FrameBudget>, shared: &Arc<FrameB
 struct FrameBudgets {
     connection: Arc<FrameBudget>,
     shared: Arc<FrameBudget>,
+    /// The reader ended the connection over a budget: queued frames are dropped, not
+    /// handed to a turn.
+    ended: Arc<AtomicBool>,
 }
 
 impl FrameBudgets {
@@ -811,7 +816,16 @@ impl FrameBudgets {
         Self {
             connection: FrameBudget::new(CONNECTION_FRAME_BYTES),
             shared,
+            ended: Arc::default(),
         }
+    }
+
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     fn retain(&self, frame: Bytes) -> Bytes {
@@ -884,12 +898,17 @@ async fn read_input(
         }
         if frames.capacity() < frames.max_capacity() && budgets.spent() {
             drop(frame);
+            // Ended before the error is written, which can wait on the writer: no frame
+            // still queued may start a turn meanwhile.
+            budgets.end();
+            ended.send_replace(Some(INPUT_OVER_BUDGET.to_owned()));
+            drop((ended, frames));
             let event = input_over_budget();
             let _ = tokio::time::timeout(TERMINAL_WRITE, async {
                 control.writer.lock().await.send(Message::Text(event.into())).await
             })
             .await;
-            break INPUT_OVER_BUDGET.to_owned();
+            return;
         }
         tokio::select! {
             biased;
@@ -905,6 +924,28 @@ async fn read_input(
 #[cfg(test)]
 mod frame_budget_tests {
     use super::*;
+
+    /// Once the reader ended the connection over the budget, a frame still queued
+    /// starts no turn, even before the reader's end is published.
+    #[tokio::test]
+    async fn a_connection_ended_over_budget_hands_out_no_queued_frame() {
+        let (tx, rx) = mpsc::channel(4);
+        let (ended_tx, ended) = watch::channel(None);
+        let budgets = FrameBudgets::new(FrameBudget::new(100));
+        let mut client = Client {
+            frames: Arc::new(tokio::sync::Mutex::new(rx)),
+            ended,
+            stop: Arc::new(Notify::new()),
+            reader: tokio::spawn(async {}),
+            budgets: budgets.clone(),
+        };
+        tx.send(Bytes::from_static(b"first")).await.unwrap();
+        assert_eq!(client.next().await.as_deref(), Some(&b"first"[..]));
+        tx.send(Bytes::from_static(b"queued")).await.unwrap();
+        budgets.end();
+        assert_eq!(client.next().await, None);
+        drop((tx, ended_tx));
+    }
 
     /// A test's budget goes with its runtime, so a later runtime at the same address
     /// never inherits it.
@@ -936,6 +977,7 @@ mod frame_budget_tests {
         let budgets = FrameBudgets {
             connection: FrameBudget::new(10),
             shared: FrameBudget::new(15),
+            ended: Arc::default(),
         };
         let frame = budgets.retain(Bytes::from_static(b"0123456789ab"));
         let alias = frame.clone();
@@ -1350,7 +1392,13 @@ impl Connection {
                     .admission(move || {
                         super::overload::check(&rt.config()).map(|busy| refusals.made(Bytes::from(busy.websocket())))
                     })
-                    .frame_budget(move || budgets.spent());
+                    .frame_budget(
+                        {
+                            let budgets = budgets.clone();
+                            move || budgets.spent()
+                        },
+                        move || budgets.ended(),
+                    );
                 match &self.drain {
                     Some(drain) => input.draining(drain.admission()),
                     None => input,
