@@ -113,6 +113,96 @@ async fn overload_preserves_an_active_duplex_reply_and_allows_a_retry_on_the_sam
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A connection the reader ends over the frame budget, with a turn in flight, says why
+/// in its request log instead of the generic client cancellation.
+#[tokio::test]
+async fn an_over_budget_end_is_logged_with_its_cause() {
+    use futures_util::StreamExt;
+    use wreq::ws::message::Message as WsMessage;
+
+    let upstream = serve(axum::Router::new().fallback(|| async {
+        let head = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            ))
+        });
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(head.chain(futures_util::stream::pending())),
+        )
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cpa-ws-over-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::parse(&format!(
+        "auth-dir: {}\nobservability: {{logs: {{request-log: true}}}}\ncodex-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    models:\n      - name: gpt-fixture\n",
+        dir.join("auths").display()
+    ))
+    .unwrap();
+    let credentials = crate::config::credentials::from_config(&cfg);
+    let rt = Arc::new(crate::gateway::testing::runtime(
+        cfg,
+        credentials,
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+            codex: crate::providers::codex::CodexExecutor::new().unwrap(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    ));
+    crate::gateway::websocket::test_budget::set(&rt, 1);
+    let management = crate::gateway::management::Management::with_options(
+        rt.clone(),
+        dir.join("config.yaml"),
+        crate::gateway::management::Options {
+            log_dir: Some(dir.clone()),
+            management_password: Some(String::new()),
+            ..Default::default()
+        },
+    );
+    let proxy = serve(crate::gateway::request_logging::router(&management, router(rt))).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let create = r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+    socket.send(WsMessage::text(create)).await.unwrap();
+    let created = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap();
+    assert!(matches!(&created, Some(Ok(WsMessage::Text(t))) if t.as_str().contains("response.created")));
+    socket.send(WsMessage::text(create)).await.unwrap();
+    socket.send(WsMessage::text(create)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(message)) = socket.next().await {
+            if matches!(message, WsMessage::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the connection ends");
+    drop(socket);
+    let log = written_log(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let disconnect = log
+        .split("Event: websocket.disconnect\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no disconnect in\n{log}"));
+    assert!(
+        disconnect.starts_with("websocket input exceeds the frame budget"),
+        "{disconnect}"
+    );
+    assert!(
+        !log.contains("Gateway busy"),
+        "the local error is not logged as a response"
+    );
+}
+
 /// A steering connection's duplex stream keeps its bootstrap request for the
 /// connection's life, but not the client's frame: once responses are done and the
 /// connection idles, no client frame bytes stay charged.

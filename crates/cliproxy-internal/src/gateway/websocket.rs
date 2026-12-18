@@ -901,6 +901,11 @@ async fn read_input(
             // Ended before the error is written, which can wait on the writer: no frame
             // still queued may start a turn meanwhile.
             budgets.end();
+            tracing::warn!(
+                connection_bytes = budgets.connection.used.load(Ordering::Acquire),
+                process_bytes = budgets.shared.used.load(Ordering::Acquire),
+                "ending a Responses WebSocket connection: {INPUT_OVER_BUDGET}"
+            );
             ended.send_replace(Some(INPUT_OVER_BUDGET.to_owned()));
             drop((ended, frames));
             let event = input_over_budget();
@@ -1489,9 +1494,11 @@ impl Connection {
                     close_for_upstream_loss(&mut sink, &error, self.codex_client).await;
                     break;
                 }
-                // The client left mid-turn: Go's forward returns the cancelled context.
+                // The client left mid-turn: Go's forward returns the cancelled context. A
+                // connection the reader ended over the frame budget says so instead.
                 Err(Stop::Left) => {
-                    sink.terminate("context canceled");
+                    let over_budget = client.close_text().filter(|cause| cause == INPUT_OVER_BUDGET);
+                    sink.terminate(over_budget.as_deref().unwrap_or("context canceled"));
                     break;
                 }
                 Err(Stop::Closing) => {
