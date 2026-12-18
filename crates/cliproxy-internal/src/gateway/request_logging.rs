@@ -186,7 +186,7 @@ async fn capture(State(state): State<CaptureState>, mut request: Request, next: 
             status: 200,
             unrouted: false,
             response_headers: HeaderMap::new(),
-            response: Vec::new(),
+            response: Section::new(),
             response_body: Section::new(),
             response_spool: None,
             streaming: false,
@@ -328,7 +328,7 @@ async fn capture_response(sink: RequestLog, head: bool, mut response: Response) 
         let body = std::mem::replace(response.body_mut(), Body::empty());
         if let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await {
             if let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-                record.response.extend_from_slice(&bytes);
+                record.response.append(&record.state.dir, &bytes);
             }
             *response.body_mut() = Body::from(bytes);
         }
@@ -997,10 +997,12 @@ impl HttpBody for ResponseBody {
                     }
                 }
             } else if let Some(record) = self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                // A body that does not stream, or a stream whose spool could not be
+                // made: a section, so either keeps at most SECTION_MEMORY in memory.
                 let config = record.state.rt.config();
                 if self.buffer || setting(&config, "request-log").and_then(serde_yaml_ng::Value::as_bool) == Some(true)
                 {
-                    record.response.extend_from_slice(bytes);
+                    record.response.append(&record.state.dir, bytes);
                 }
             }
         }
@@ -1114,6 +1116,24 @@ struct Spool {
     file: File,
 }
 
+/// Log directories where a test makes every spool creation fail.
+#[cfg(test)]
+mod failing_spools {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+    pub(super) fn add(dir: &Path) {
+        DIRS.lock().unwrap().insert(dir.to_path_buf());
+    }
+
+    pub(super) fn contains(dir: &Path) -> bool {
+        DIRS.lock().unwrap().contains(dir)
+    }
+}
+
 /// What a fallback spool is named during the moment between its creation and its
 /// removal, where `O_TMPFILE` is unavailable. [`sweep_spools`] removes any such name a
 /// killed process left.
@@ -1123,6 +1143,10 @@ const SPOOL_CHUNK: usize = 64 << 10;
 
 impl Spool {
     fn new(dir: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        if failing_spools::contains(dir) {
+            return Err(io::Error::other("spool creation fails in this test"));
+        }
         std::fs::create_dir_all(dir)?;
         let file = match unnamed(dir) {
             Ok(file) => file,
@@ -1464,8 +1488,10 @@ struct Record {
     /// The response came from a NoRoute fallback ([`Unrouted`]).
     unrouted: bool,
     response_headers: HeaderMap,
-    /// A response body that does not stream, while the response runs.
-    response: Vec<u8>,
+    /// The response body while the response runs, unless it streams to
+    /// `response_spool`: a body that does not stream, or a stream whose spool could not
+    /// be made.
+    response: Section,
     /// That body as the log shows it, decoded when the log is written.
     response_body: Section,
     response_spool: Option<Spool>,
@@ -1524,11 +1550,14 @@ impl Record {
             (self.request_body, self.request_undecoded) = (body, undecoded);
         }
         let decompress_error = if !self.streaming {
-            let raw = Raw::Owned(std::mem::take(&mut self.response));
+            let raw = Raw::Section(std::mem::replace(&mut self.response, Section::new()));
             let (body, error) = decode_logged(raw, &self.response_headers, false, None, &dir).await;
             self.response_body = body;
             error
         } else {
+            // A stream without a spool kept what its section could; a section that lost
+            // bytes says so in the log.
+            self.response_body = std::mem::replace(&mut self.response, Section::new());
             None
         };
         if self.redact_sdp {
@@ -2310,8 +2339,6 @@ const UNDECODED_SDP: &[u8] =
 enum Raw<'a> {
     /// Bytes the request still holds; the log keeps a copy only in its section.
     Slice(&'a [u8]),
-    /// A buffer the log already owns.
-    Owned(Vec<u8>),
     Section(Section),
 }
 
@@ -2319,7 +2346,6 @@ impl Raw<'_> {
     fn is_empty(&self) -> bool {
         match self {
             Self::Slice(bytes) => bytes.is_empty(),
-            Self::Owned(bytes) => bytes.is_empty(),
             Self::Section(section) => section.is_empty(),
         }
     }
@@ -2327,7 +2353,6 @@ impl Raw<'_> {
     fn reader(&self) -> io::Result<Pin<Box<dyn tokio::io::AsyncBufRead + Send + '_>>> {
         match self {
             Self::Slice(bytes) => Ok(Box::pin(*bytes)),
-            Self::Owned(bytes) => Ok(Box::pin(&bytes[..])),
             Self::Section(section) => section.reader(),
         }
     }
@@ -2340,7 +2365,6 @@ impl Raw<'_> {
                 section.append(dir, bytes);
                 section
             }
-            Self::Owned(bytes) => Section::from_vec(bytes),
             Self::Section(section) => section,
         }
     }
@@ -2580,14 +2604,14 @@ mod tests {
     /// The production decoder over an in-memory body, read back whole for assertions.
     async fn decode_request(raw: Vec<u8>, headers: &HeaderMap, limit: u64) -> (Vec<u8>, bool) {
         let dir = scratch();
-        let (body, undecoded) = decode_logged_request(Raw::Owned(raw), headers, limit, &dir).await;
+        let (body, undecoded) = decode_logged_request(Raw::Slice(&raw), headers, limit, &dir).await;
         std::fs::remove_dir_all(dir).unwrap();
         (contents(&body), undecoded)
     }
 
     async fn decode(raw: Vec<u8>, headers: &HeaderMap, request: bool, limit: Option<u64>) -> (Vec<u8>, Option<String>) {
         let dir = scratch();
-        let (body, error) = decode_logged(Raw::Owned(raw), headers, request, limit, &dir).await;
+        let (body, error) = decode_logged(Raw::Slice(&raw), headers, request, limit, &dir).await;
         std::fs::remove_dir_all(dir).unwrap();
         (contents(&body), error)
     }
@@ -5210,6 +5234,64 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&content[..400.min(content.len())])
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stream whose spool cannot be made keeps a bounded head in its section, and the
+    /// log says how much of the rest it dropped, instead of growing in memory or
+    /// writing an empty response.
+    #[tokio::test]
+    async fn a_stream_without_a_spool_stays_bounded_and_says_so() {
+        use futures_util::StreamExt;
+        let dir = scratch();
+        failing_spools::add(&dir);
+        let state = management(&dir, true, false);
+        let chunk = vec![b'e'; 16 << 10];
+        const CHUNKS: usize = 40;
+        let app = axum::Router::new().fallback({
+            let chunk = chunk.clone();
+            move |axum::Extension(log): axum::Extension<RequestLog>| {
+                let chunk = chunk.clone();
+                async move {
+                    let stream = futures_util::stream::iter(0..CHUNKS).map(move |i| {
+                        if i + 1 == CHUNKS {
+                            let locked = log.0.lock().unwrap();
+                            let record = locked.as_ref().unwrap();
+                            assert!(record.streaming && record.response_spool.is_none());
+                            assert!(record.response.memory.len() <= SECTION_MEMORY);
+                        }
+                        Ok::<_, io::Error>(Bytes::from(chunk.clone()))
+                    });
+                    ([("content-type", "text/event-stream")], Body::from_stream(stream))
+                }
+            }
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/fixture")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), CHUNKS * chunk.len(), "the client gets the whole stream");
+        let mut content = String::new();
+        for _ in 0..500 {
+            if let [log] = &logs(&dir)[..] {
+                content = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+                if content.contains("[LOG SECTION INCOMPLETE") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let kept = SECTION_MEMORY / chunk.len() * chunk.len();
+        let lost = CHUNKS * chunk.len() - kept;
+        let expected = format!(
+            "\n{}\n[LOG SECTION INCOMPLETE: {lost} bytes were dropped because the capture spool could not be written]",
+            "e".repeat(kept)
+        );
+        assert!(content.contains(&expected), "{}", &content[..content.len().min(600)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
