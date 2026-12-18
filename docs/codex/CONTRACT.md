@@ -881,16 +881,21 @@ bounded:
 The proxy reads client frames only while the write queue has room, so a stalled
 upstream backpressures the client. A full queue ends the connection with a local error.
 The downstream reader also counts the bytes of every decoded client frame until the
-last reference to it is gone. It never waits on that count, so a close or a
-`response.interrupt` is always read. A frame that would wait behind input the
-connection has not yet handed to a turn (in the reader's queue, or a create or steer
-waiting in a duplex stream, which keeps the frame's charge), while the connection holds 128 MiB or the process holds 512 MiB of
-frames, ends the connection: the client gets a local 503 `error` event with
-`websocket_connection_limit_reached`, which the pinned client retries (a duplex
-stream ends with a local connection error, as for its create bound), and nothing
-queued reaches the upstream. A frame with nothing ahead of it is always accepted, so
-required input or a steer for the response in flight never fails because of another
-connection's input.
+last reference to it is gone. The reader never waits on that count. It does wait while
+its own queue holds 16 frames that no turn has taken yet, as it did before the budget
+existed: a close or a `response.interrupt` sent behind 16 queued frames is read only
+once a turn takes one of them.
+
+A frame that would wait behind input the connection has not yet handed to a turn ends
+the connection while the connection holds 128 MiB or the process holds 512 MiB of
+frames. That input is the reader's queue, or a create or steer that a duplex stream
+holds until steering settles, which keeps the frame's charge. The reader sends a local
+503 `error` event with `websocket_connection_limit_reached`, which the pinned client
+retries. A duplex stream ends with a local connection error, as for its create bound.
+Once the connection ends, no queued frame reaches the upstream. A frame with nothing
+ahead of it is always accepted. Required input or a steer that a duplex stream has to
+hold behind steering state can still end the connection when other connections have
+spent the process's budget.
 
 A steer is in flight from admission to the upstream writer until upstream releases it: a
 `response.steer.failed` for it, or, once accepted, the `response.created` of its
