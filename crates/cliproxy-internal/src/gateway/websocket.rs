@@ -1273,7 +1273,8 @@ impl Connection {
             };
         }
         socket.event("request", &frame);
-        let payload = String::from_utf8_lossy(&frame).into_owned();
+        // Borrows the frame unless it is not UTF-8: frames run to several megabytes.
+        let payload = String::from_utf8_lossy(&frame);
         let explicit_model = field(&payload, "model");
         let mut request_model = explicit_model.clone();
         if request_model.is_empty() {
@@ -1376,7 +1377,7 @@ impl Connection {
             // native still ends with this error, before anything is sent. A missing
             // previous response is the connection's state, not the frame's: it stays local.
             Err(error) if kind == CREATE && !is_prewarm && error.status != 409 => {
-                (payload.clone(), self.last_request.clone(), Some(error))
+                (payload.clone().into_owned(), self.last_request.clone(), Some(error))
             }
             Err(error) => {
                 // Request-shape errors keep the connection open.
@@ -1451,6 +1452,11 @@ impl Connection {
         let model = rawjson::get(&request, "model").str().to_owned();
         let attempt = self.attempt(&frame, &request, &model, fallback_error.as_ref(), &mut ctx);
         let started = pinging(socket, keepalive_interval(&cfg), attempt).await;
+        // The attempt took what it sends. Release the turn's own copies of the request
+        // before the response streams, which can take minutes: each is as large as the
+        // client's frame.
+        drop((payload, request, updated));
+        drop(frame);
         let forwarded = match started {
             Ok(started) => self.forward(socket, started, &cfg, &mut ctx).await,
             // No native attempt served the frame: the fallback's refusal stands, as an
