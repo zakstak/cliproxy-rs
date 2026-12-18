@@ -113,6 +113,79 @@ async fn overload_preserves_an_active_duplex_reply_and_allows_a_retry_on_the_sam
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A steering connection's duplex stream keeps its bootstrap request for the
+/// connection's life, but not the client's frame: once responses are done and the
+/// connection idles, no client frame bytes stay charged.
+#[tokio::test]
+async fn an_idle_steering_connection_holds_no_client_frames() {
+    use futures_util::StreamExt;
+    use wreq::ws::message::Message as WsMessage;
+
+    let upstream = serve(axum::Router::new().fallback(|ws: WebSocketUpgrade| async move {
+        ws.on_upgrade(|mut socket| async move {
+            while let Some(Ok(AxMessage::Text(_))) = socket.recv().await {
+                socket.send(AxMessage::Text(CREATED.into())).await.unwrap();
+                socket.send(AxMessage::Text(COMPLETED.into())).await.unwrap();
+            }
+        })
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cliproxy-idle-steering-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = Config::parse(&format!(
+        "auth-dir: '{dir}'\ncodex:\n  response-steering: true\n\
+         codex-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    websockets: true\n    models:\n      - name: gpt-fixture\n",
+        dir = dir.display(),
+    ))
+    .unwrap();
+    let credentials = crate::config::credentials::from_config(&config);
+    let rt = Arc::new(crate::gateway::testing::runtime(
+        config,
+        credentials,
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    ));
+    crate::gateway::websocket::test_budget::set(&rt, usize::MAX / 2);
+    let proxy = serve(router(rt.clone())).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let create = r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+    for _ in 0..2 {
+        socket.send(WsMessage::text(create)).await.unwrap();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(&frame, WsMessage::Text(t) if t.as_str().contains("response.completed")) {
+                break;
+            }
+        }
+    }
+    let mut held = usize::MAX;
+    for _ in 0..250 {
+        held = crate::gateway::websocket::test_budget::used(&rt);
+        if held == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(held, 0, "client frame bytes still charged on an idle connection");
+    drop(socket);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A duplex stream's busy refusal reaches the client after the running response, and,
 /// like a serial turn's refusal, never joins the request log.
 #[tokio::test]

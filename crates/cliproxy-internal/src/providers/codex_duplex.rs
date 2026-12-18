@@ -496,13 +496,19 @@ impl Duplex {
     ) -> ExecStream {
         // Turns on a session are serialised, so no other stream holds the frames.
         let frames = input.frames.clone().lock_owned().await;
-        let original = CodexBody::parse(&req.original_body).ok();
-        let initial_model = original
+        let initial_model = CodexBody::parse(&req.original_body)
+            .ok()
             .as_ref()
             .and_then(|b| b.get("model"))
             .and_then(|m| m.text())
             .unwrap_or_default()
             .into_owned();
+        // The stream keeps `req` for the connection's life but reads only its model and
+        // path: drop the bootstrap frame, so its bytes and its frame-budget charge go
+        // once upstream has it.
+        let mut req = req;
+        req.body = Bytes::new();
+        req.original_body = Bytes::new();
         let (writes, queue) = mpsc::channel(WRITE_QUEUE);
         let writer = tokio::spawn(write_loop(
             turn.conn.clone(),
