@@ -48,7 +48,7 @@
 //! state is never repeated.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,7 +70,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::gateway::dispatch;
 use crate::gateway::websocket_requests::{
@@ -116,10 +116,15 @@ const MAX_MESSAGE: usize = crate::gateway::MAX_REQUEST_BYTES;
 const TERMINAL_WRITE: Duration = Duration::from_secs(1);
 /// `readResponsesWebsocketInput`'s queue: client frames backpressure the client.
 const INPUT_QUEUE: usize = 16;
-const FRAME_BUDGET_UNIT: usize = 64 << 10;
-const CONNECTION_FRAME_PERMITS: usize = 2 * MAX_MESSAGE / FRAME_BUDGET_UNIT;
-const SHARED_FRAME_PERMITS: usize = 8 * MAX_MESSAGE / FRAME_BUDGET_UNIT;
-static FRAME_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(SHARED_FRAME_PERMITS)));
+/// Bytes of client frames one connection holds (queued or still referenced by its turn)
+/// before its reader waits to read another behind frames still queued.
+const CONNECTION_FRAME_BYTES: usize = 2 * MAX_MESSAGE;
+/// The same bound across every connection of the process.
+const SHARED_FRAME_BYTES: usize = 8 * MAX_MESSAGE;
+static SHARED_FRAMES: LazyLock<Arc<FrameBudget>> = LazyLock::new(|| FrameBudget::new(SHARED_FRAME_BYTES));
+/// How often a waiting reader looks again whether its turn emptied the queue: taking a
+/// frame off the queue does not free its bytes, so it wakes no one.
+const QUEUE_RECHECK: Duration = Duration::from_millis(50);
 
 /// The connection's write half, shared with the reader, which writes the error for a
 /// rejected `response.interrupt` (Go's `responsesWebsocketWriter`).
@@ -645,10 +650,51 @@ impl Client {
     }
 }
 
+/// Decoded client frame bytes, counted from the moment the reader holds a frame until
+/// its last reference is gone.
+struct FrameBudget {
+    limit: usize,
+    used: AtomicUsize,
+    freed: Notify,
+}
+
+impl FrameBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicUsize::new(0),
+            freed: Notify::new(),
+        })
+    }
+
+    fn has_room(&self) -> bool {
+        self.used.load(Ordering::Acquire) < self.limit
+    }
+
+    fn charge(self: &Arc<Self>, bytes: usize) -> FrameCharge {
+        self.used.fetch_add(bytes, Ordering::AcqRel);
+        FrameCharge {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+}
+
+struct FrameCharge {
+    budget: Arc<FrameBudget>,
+    bytes: usize,
+}
+
+impl Drop for FrameCharge {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.freed.notify_waiters();
+    }
+}
+
 struct RetainedFrame {
     bytes: Bytes,
-    _connection: OwnedSemaphorePermit,
-    _shared: OwnedSemaphorePermit,
+    _charges: [FrameCharge; 2],
 }
 
 impl AsRef<[u8]> for RetainedFrame {
@@ -657,16 +703,38 @@ impl AsRef<[u8]> for RetainedFrame {
     }
 }
 
-async fn retain_frame(bytes: Bytes, connection: &Arc<Semaphore>, shared: &Arc<Semaphore>) -> Option<Bytes> {
-    let units = u32::try_from(bytes.len().div_ceil(FRAME_BUDGET_UNIT).max(1)).ok()?;
-    let connection = connection.clone().acquire_many_owned(units).await.ok()?;
-    let shared = shared.clone().acquire_many_owned(units).await.ok()?;
-    // Executor and queue clones share the same bytes and reservation.
-    Some(Bytes::from_owner(RetainedFrame {
+/// Charges a frame the reader just decoded to its connection and to the process. Every
+/// clone (the queue's, the turn's, the executor's) shares the charge, released with the
+/// last of them.
+fn retain_frame(bytes: Bytes, connection: &Arc<FrameBudget>, shared: &Arc<FrameBudget>) -> Bytes {
+    let charges = [connection.charge(bytes.len()), shared.charge(bytes.len())];
+    Bytes::from_owner(RetainedFrame {
         bytes,
-        _connection: connection,
-        _shared: shared,
-    }))
+        _charges: charges,
+    })
+}
+
+/// Resolves once the reader may decode another frame: nothing waits in its queue, or
+/// both budgets have room. A reader with an empty queue always reads, so a turn that
+/// waits for its client's next frame (required input, a steer, an interrupt) is never
+/// starved by frames other connections hold, and the budgets bound only input a client
+/// sends ahead of its turns.
+async fn frame_room(frames: &mpsc::Sender<Bytes>, connection: &FrameBudget, shared: &FrameBudget) {
+    loop {
+        let own = connection.freed.notified();
+        let all = shared.freed.notified();
+        tokio::pin!(own, all);
+        own.as_mut().enable();
+        all.as_mut().enable();
+        if frames.capacity() == frames.max_capacity() || (connection.has_room() && shared.has_room()) {
+            return;
+        }
+        tokio::select! {
+            () = own => {}
+            () = all => {}
+            () = tokio::time::sleep(QUEUE_RECHECK) => {}
+        }
+    }
 }
 
 async fn gone(ended: &mut watch::Receiver<Option<String>>) {
@@ -684,12 +752,15 @@ async fn read_input(
     stop: Arc<Notify>,
     control: Control,
 ) {
-    let connection = Arc::new(Semaphore::new(CONNECTION_FRAME_PERMITS));
+    let connection = FrameBudget::new(CONNECTION_FRAME_BYTES);
     let cause = loop {
         let message = tokio::select! {
             biased;
             () = stop.notified() => return,
-            message = stream.next() => message,
+            message = async {
+                frame_room(&frames, &connection, &SHARED_FRAMES).await;
+                stream.next().await
+            } => message,
         };
         // gorilla's `ReadMessage` error: the peer's close frame, else an abnormal closure.
         // The close ends the read at once; the reply is sent within `TERMINAL_WRITE`
@@ -702,6 +773,7 @@ async fn read_input(
             Some(Ok(_)) => continue,
             Some(Err(_)) | None => break gorilla_close(1006, "unexpected EOF"),
         };
+        let frame = retain_frame(frame, &connection, &SHARED_FRAMES);
         match control.interrupt(&frame).await {
             Some(Ok(())) => continue,
             Some(Err(write)) => break write,
@@ -710,12 +782,9 @@ async fn read_input(
         tokio::select! {
             biased;
             () = stop.notified() => return,
-            () = frames.closed() => return,
-            () = async {
-                if let Some(frame) = retain_frame(frame, &connection, &FRAME_BUDGET).await {
-                    let _ = frames.send(frame).await;
-                }
-            } => {},
+            sent = frames.send(frame) => if sent.is_err() {
+                return;
+            },
         }
     };
     ended.send_replace(Some(cause));
@@ -726,27 +795,56 @@ mod frame_budget_tests {
     use super::*;
 
     #[tokio::test]
-    async fn retained_bytes_backpressure_each_connection_and_share_the_global_budget() {
-        let first = Arc::new(Semaphore::new(2));
-        let second = Arc::new(Semaphore::new(2));
-        let shared = Arc::new(Semaphore::new(3));
-        let large = Bytes::from(vec![b'x'; FRAME_BUDGET_UNIT + 1]);
-        let retained = retain_frame(large.clone(), &first, &shared).await.unwrap();
-        let alias = retained.clone();
-        assert_eq!(retained, large);
-        assert_eq!(first.available_permits(), 0);
-        assert!(
-            retain_frame(Bytes::from_static(b"followup"), &first, &shared)
-                .now_or_never()
-                .is_none()
-        );
-        assert!(retain_frame(large.clone(), &second, &shared).now_or_never().is_none());
-        assert_eq!(second.available_permits(), 2);
-        drop(retained);
-        assert_eq!(shared.available_permits(), 1);
+    async fn decoded_frames_are_charged_until_their_last_reference_is_gone() {
+        let connection = FrameBudget::new(10);
+        let shared = FrameBudget::new(15);
+        let frame = retain_frame(Bytes::from_static(b"0123456789ab"), &connection, &shared);
+        let alias = frame.clone();
+        assert_eq!(frame, b"0123456789ab"[..]);
+        assert_eq!(connection.used.load(Ordering::Acquire), 12);
+        assert_eq!(shared.used.load(Ordering::Acquire), 12);
+        drop(frame);
+        assert_eq!(shared.used.load(Ordering::Acquire), 12);
         drop(alias);
-        assert_eq!(shared.available_permits(), 3);
-        assert!(retain_frame(large, &second, &shared).now_or_never().unwrap().is_some());
+        assert_eq!(connection.used.load(Ordering::Acquire), 0);
+        assert_eq!(shared.used.load(Ordering::Acquire), 0);
+    }
+
+    /// The budgets hold back only frames read ahead of a queue that still holds some: a
+    /// connection whose turn took everything queued reads on, whatever others hold.
+    #[tokio::test]
+    async fn only_a_reader_with_queued_frames_waits_for_room() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+        let first = FrameBudget::new(10);
+        let second = FrameBudget::new(20);
+        let shared = FrameBudget::new(15);
+        let other = retain_frame(Bytes::from(vec![b'x'; 16]), &second, &shared);
+        assert!(!shared.has_room());
+        // Nothing queued: the reader reads although the process is over its budget.
+        assert!(frame_room(&tx, &first, &shared).now_or_never().is_some());
+        tx.send(retain_frame(Bytes::from_static(b"queued"), &first, &shared))
+            .await
+            .unwrap();
+        let mut waiting = Box::pin(frame_room(&tx, &first, &shared));
+        assert!((&mut waiting).now_or_never().is_none());
+        // Another connection releasing its frame makes room.
+        drop(other);
+        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+            .await
+            .unwrap();
+        // Over the connection's own budget, a queued frame holds the reader back until
+        // the turn takes it off the queue, even while the turn still holds it.
+        let large = retain_frame(Bytes::from(vec![b'y'; 10]), &first, &shared);
+        tx.send(large).await.unwrap();
+        let mut waiting = Box::pin(frame_room(&tx, &first, &shared));
+        assert!((&mut waiting).now_or_never().is_none());
+        let taken = (rx.recv().await.unwrap(), rx.recv().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+            .await
+            .unwrap();
+        assert_eq!(first.used.load(Ordering::Acquire), 16);
+        drop(taken);
+        assert_eq!(first.used.load(Ordering::Acquire), 0);
     }
 }
 

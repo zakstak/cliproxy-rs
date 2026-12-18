@@ -880,9 +880,11 @@ bounded:
 
 The proxy reads client frames only while the write queue has room, so a stalled
 upstream backpressures the client. A full queue ends the connection with a local error.
-The downstream reader also backpressures retained input by bytes, across
-connections as well as per connection. This bounds the memory held by queued
-frames independently of the frame count.
+The downstream reader also counts the bytes of every decoded client frame until the
+last reference to it is gone. While frames wait in its queue, it reads no further frame
+once its connection holds 128 MiB or the process holds 512 MiB of them. A connection
+with nothing queued always reads its next frame, so required input, a steer or an
+interrupt for the response in flight never waits for another connection's input.
 
 A steer is in flight from admission to the upstream writer until upstream releases it: a
 `response.steer.failed` for it, or, once accepted, the `response.created` of its
