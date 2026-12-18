@@ -889,16 +889,16 @@ impl WebsocketLog {
         if let Some(sink) = &self.0 {
             let mut record = sink.0.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(record) = record.as_mut() {
-                if record.timeline.is_none() {
-                    record.timeline = Some(Spool::new(&record.state.dir)?);
+                // A section: once its spool fails, it keeps what it saved and drops
+                // every later part, so no event follows a damaged one.
+                let dir = record.state.dir.clone();
+                let timeline = record.timeline.get_or_insert_with(Section::new);
+                if !timeline.is_empty() {
+                    timeline.append(&dir, b"\n");
                 }
-                let spool = record.timeline.as_mut().unwrap();
-                if spool.len()? > 0 {
-                    spool.file.write_all(b"\n")?;
-                }
-                spool.file.write_all(part)?;
+                timeline.append(&dir, part);
                 if !part.ends_with(b"\n") {
-                    spool.file.write_all(b"\n")?;
+                    timeline.append(&dir, b"\n");
                 }
             } else {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "request log finalized"));
@@ -1129,6 +1129,10 @@ mod failing_spools {
         DIRS.lock().unwrap().insert(dir.to_path_buf());
     }
 
+    pub(super) fn remove(dir: &Path) {
+        DIRS.lock().unwrap().remove(dir);
+    }
+
     pub(super) fn contains(dir: &Path) -> bool {
         DIRS.lock().unwrap().contains(dir)
     }
@@ -1154,10 +1158,6 @@ impl Spool {
             Err(error) => return Err(error),
         };
         Ok(Self { file })
-    }
-
-    fn len(&self) -> io::Result<u64> {
-        Ok(self.file.metadata()?.len())
     }
 
     /// Reads the spool from `start`, at most `limit` bytes, without moving the file's
@@ -1547,7 +1547,8 @@ struct Record {
     detached: bool,
     metadata_ready: bool,
     websocket_done: bool,
-    timeline: Option<Spool>,
+    /// The downstream WebSocket timeline, from its first part.
+    timeline: Option<Section>,
     api_timeline: Section,
     api_request: Section,
     deferred_api_request: Vec<Bytes>,
@@ -1693,7 +1694,7 @@ impl Record {
     }
 
     fn format(&self, out: &mut dyn Write, decompress_error: Option<String>) -> io::Result<()> {
-        let websocket = self.timeline.as_ref().is_some_and(|s| s.len().is_ok_and(|n| n > 0));
+        let websocket = self.timeline.as_ref().is_some_and(|s| !s.is_empty());
         let downstream = if websocket
             || self
                 .headers
@@ -1741,23 +1742,10 @@ impl Record {
                 },
             )?;
         }
-        if let Some(spool) = &self.timeline {
+        if let Some(timeline) = &self.timeline {
             out.write_all(b"=== WEBSOCKET TIMELINE ===\n")?;
-            let mut input = spool.reader(0, u64::MAX);
-            let mut buffer = vec![0; SPOOL_CHUNK];
-            let mut trailing = 0;
-            loop {
-                let n = input.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buffer[..n])?;
-                let count = buffer[..n].iter().rev().take_while(|&&b| b == b'\n').count();
-                trailing = if count == n { trailing + count } else { count };
-            }
-            for _ in trailing..3 {
-                out.write_all(b"\n")?;
-            }
+            timeline.write_to(out)?;
+            pad(out, timeline.trailing())?;
         }
         section(out, "API WEBSOCKET TIMELINE", &self.api_timeline, None)?;
         section(out, "API REQUEST", &self.api_request, None)?;
@@ -4220,7 +4208,7 @@ mod tests {
             let mut out = Vec::new();
             spool.copy_to(12, &mut out).unwrap();
             assert_eq!(out, b"first second");
-            assert_eq!(spool.len().unwrap(), 12);
+            assert_eq!(spool.file.metadata().unwrap().len(), 12);
             let mut part = Vec::new();
             spool.reader(6, 3).read_to_end(&mut part).unwrap();
             assert_eq!(part, b"sec");
@@ -5414,6 +5402,62 @@ mod tests {
         lossy.memory = raw.clone();
         let (body, undecoded) = decode_logged_request(Raw::Section(lossy), &headers, 1 << 30, &dir).await;
         assert!(undecoded && body.lost == 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A downstream timeline whose spool fails keeps what it saved and drops every later
+    /// event, even once the disk recovers, and the log marks it incomplete: no event is
+    /// appended after a damaged one.
+    #[tokio::test]
+    async fn a_failed_timeline_spool_drops_later_events_and_says_so() {
+        let dir = scratch();
+        failing_spools::add(&dir);
+        let state = management(&dir, true, false);
+        let spool_dir = dir.clone();
+        let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| {
+            let spool_dir = spool_dir.clone();
+            async move {
+                let timeline = log.detach_websocket().unwrap();
+                let sent = crate::execution::SentCredentials::default();
+                timeline
+                    .append_part(&[b"first ".as_slice(), &vec![b'a'; 40 << 10]].concat(), &sent)
+                    .unwrap();
+                timeline
+                    .append_part(&[b"second ".as_slice(), &vec![b'b'; 40 << 10]].concat(), &sent)
+                    .unwrap();
+                failing_spools::remove(&spool_dir);
+                timeline.append_part(b"after recovery", &sent).unwrap();
+                drop(timeline);
+                StatusCode::OK
+            }
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/fixture")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let mut content = String::new();
+        for _ in 0..500 {
+            if let [log] = &logs(&dir)[..] {
+                content = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+                if content.contains("=== WEBSOCKET TIMELINE") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // The second part's separator still fitted in memory; the part, its newline and
+        // everything after it were dropped.
+        let lost = "second ".len() + (40 << 10) + "\n".len() + "\n".len() + "after recovery".len() + 1;
+        let expected = format!(
+            "=== WEBSOCKET TIMELINE ===\nfirst {}\n\n\n[LOG SECTION INCOMPLETE: {lost} bytes were dropped because the capture spool could not be written]\n\n\n",
+            "a".repeat(40 << 10)
+        );
+        assert!(content.contains(&expected), "{}", &content[..content.len().min(300)]);
+        assert!(!content.contains("after recovery"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
