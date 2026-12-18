@@ -2491,6 +2491,11 @@ async fn decode_body(
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     // The output of the stages so far; `None` while it is still `raw`.
+    // A body whose capture already lost bytes is not decoded: the log keeps what it has,
+    // with its marker.
+    if matches!(&raw, Raw::Section(section) if section.lost > 0) {
+        return (raw.keep(dir), None, true);
+    }
     let mut body: Option<Section> = None;
     for (stage, encoding) in stages.iter().enumerate() {
         if matches!(encoding.as_str(), "" | "identity") {
@@ -2535,6 +2540,19 @@ async fn decode_body(
                 .iter()
                 .any(|e| !matches!(e.as_str(), "" | "identity"));
             return (output, None, encoded);
+        }
+        // An intermediate stage that lost bytes to its spool would feed the next decoder
+        // a prefix that can decode cleanly: keep the raw body instead, still encoded.
+        let later = stages[stage + 1..]
+            .iter()
+            .any(|e| !matches!(e.as_str(), "" | "identity"));
+        if output.lost > 0 && later {
+            return (
+                raw.keep(dir),
+                (!request)
+                    .then(|| format!("failed to decompress {encoding} data: the capture spool could not be written")),
+                true,
+            );
         }
         body = Some(output);
     }
@@ -5361,6 +5379,41 @@ mod tests {
             "e".repeat(kept)
         );
         assert!(content.contains(&expected), "{}", &content[..content.len().min(600)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A decoding stage that loses bytes to a failed spool stops the decode: the next
+    /// stage never sees a prefix that ends on a member boundary and decodes cleanly. The
+    /// log keeps the raw body, marked as still encoded.
+    #[tokio::test]
+    async fn an_incomplete_intermediate_stage_stops_decoding() {
+        use std::io::Write as _;
+        let dir = scratch();
+        failing_spools::add(&dir);
+        let stored = |data: &[u8]| {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        };
+        // A first member exactly as long as the memory a section keeps.
+        let first = (SECTION_MEMORY - 200..SECTION_MEMORY)
+            .map(|n| stored(&sample_text(n)))
+            .find(|member| member.len() == SECTION_MEMORY)
+            .expect("a member of exactly SECTION_MEMORY bytes");
+        let inner = [first, stored(b"the second member")].concat();
+        let raw = zstd::encode_all(&inner[..], 3).unwrap();
+        assert!(raw.len() < SECTION_MEMORY);
+        let mut headers = HeaderMap::new();
+        headers.insert("content-encoding", "gzip, zstd".parse().unwrap());
+        let (body, undecoded) = decode_logged_request(Raw::Slice(&raw), &headers, 1 << 30, &dir).await;
+        assert!(undecoded);
+        assert_eq!(contents(&body), raw);
+        // A raw section that already lost bytes is not decoded at all.
+        let mut lossy = Section::new();
+        lossy.lost = 1;
+        lossy.memory = raw.clone();
+        let (body, undecoded) = decode_logged_request(Raw::Section(lossy), &headers, 1 << 30, &dir).await;
+        assert!(undecoded && body.lost == 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
