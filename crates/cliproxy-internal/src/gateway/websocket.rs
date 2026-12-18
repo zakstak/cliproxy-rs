@@ -626,6 +626,8 @@ struct Client {
     ended: watch::Receiver<Option<String>>,
     stop: Arc<Notify>,
     reader: tokio::task::JoinHandle<()>,
+    /// The connection's frame budgets, which its duplex stream checks too.
+    budgets: FrameBudgets,
 }
 
 impl Client {
@@ -633,12 +635,13 @@ impl Client {
         let (tx, rx) = mpsc::channel(INPUT_QUEUE);
         let (ended_tx, ended) = watch::channel(None);
         let stop = Arc::new(Notify::new());
-        let reader = tokio::spawn(read_input(stream, tx, ended_tx, stop.clone(), control, budgets));
+        let reader = tokio::spawn(read_input(stream, tx, ended_tx, stop.clone(), control, budgets.clone()));
         Self {
             frames: Arc::new(tokio::sync::Mutex::new(rx)),
             ended,
             stop,
             reader,
+            budgets,
         }
     }
 
@@ -749,6 +752,7 @@ fn retain_frame(bytes: Bytes, connection: &Arc<FrameBudget>, shared: &Arc<FrameB
 }
 
 /// A connection's frame budgets: its own and the process's.
+#[derive(Clone)]
 struct FrameBudgets {
     connection: Arc<FrameBudget>,
     shared: Arc<FrameBudget>,
@@ -1266,8 +1270,10 @@ impl Connection {
             let enabled = move |id: &str| store.get(id).is_none_or(|c| !c.disabled);
             let rt = self.rt.clone();
             self.rt.executors.codex.attach_steering(&self.session, {
+                let budgets = client.budgets.clone();
                 let input = SteeringInput::new(client.frames.clone(), enabled)
-                    .admission(move || super::overload::check(&rt.config()).map(|busy| Bytes::from(busy.websocket())));
+                    .admission(move || super::overload::check(&rt.config()).map(|busy| Bytes::from(busy.websocket())))
+                    .frame_budget(move || budgets.spent());
                 match &self.drain {
                     Some(drain) => input.draining(drain.admission()),
                     None => input,

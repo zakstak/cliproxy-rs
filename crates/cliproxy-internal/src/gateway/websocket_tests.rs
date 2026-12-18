@@ -113,6 +113,113 @@ async fn overload_preserves_an_active_duplex_reply_and_allows_a_retry_on_the_sam
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A create that would wait in a duplex stream's queue while the frame budget is spent
+/// ends the connection instead of piling up: here behind a busy refusal that waits for
+/// the running response. Nothing more reaches the upstream.
+#[tokio::test]
+async fn a_duplex_create_queued_over_a_spent_frame_budget_ends_the_connection() {
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wreq::ws::message::Message as WsMessage;
+
+    let observed = Arc::new(AtomicUsize::new(0));
+    let upstream = serve(axum::Router::new().fallback({
+        let observed = observed.clone();
+        move |ws: WebSocketUpgrade| {
+            let observed = observed.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(AxMessage::Text(_))) = socket.recv().await {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        socket.send(AxMessage::Text(CREATED.into())).await.unwrap();
+                        // The response runs until the connection ends.
+                    }
+                })
+            }
+        }
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cliproxy-duplex-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        "auth-dir: '{dir}'\ncodex:\n  response-steering: true\n\
+         codex-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    websockets: true\n    models:\n      - name: gpt-fixture\n",
+        dir = dir.display(),
+    );
+    let config = Config::parse(&settings).unwrap();
+    let credentials = crate::config::credentials::from_config(&config);
+    let rt = Arc::new(crate::gateway::testing::runtime(
+        config,
+        credentials,
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    ));
+    crate::gateway::websocket::test_budget::set(&rt, 1);
+    let proxy = serve(router(rt.clone())).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let create = r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+    socket.send(WsMessage::text(create)).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&first, WsMessage::Text(t) if t.as_str().contains("response.created")),
+        "{first:?}"
+    );
+    // The next create gets a busy refusal that waits for the running response, so the
+    // one after it would wait in the duplex queue.
+    assert!(rt.publish_config(
+        Config::parse(&format!(
+            "{settings}server:\n  overload:\n    recording-path: '{}'\n    min-recording-free-bytes: 9223372036854775807\n",
+            dir.display()
+        ))
+        .unwrap()
+    ));
+    socket.send(WsMessage::text(create)).await.unwrap();
+    // Let the duplex stream take the refused create off the reader's queue.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    socket.send(WsMessage::text(create)).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut texts = Vec::new();
+        loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Text(text))) => texts.push(text.as_str().to_owned()),
+                Some(Ok(WsMessage::Close(frame))) => {
+                    texts.push(format!("close {frame:?}"));
+                    break texts;
+                }
+                Some(Err(_)) | None => break texts,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the connection ends");
+    assert!(
+        ended.iter().all(|t| !t.contains("response.completed")),
+        "the running response did not complete: {ended:?}"
+    );
+    assert_eq!(
+        observed.load(Ordering::Relaxed),
+        1,
+        "nothing queued reaches the upstream"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Answers the first request with far more than the loopback buffers hold, then closes
 /// with 1009.
 async fn flood_then_close(mut socket: AxSocket) {

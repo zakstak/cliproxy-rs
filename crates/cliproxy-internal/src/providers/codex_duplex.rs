@@ -93,6 +93,9 @@ pub struct SteeringInput {
     frames: ClientFrames,
     enabled: Box<Enabled>,
     admission: Box<dyn Fn() -> Option<Bytes> + Send + Sync>,
+    /// Whether the connection's or the process's client frame budget is spent: a frame
+    /// that would wait in this stream's create queue then ends the connection.
+    spent: Box<dyn Fn() -> bool + Send + Sync>,
     /// Fires when the server starts draining for shutdown ([`SteeringInput::draining`]).
     draining: Arc<crate::execution::DrainAdmission>,
 }
@@ -106,6 +109,7 @@ impl SteeringInput {
             frames,
             enabled: Box::new(enabled),
             admission: Box::new(|| None),
+            spent: Box::new(|| false),
             draining: Arc::default(),
         }
     }
@@ -113,6 +117,14 @@ impl SteeringInput {
     #[must_use]
     pub(crate) fn admission(mut self, check: impl Fn() -> Option<Bytes> + Send + Sync + 'static) -> Self {
         self.admission = Box::new(check);
+        self
+    }
+
+    /// The client frame budget (`docs/codex/CONTRACT.md`, the duplex queue bounds). Frames
+    /// waiting in the stream keep their charge, so they count against it.
+    #[must_use]
+    pub(crate) fn frame_budget(mut self, spent: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.spent = Box::new(spent);
         self
     }
 
@@ -327,13 +339,14 @@ pub(super) struct Duplex {
     waiting_parent: String,
     /// Upstream started a successor on its own.
     automatic_active: bool,
-    /// Client creates waiting until steering settles.
-    queued_creates: VecDeque<String>,
+    /// Client creates waiting until steering settles: the frames as read, which keep
+    /// their charge against the connection's frame budget.
+    queued_creates: VecDeque<Bytes>,
     /// Local refusals wait until admitted replies have finished, so clients cannot
     /// mistake an error for the terminal event of the response already running.
     busy: VecDeque<Bytes>,
     /// A steer whose parent settings are unknown waits for pending creates to start.
-    deferred_steer: Option<(String, String)>,
+    deferred_steer: Option<(Bytes, String)>,
     /// The metadata of the explicit create whose `response.created` is being handled.
     announce: Option<String>,
     /// Client frames are read only once the first response's `response.created`, or its
@@ -449,6 +462,14 @@ async fn write_loop(
 fn connection(mut error: ExecError) -> ExecError {
     error.scope = FailureScope::Request;
     error
+}
+
+/// Why a duplex stream ended over the client frame budget.
+const OVER_BUDGET: &str = "too much client input is waiting on this connection or the gateway";
+
+/// A client frame as text; the request boundary already checked that it is UTF-8.
+fn text(frame: &Bytes) -> String {
+    String::from_utf8_lossy(frame).into_owned()
 }
 
 fn local(message: &str) -> ExecError {
@@ -998,7 +1019,7 @@ impl Duplex {
                 self.deferred_steer = Some((payload, parent));
                 return;
             }
-            self.steer(payload, parent);
+            self.steer(text(&payload), parent);
         }
         // The drain is checked for each create: it can start while this runs.
         while !self.done
@@ -1010,7 +1031,7 @@ impl Duplex {
             && self.outbox.len() < OUTBOX
         {
             let payload = self.queued_creates.pop_front().expect("non-empty");
-            self.create(payload);
+            self.create(text(&payload));
         }
     }
 
@@ -1066,7 +1087,6 @@ impl Duplex {
             }
         };
         let kind = body.get("type").and_then(|m| m.text()).unwrap_or_default();
-        let payload = String::from_utf8_lossy(&frame).into_owned();
         match kind.as_ref() {
             "response.steer" => {
                 let parent = body
@@ -1077,19 +1097,27 @@ impl Duplex {
                 if !self.response_settings.contains_key(&parent) && !self.pending.is_empty() {
                     // `waitFor(len(pending) == 0)`: its settings may belong to a create
                     // upstream has not started yet.
-                    self.deferred_steer = Some((payload, parent));
+                    if (self.input.spent)() {
+                        self.fail(local(OVER_BUDGET));
+                        return;
+                    }
+                    self.deferred_steer = Some((frame, parent));
                     return;
                 }
-                self.steer(payload, parent);
+                self.steer(text(&frame), parent);
             }
             "response.create" | "response.append" if draining => self.drain_held = true,
             "response.create" | "response.append" => {
                 if self.queued_creates.is_empty() && self.can_create() {
-                    self.create(payload);
+                    self.create(text(&frame));
                 } else if self.queued_creates.len() >= MAX_PENDING {
                     self.fail(local("too many outstanding response.create requests"));
+                } else if (self.input.spent)() {
+                    // It would wait while the frame budget is spent: end the connection
+                    // instead of holding more input (as the downstream reader does).
+                    self.fail(local(OVER_BUDGET));
                 } else {
-                    self.queued_creates.push_back(payload);
+                    self.queued_creates.push_back(frame);
                 }
             }
             other => self.reject(&format!("unsupported websocket request type: {other}")),
