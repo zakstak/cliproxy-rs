@@ -201,6 +201,13 @@ async fn authenticate(
         }
     };
     req.extensions_mut().insert(principal);
+    if !req.uri().path().starts_with("/v1/realtime/calls/")
+        && !req.uri().path().starts_with("/v1/live/")
+        && let Some(busy) = super::overload::check(&rt.config())
+    {
+        super::request_logging::skip_unadmitted(&req);
+        return busy.http(false);
+    }
     match crate::gateway::request_logging::authenticated_body(req).await {
         Ok(req) => next.run(req).await,
         Err(response) => *response,

@@ -19,6 +19,100 @@ async fn serve(app: axum::Router) -> String {
     format!("127.0.0.1:{}", addr.port())
 }
 
+#[tokio::test]
+async fn overload_preserves_an_active_duplex_reply_and_allows_a_retry_on_the_same_socket() {
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wreq::ws::message::Message as WsMessage;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let observed = Arc::new(AtomicUsize::new(0));
+    let upstream = serve(axum::Router::new().fallback({
+        let (release, observed) = (release.clone(), observed.clone());
+        move |ws: WebSocketUpgrade| {
+            let (release, observed) = (release.clone(), observed.clone());
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(AxMessage::Text(_))) = socket.recv().await {
+                        let first = observed.fetch_add(1, Ordering::Relaxed) == 0;
+                        socket.send(AxMessage::Text(CREATED.into())).await.unwrap();
+                        if first {
+                            release.notified().await;
+                        }
+                        socket.send(AxMessage::Text(COMPLETED.into())).await.unwrap();
+                    }
+                })
+            }
+        }
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cliproxy-overloaded-ws-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        "auth-dir: '{dir}'\ncodex:\n  response-steering: true\n\
+         codex-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    websockets: true\n    models:\n      - name: gpt-fixture\n",
+        dir = dir.display(),
+    );
+    let config = Config::parse(&settings).unwrap();
+    let credentials = crate::config::credentials::from_config(&config);
+    let rt = Arc::new(crate::gateway::testing::runtime(
+        config,
+        credentials,
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    ));
+    let proxy = serve(router(rt.clone())).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let create = r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+
+    async fn event(socket: &mut wreq::ws::WebSocket) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Text(text) = frame else {
+            panic!("expected text: {frame:?}")
+        };
+        serde_json::from_str(text.as_str()).unwrap()
+    }
+
+    socket.send(WsMessage::text(create)).await.unwrap();
+    assert_eq!(event(&mut socket).await["type"], "response.created");
+    assert!(rt.publish_config(
+        Config::parse(&format!(
+            "{settings}server:\n  overload:\n    recording-path: '{}'\n    min-recording-free-bytes: 9223372036854775807\n",
+            dir.display()
+        ))
+        .unwrap()
+    ));
+    socket.send(WsMessage::text(create)).await.unwrap();
+    release.notify_one();
+    assert_eq!(event(&mut socket).await["type"], "response.completed");
+    let busy = event(&mut socket).await;
+    assert_eq!(busy["status"], 503);
+    assert_eq!(busy["error"]["code"], "websocket_connection_limit_reached");
+    assert_eq!(observed.load(Ordering::Relaxed), 1);
+
+    assert!(rt.publish_config(Config::parse(&settings).unwrap()));
+    socket.send(WsMessage::text(create)).await.unwrap();
+    assert_eq!(event(&mut socket).await["type"], "response.created");
+    assert_eq!(event(&mut socket).await["type"], "response.completed");
+    assert_eq!(observed.load(Ordering::Relaxed), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Answers the first request with far more than the loopback buffers hold, then closes
 /// with 1009.
 async fn flood_then_close(mut socket: AxSocket) {

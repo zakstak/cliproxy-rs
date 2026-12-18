@@ -95,6 +95,13 @@ pub async fn require_client_key(State(rt): State<Arc<Runtime>>, mut req: Request
         }
     };
     req.extensions_mut().insert(caller);
+    if req.method() == axum::http::Method::POST
+        && let Some(busy) = super::overload::check(&rt.config())
+    {
+        let anthropic = matches!(req.uri().path(), "/v1/messages" | "/v1/messages/count_tokens");
+        super::request_logging::skip_unadmitted(&req);
+        return busy.http(anthropic);
+    }
     match crate::gateway::request_logging::authenticated_body(req).await {
         Ok(req) => next.run(req).await,
         Err(response) => *response,

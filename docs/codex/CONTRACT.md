@@ -880,6 +880,9 @@ bounded:
 
 The proxy reads client frames only while the write queue has room, so a stalled
 upstream backpressures the client. A full queue ends the connection with a local error.
+The downstream reader also backpressures retained input by bytes, across
+connections as well as per connection. This bounds the memory held by queued
+frames independently of the frame count.
 
 A steer is in flight from admission to the upstream writer until upstream releases it: a
 `response.steer.failed` for it, or, once accepted, the `response.created` of its
@@ -1831,6 +1834,11 @@ Passive accounting reads a copy and changes nothing.
   is classified by `responses_websocket.rs:712-764`. `previous_response_not_found` and
   `websocket_connection_limit_reached` are retryable, and the client retries
   `previous_response_not_found` with full input on its own.
+  When an operator enables `server.overload`, a new turn that exceeds a
+  configured resource threshold gets a local 503 event with
+  `websocket_connection_limit_reached` and `Retry-After: 3`. A duplex create is
+  checked when it would go upstream. In-progress responses and their interrupt
+  and steering frames retain their normal behavior.
 - Handshake metadata. The client reads `x-reasoning-included`, `openai-model` and
   `x-codex-turn-state` from the WebSocket upgrade response
   (`responses_websocket.rs:617-630`). It also reads `x-codex-turn-state` from a

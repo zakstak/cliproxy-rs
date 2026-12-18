@@ -48,8 +48,8 @@
 //! state is never repeated.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
@@ -70,7 +70,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::gateway::dispatch;
 use crate::gateway::websocket_requests::{
@@ -116,6 +116,10 @@ const MAX_MESSAGE: usize = crate::gateway::MAX_REQUEST_BYTES;
 const TERMINAL_WRITE: Duration = Duration::from_secs(1);
 /// `readResponsesWebsocketInput`'s queue: client frames backpressure the client.
 const INPUT_QUEUE: usize = 16;
+const FRAME_BUDGET_UNIT: usize = 64 << 10;
+const CONNECTION_FRAME_PERMITS: usize = 2 * MAX_MESSAGE / FRAME_BUDGET_UNIT;
+const SHARED_FRAME_PERMITS: usize = 8 * MAX_MESSAGE / FRAME_BUDGET_UNIT;
+static FRAME_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(SHARED_FRAME_PERMITS)));
 
 /// The connection's write half, shared with the reader, which writes the error for a
 /// rejected `response.interrupt` (Go's `responsesWebsocketWriter`).
@@ -641,6 +645,30 @@ impl Client {
     }
 }
 
+struct RetainedFrame {
+    bytes: Bytes,
+    _connection: OwnedSemaphorePermit,
+    _shared: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for RetainedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+async fn retain_frame(bytes: Bytes, connection: &Arc<Semaphore>, shared: &Arc<Semaphore>) -> Option<Bytes> {
+    let units = u32::try_from(bytes.len().div_ceil(FRAME_BUDGET_UNIT).max(1)).ok()?;
+    let connection = connection.clone().acquire_many_owned(units).await.ok()?;
+    let shared = shared.clone().acquire_many_owned(units).await.ok()?;
+    // Executor and queue clones share the same bytes and reservation.
+    Some(Bytes::from_owner(RetainedFrame {
+        bytes,
+        _connection: connection,
+        _shared: shared,
+    }))
+}
+
 async fn gone(ended: &mut watch::Receiver<Option<String>>) {
     // `changed` fails once the reader dropped the sender.
     while ended.changed().await.is_ok() {}
@@ -656,6 +684,7 @@ async fn read_input(
     stop: Arc<Notify>,
     control: Control,
 ) {
+    let connection = Arc::new(Semaphore::new(CONNECTION_FRAME_PERMITS));
     let cause = loop {
         let message = tokio::select! {
             biased;
@@ -681,12 +710,44 @@ async fn read_input(
         tokio::select! {
             biased;
             () = stop.notified() => return,
-            sent = frames.send(frame) => if sent.is_err() {
-                return;
-            },
+            () = frames.closed() => return,
+            () = async {
+                if let Some(frame) = retain_frame(frame, &connection, &FRAME_BUDGET).await {
+                    let _ = frames.send(frame).await;
+                }
+            } => {},
         }
     };
     ended.send_replace(Some(cause));
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retained_bytes_backpressure_each_connection_and_share_the_global_budget() {
+        let first = Arc::new(Semaphore::new(2));
+        let second = Arc::new(Semaphore::new(2));
+        let shared = Arc::new(Semaphore::new(3));
+        let large = Bytes::from(vec![b'x'; FRAME_BUDGET_UNIT + 1]);
+        let retained = retain_frame(large.clone(), &first, &shared).await.unwrap();
+        let alias = retained.clone();
+        assert_eq!(retained, large);
+        assert_eq!(first.available_permits(), 0);
+        assert!(
+            retain_frame(Bytes::from_static(b"followup"), &first, &shared)
+                .now_or_never()
+                .is_none()
+        );
+        assert!(retain_frame(large.clone(), &second, &shared).now_or_never().is_none());
+        assert_eq!(second.available_permits(), 2);
+        drop(retained);
+        assert_eq!(shared.available_permits(), 1);
+        drop(alias);
+        assert_eq!(shared.available_permits(), 3);
+        assert!(retain_frame(large, &second, &shared).now_or_never().unwrap().is_some());
+    }
 }
 
 /// `responsesLocalInterrupt`: the reader hands an interrupt to the turn in flight when
@@ -1074,8 +1135,10 @@ impl Connection {
             // `WithWebsocketAuthCheck`. ponytail: Go falls back to the execution session's
             // snapshot of a credential removed since; a missing credential counts as enabled.
             let enabled = move |id: &str| store.get(id).is_none_or(|c| !c.disabled);
+            let rt = self.rt.clone();
             self.rt.executors.codex.attach_steering(&self.session, {
-                let input = SteeringInput::new(client.frames.clone(), enabled);
+                let input = SteeringInput::new(client.frames.clone(), enabled)
+                    .admission(move || super::overload::check(&rt.config()).map(|busy| Bytes::from(busy.websocket())));
                 match &self.drain {
                     Some(drain) => input.draining(drain.admission()),
                     None => input,
@@ -1111,7 +1174,6 @@ impl Connection {
                 }
                 break;
             };
-            sink.event("request", &frame);
             // The turn wins ties so frames already received reach the client before a
             // simultaneous upstream-loss signal closes the connection. A duplex turn owns
             // closure: it drains acknowledgements and pending events in order first. A
@@ -1194,13 +1256,24 @@ impl Connection {
         // queued before a key was revoked included (N1 #111 W2). The refused frame
         // reaches no upstream; the connection stays open, as in Go.
         if let Some(refusal) = self.authority.refusal() {
+            socket.event("request", &frame);
             return match send_text(socket, String::from_utf8_lossy(&refusal.event).into_owned()).await {
                 true => Flow::Next,
                 false => Flow::End,
             };
         }
-        let payload = String::from_utf8_lossy(&frame).into_owned();
         let cfg = self.rt.config();
+        if let Some(busy) = super::overload::check(&cfg) {
+            // Avoid recording the refused payload or adding an overload event to the
+            // recording. Existing upstream state is still available to the next turn.
+            return if socket.send(Message::Text(busy.websocket().into())).await.is_ok() {
+                Flow::Next
+            } else {
+                Flow::End
+            };
+        }
+        socket.event("request", &frame);
+        let payload = String::from_utf8_lossy(&frame).into_owned();
         let explicit_model = field(&payload, "model");
         let mut request_model = explicit_model.clone();
         if request_model.is_empty() {

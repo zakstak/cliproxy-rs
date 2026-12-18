@@ -65,6 +65,13 @@
         "host": "string",
         "port": "int",
         "max-request-body-bytes": "int",
+        "overload": {
+          "fields": {
+            "recording-path": "string",
+            "min-recording-free-bytes": "int",
+            "max-memory-bytes": "int"
+          }
+        },
         "trusted-proxies": {
           "list": "string"
         },

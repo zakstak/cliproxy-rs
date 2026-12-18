@@ -13,6 +13,26 @@ becomes a name in its unsupported-type diagnostic; it is still refused locally.
 Other providers keep their Go readers.
 The remaining readers use `protocol::json` or `protocol::rawjson`; the native request boundary is defined in the [Codex contract](codex/CONTRACT.md#request-boundary).
 
+## Refuse new requests under disk or memory pressure
+
+`server.overload` is an opt-in Rust setting. Set an absolute `recording-path`
+on the recording filesystem and a positive `min-recording-free-bytes` together
+to use the space available to an unprivileged process. If the service uses a
+private mount namespace, use the path visible inside that namespace. On Linux
+with cgroup v2, `max-memory-bytes` compares the service's anonymous, shared and
+socket memory to the limit. File cache is excluded. You can configure either
+check or both.
+An unreadable configured probe also makes new inference requests busy.
+
+New inference HTTP requests and Realtime session openings get a local busy
+response with `Retry-After: 3`. Anthropic Messages and token counts use 529 and
+`overloaded_error`. The other HTTP routes return 503. Responses WebSocket
+turns get a retryable [error event](codex/CONTRACT.md#responses-errors-and-interruption).
+Busy requests do not reach the provider. Already admitted responses can finish,
+and the checks leave health, model discovery and Realtime call controls available.
+Set the admission thresholds with headroom for already admitted work and keep
+the service's disk and memory limits in place.
+
 ## GPT-6.2 model catalogs
 
 The embedded catalogs include `gpt-6.2-sol` and `gpt-6.2-astra` for Codex API

@@ -92,6 +92,7 @@ pub type ClientFrames = Arc<tokio::sync::Mutex<mpsc::Receiver<Bytes>>>;
 pub struct SteeringInput {
     frames: ClientFrames,
     enabled: Box<Enabled>,
+    admission: Box<dyn Fn() -> Option<Bytes> + Send + Sync>,
     /// Fires when the server starts draining for shutdown ([`SteeringInput::draining`]).
     draining: Arc<crate::execution::DrainAdmission>,
 }
@@ -104,8 +105,15 @@ impl SteeringInput {
         Self {
             frames,
             enabled: Box::new(enabled),
+            admission: Box::new(|| None),
             draining: Arc::default(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn admission(mut self, check: impl Fn() -> Option<Bytes> + Send + Sync + 'static) -> Self {
+        self.admission = Box::new(check);
+        self
     }
 
     /// The server's shutdown drain (`server.shutdown-timeout`). Once the drain starts,
@@ -321,6 +329,9 @@ pub(super) struct Duplex {
     automatic_active: bool,
     /// Client creates waiting until steering settles.
     queued_creates: VecDeque<String>,
+    /// Local refusals wait until admitted replies have finished, so clients cannot
+    /// mistake an error for the terminal event of the response already running.
+    busy: VecDeque<Bytes>,
     /// A steer whose parent settings are unknown waits for pending creates to start.
     deferred_steer: Option<(String, String)>,
     /// The metadata of the explicit create whose `response.created` is being handled.
@@ -512,6 +523,7 @@ impl Duplex {
             waiting_parent: String::new(),
             automatic_active: false,
             queued_creates: VecDeque::new(),
+            busy: VecDeque::new(),
             deferred_steer: None,
             announce: None,
             input_ready: false,
@@ -585,6 +597,7 @@ impl Duplex {
             let read_client = live
                 && self.input_ready
                 && self.deferred_steer.is_none()
+                && self.busy.len() < MAX_PENDING
                 && writable
                 && self.outbox.len() < OUTBOX
                 && !draining;
@@ -934,6 +947,7 @@ impl Duplex {
     fn serving(&self) -> bool {
         self.waits_for_upstream()
             || !self.queued_creates.is_empty()
+            || !self.busy.is_empty()
             || self.deferred_steer.is_some()
             || self.observing.is_some()
             || !self.outbox.is_empty()
@@ -960,6 +974,12 @@ impl Duplex {
     /// started, then queued creates while steering allows them (`flushPendingCreates`).
     /// Each step needs room in the write queue (Go's writer is blocked meanwhile).
     fn progress(&mut self) {
+        if !self.waits_for_upstream() {
+            while self.outbox.len() < OUTBOX {
+                let Some(busy) = self.busy.pop_front() else { break };
+                self.outbox.push_back(Ok(busy));
+            }
+        }
         // A shutdown drain sends no create still queued here: it never reached upstream,
         // and the client replays it after the connection closes
         // ([`SteeringInput::draining`]).
@@ -985,7 +1005,7 @@ impl Duplex {
             && self.failing.is_none()
             && !self.input.draining.is_draining()
             && !self.queued_creates.is_empty()
-            && self.ready_for_create()
+            && self.can_create()
             && self.writes.capacity() > 0
             && self.outbox.len() < OUTBOX
         {
@@ -1064,7 +1084,7 @@ impl Duplex {
             }
             "response.create" | "response.append" if draining => self.drain_held = true,
             "response.create" | "response.append" => {
-                if self.queued_creates.is_empty() && self.ready_for_create() {
+                if self.queued_creates.is_empty() && self.can_create() {
                     self.create(payload);
                 } else if self.queued_creates.len() >= MAX_PENDING {
                     self.fail(local("too many outstanding response.create requests"));
@@ -1074,6 +1094,10 @@ impl Duplex {
             }
             other => self.reject(&format!("unsupported websocket request type: {other}")),
         }
+    }
+
+    fn can_create(&self) -> bool {
+        self.ready_for_create() && (self.busy.is_empty() || !self.accepted.is_empty())
     }
 
     /// A steer goes upstream as the client wrote it. The pinned client never sends one;
@@ -1144,6 +1168,14 @@ impl Duplex {
         let parent = parent.trim();
         if !self.accepted.is_empty() && parent != self.waiting_parent {
             self.reject("response.create must continue the response waiting for required input");
+            return;
+        }
+        // Let an admitted steer finish its required-input exchange. Other creates
+        // pass admission when ready to go upstream, after the previous reply.
+        if self.accepted.is_empty()
+            && let Some(busy) = (self.input.admission)()
+        {
+            self.busy.push_back(busy);
             return;
         }
         let model = body.get("model").and_then(|m| m.text()).unwrap_or_default();

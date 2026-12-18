@@ -386,6 +386,13 @@ async fn capture_response(sink: RequestLog, head: bool, mut response: Response) 
 #[derive(Clone)]
 pub struct RequestLog(Arc<Mutex<Option<Record>>>, Arc<Finished>);
 
+/// A busy response should not start a new recording on the pressured filesystem.
+pub(crate) fn skip_unadmitted(request: &Request) {
+    if let Some(log) = request.extensions().get::<RequestLog>() {
+        log.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
 #[derive(Default)]
 struct Finished {
     done: AtomicBool,
