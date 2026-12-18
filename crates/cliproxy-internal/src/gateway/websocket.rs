@@ -614,6 +614,40 @@ struct Connection {
     local: Arc<LocalInterrupt>,
     /// The listener's shutdown drain; `None` when the router is served without one.
     drain: Option<crate::gateway::listener::Drain>,
+    /// Busy refusals a duplex stream delivers among its events ([`LocalRefusals`]).
+    refusals: LocalRefusals,
+}
+
+/// Busy refusals made for a duplex stream, which delivers them in order among the
+/// upstream's events. Like a serial turn's refusal, they reach the client without
+/// joining the request log. Each is known by its buffer, which the entry keeps alive so
+/// no upstream frame can reuse its address; an upstream frame with the same text is
+/// still logged.
+#[derive(Clone, Default)]
+struct LocalRefusals(Arc<std::sync::Mutex<Vec<Bytes>>>);
+
+impl LocalRefusals {
+    fn made(&self, event: Bytes) -> Bytes {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.clone());
+        event
+    }
+
+    /// Whether `chunk` is one of these refusals; it is forgotten once delivered.
+    fn take(&self, chunk: &Bytes) -> bool {
+        let mut made = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found = made
+            .iter()
+            .position(|event| event.as_ptr() == chunk.as_ptr() && event.len() == chunk.len());
+        found.map(|at| made.swap_remove(at)).is_some()
+    }
+
+    /// Refusals of a stream that ended undelivered.
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
 }
 
 /// The downstream reader task and the queue it fills.
@@ -1226,6 +1260,7 @@ impl Connection {
             home: Arc::default(),
             local: Arc::default(),
             drain: None,
+            refusals: LocalRefusals::default(),
         }
     }
 
@@ -1271,8 +1306,11 @@ impl Connection {
             let rt = self.rt.clone();
             self.rt.executors.codex.attach_steering(&self.session, {
                 let budgets = client.budgets.clone();
+                let refusals = self.refusals.clone();
                 let input = SteeringInput::new(client.frames.clone(), enabled)
-                    .admission(move || super::overload::check(&rt.config()).map(|busy| Bytes::from(busy.websocket())))
+                    .admission(move || {
+                        super::overload::check(&rt.config()).map(|busy| refusals.made(Bytes::from(busy.websocket())))
+                    })
                     .frame_budget(move || budgets.spent());
                 match &self.drain {
                     Some(drain) => input.draining(drain.admission()),
@@ -1387,6 +1425,8 @@ impl Connection {
     /// which reads them through the request boundary; the fallback path reads a lossy
     /// UTF-8 copy, as before.
     async fn turn(&mut self, socket: &mut Sink, frame: Bytes) -> Flow {
+        // A refusal an earlier duplex stream made but never delivered is gone with it.
+        self.refusals.clear();
         // Every turn is admitted under the client authority bound at the upgrade, a frame
         // queued before a key was revoked included (N1 #111 W2). The refused frame
         // reaches no upstream; the connection stays open, as in Go.
@@ -2043,6 +2083,15 @@ impl Connection {
                     return Forwarded::End;
                 }
                 Some(Err(error)) => return self.failed(socket, ctx, &error, preserved_event).await,
+                Some(Ok(chunk)) if self.refusals.take(&chunk) => {
+                    // A duplex stream's busy refusal: delivered, never recorded, as a
+                    // serial turn's refusal is not.
+                    let text = String::from_utf8_lossy(&chunk).into_owned();
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        return Forwarded::End;
+                    }
+                    continue;
+                }
                 Some(Ok(chunk)) => chunk,
             };
             deadline = keepalive.map(|k| tokio::time::Instant::now() + k);

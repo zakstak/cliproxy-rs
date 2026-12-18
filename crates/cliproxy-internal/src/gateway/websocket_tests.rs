@@ -113,6 +113,99 @@ async fn overload_preserves_an_active_duplex_reply_and_allows_a_retry_on_the_sam
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A duplex stream's busy refusal reaches the client after the running response, and,
+/// like a serial turn's refusal, never joins the request log.
+#[tokio::test]
+async fn a_duplex_busy_refusal_is_delivered_but_not_logged() {
+    use futures_util::StreamExt;
+    use wreq::ws::message::Message as WsMessage;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream = serve(axum::Router::new().fallback({
+        let release = release.clone();
+        move |ws: WebSocketUpgrade| {
+            let release = release.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(AxMessage::Text(_))) = socket.recv().await {
+                        socket.send(AxMessage::Text(CREATED.into())).await.unwrap();
+                        release.notified().await;
+                        socket.send(AxMessage::Text(COMPLETED.into())).await.unwrap();
+                    }
+                })
+            }
+        }
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cliproxy-duplex-busy-log-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        "auth-dir: '{auth}'\nobservability: {{logs: {{request-log: true}}}}\ncodex:\n  response-steering: true\n\
+         codex-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    websockets: true\n    models:\n      - name: gpt-fixture\n",
+        auth = dir.join("auths").display(),
+    );
+    let config = Config::parse(&settings).unwrap();
+    let credentials = crate::config::credentials::from_config(&config);
+    let rt = Arc::new(crate::gateway::testing::runtime(
+        config,
+        credentials,
+        Executors {
+            claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+            codex: Default::default(),
+            meta: Default::default(),
+            xai: Default::default(),
+        },
+    ));
+    let management = crate::gateway::management::Management::with_options(
+        rt.clone(),
+        dir.join("config.yaml"),
+        crate::gateway::management::Options {
+            log_dir: Some(dir.clone()),
+            management_password: Some(String::new()),
+            ..Default::default()
+        },
+    );
+    let proxy = serve(crate::gateway::request_logging::router(&management, router(rt.clone()))).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    async fn event(socket: &mut wreq::ws::WebSocket) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Text(text) = frame else {
+            panic!("expected text: {frame:?}")
+        };
+        serde_json::from_str(text.as_str()).unwrap()
+    }
+    let create = r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+    socket.send(WsMessage::text(create)).await.unwrap();
+    assert_eq!(event(&mut socket).await["type"], "response.created");
+    let busy = format!(
+        "{settings}server:\n  overload:\n    recording-path: '{}'\n    min-recording-free-bytes: 9223372036854775807\n",
+        dir.display()
+    );
+    assert!(rt.publish_config(Config::parse(&busy).unwrap()));
+    socket.send(WsMessage::text(create)).await.unwrap();
+    release.notify_one();
+    assert_eq!(event(&mut socket).await["type"], "response.completed");
+    let refusal = event(&mut socket).await;
+    assert_eq!(refusal["error"]["code"], "websocket_connection_limit_reached");
+    assert!(rt.publish_config(Config::parse(&settings).unwrap()));
+    drop(socket);
+    let log = written_log(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(log.contains("response.completed"), "{log}");
+    assert!(!log.contains("Gateway busy"), "the refusal is not logged:\n{log}");
+}
+
 /// A create that would wait in a duplex stream's queue while the frame budget is spent
 /// ends the connection instead of piling up: here behind a busy refusal that waits for
 /// the running response. Nothing more reaches the upstream.
