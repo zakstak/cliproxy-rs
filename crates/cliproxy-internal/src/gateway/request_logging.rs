@@ -26,6 +26,8 @@ use crate::gateway::observability::{RequestId, hide_key, mask_query, mask_upstre
 use crate::runtime::Runtime;
 
 const SMALL_BODY: u64 = 1 << 20;
+/// What marks a logged request body as a streaming one, for a response without a type.
+const STREAM_HINTS: &[&[u8]] = &[b"\"stream\":true", b"\"stream\": true"];
 const DEFERRED_BODY: u64 = 32 << 20;
 /// The largest zstd window a captured request body is decoded with: 2^23 bytes, 8 MiB,
 /// enough for every compression level up to 19 (Go v8.0.67 ad8bdd3f
@@ -115,6 +117,7 @@ pub fn router(management: &Arc<Management>, app: axum::Router) -> axum::Router {
             .unwrap_or(Path::new("."))
             .join(&management.log_dir)
     };
+    sweep_spools_at_start(&dir);
     app.layer(axum::middleware::from_fn_with_state(
         CaptureState {
             rt: management.rt.clone(),
@@ -174,15 +177,17 @@ async fn capture(State(state): State<CaptureState>, mut request: Request, next: 
             id,
             timestamp: Local::now(),
             headers: request.headers().clone(),
-            request_body: Vec::new(),
+            request_body: Section::new(),
             request_undecoded: false,
+            request_streams: false,
             body_limit,
             deferred: None,
             body_pending: true,
             status: 200,
             unrouted: false,
             response_headers: HeaderMap::new(),
-            response: Vec::new(),
+            response: Section::new(),
+            response_body: Section::new(),
             response_spool: None,
             streaming: false,
             stream_capture: StreamCapture::Intact,
@@ -190,10 +195,10 @@ async fn capture(State(state): State<CaptureState>, mut request: Request, next: 
             metadata_ready: false,
             websocket_done: false,
             timeline: None,
-            api_timeline: Section::new("api-websocket-timeline"),
-            api_request: Section::new("api-request"),
+            api_timeline: Section::new(),
+            api_request: Section::new(),
             deferred_api_request: Vec::new(),
-            api_response: Section::new("api-response"),
+            api_response: Section::new(),
             api_timestamp: None,
             api_errors: Vec::new(),
             upstream: UpstreamCapture::default(),
@@ -260,20 +265,29 @@ pub(crate) async fn authenticated_body(mut request: Request) -> Result<Request, 
         *request.body_mut() = Body::from(bytes.clone());
         // Eager capture logs what the handler may accept: at most its own decoded limit.
         let limit = decoded_limit(body_limit, crate::gateway::MAX_REQUEST_BYTES as u64);
-        let (body, undecoded) = decode_request(bytes.to_vec(), request.headers(), limit).await;
+        let (body, undecoded) = decode_logged_request(Raw::Slice(&bytes), request.headers(), limit, &dir).await;
+        // The response decides whether it streams by this, when it has no content type.
+        let streams = if request.headers().contains_key("content-encoding") {
+            body.contains(STREAM_HINTS).await.unwrap_or(false)
+        } else {
+            STREAM_HINTS
+                .iter()
+                .any(|needle| memchr::memmem::find(&bytes, needle).is_some())
+        };
         if let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             (record.request_body, record.request_undecoded) = (body, undecoded);
+            record.request_streams = streams;
         }
         return Ok(request);
     }
     if multipart || length == Some(0) || request.body().is_end_stream() {
         return Ok(request);
     }
-    let Ok(spool) = Spool::new(&dir, "request-body") else {
+    let Ok(spool) = Spool::new(&dir) else {
         return Ok(request);
     };
     let deferred = Arc::new(Mutex::new(Deferred {
-        spool,
+        spool: Some(spool),
         length,
         read: 0,
         captured: 0,
@@ -314,7 +328,7 @@ async fn capture_response(sink: RequestLog, head: bool, mut response: Response) 
         let body = std::mem::replace(response.body_mut(), Body::empty());
         if let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await {
             if let Some(record) = sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-                record.response.extend_from_slice(&bytes);
+                record.response.append(&record.state.dir, &bytes);
             }
             *response.body_mut() = Body::from(bytes);
         }
@@ -333,18 +347,9 @@ async fn capture_response(sink: RequestLog, head: bool, mut response: Response) 
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     record.streaming = current_enabled
-        && (content_type.contains("text/event-stream")
-            || (content_type.trim().is_empty()
-                && [b"\"stream\":true".as_slice(), b"\"stream\": true".as_slice()]
-                    .iter()
-                    .any(|needle| {
-                        record
-                            .request_body
-                            .windows(needle.len())
-                            .any(|window| window == *needle)
-                    })));
+        && (content_type.contains("text/event-stream") || (content_type.trim().is_empty() && record.request_streams));
     let chunks = if record.streaming && !head {
-        match Spool::new(&record.state.dir, "response-body") {
+        match Spool::new(&record.state.dir) {
             Ok(spool) => match spool.file.try_clone() {
                 Ok(file) => {
                     record.response_spool = Some(spool);
@@ -385,6 +390,13 @@ async fn capture_response(sink: RequestLog, head: bool, mut response: Response) 
 /// mask upstream credentials before passing preformatted API sections, as in Go.
 #[derive(Clone)]
 pub struct RequestLog(Arc<Mutex<Option<Record>>>, Arc<Finished>);
+
+/// A busy response should not start a new recording on the pressured filesystem.
+pub(crate) fn skip_unadmitted(request: &Request) {
+    if let Some(log) = request.extensions().get::<RequestLog>() {
+        log.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
 
 #[derive(Default)]
 struct Finished {
@@ -791,7 +803,7 @@ fn upstream_intro(record: &mut Record) {
     }
     let mut part = Vec::new();
     if !record.api_response.is_empty() {
-        part.resize(2usize.saturating_sub(record.api_response.trailing), b'\n');
+        part.resize(2usize.saturating_sub(record.api_response.trailing()), b'\n');
     }
     write!(
         part,
@@ -877,16 +889,16 @@ impl WebsocketLog {
         if let Some(sink) = &self.0 {
             let mut record = sink.0.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(record) = record.as_mut() {
-                if record.timeline.is_none() {
-                    record.timeline = Some(Spool::new(&record.state.dir, "websocket-timeline")?);
+                // A section: once its spool fails, it keeps what it saved and drops
+                // every later part, so no event follows a damaged one.
+                let dir = record.state.dir.clone();
+                let timeline = record.timeline.get_or_insert_with(Section::new);
+                if !timeline.is_empty() {
+                    timeline.append(&dir, b"\n");
                 }
-                let spool = record.timeline.as_mut().unwrap();
-                if spool.file.metadata()?.len() > 0 {
-                    spool.file.write_all(b"\n")?;
-                }
-                spool.file.write_all(part)?;
+                timeline.append(&dir, part);
                 if !part.ends_with(b"\n") {
-                    spool.file.write_all(b"\n")?;
+                    timeline.append(&dir, b"\n");
                 }
             } else {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "request log finalized"));
@@ -985,10 +997,12 @@ impl HttpBody for ResponseBody {
                     }
                 }
             } else if let Some(record) = self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                // A body that does not stream, or a stream whose spool could not be
+                // made: a section, so either keeps at most SECTION_MEMORY in memory.
                 let config = record.state.rt.config();
                 if self.buffer || setting(&config, "request-log").and_then(serde_yaml_ng::Value::as_bool) == Some(true)
                 {
-                    record.response.extend_from_slice(bytes);
+                    record.response.append(&record.state.dir, bytes);
                 }
             }
         }
@@ -1030,7 +1044,11 @@ impl HttpBody for RequestBody {
                 .min(DEFERRED_BODY.saturating_sub(deferred.captured) as usize);
             deferred.truncated |= length < bytes.len();
             if !deferred.failed {
-                match deferred.spool.file.write(&bytes[..length]) {
+                let written = match deferred.spool.as_mut() {
+                    Some(spool) => spool.file.write(&bytes[..length]),
+                    None => Err(io::Error::other("request body capture already taken")),
+                };
+                match written {
                     Ok(n) => {
                         deferred.captured += n as u64;
                         deferred.failed = n < length;
@@ -1053,7 +1071,8 @@ impl HttpBody for RequestBody {
 }
 
 struct Deferred {
-    spool: Spool,
+    /// Taken by [`Deferred::take`] when the log is written.
+    spool: Option<Spool>,
     length: Option<u64>,
     read: u64,
     captured: u64,
@@ -1062,9 +1081,11 @@ struct Deferred {
     failed: bool,
 }
 impl Deferred {
-    fn bytes(&self) -> io::Result<(Vec<u8>, String)> {
+    /// The captured body, left in its spool, and the markers the log adds after it.
+    /// `None` when the capture failed or was already taken.
+    fn take(&mut self) -> Option<(Section, String)> {
         if self.failed {
-            return Err(io::Error::other("request body capture failed"));
+            return None;
         }
         let mut markers = Vec::new();
         if self.truncated {
@@ -1082,29 +1103,217 @@ impl Deferred {
                 ),
             });
         }
-        Ok((std::fs::read(&self.spool.path)?, markers.join("\n")))
+        let section = Section::from_spool(self.spool.take()?, self.captured).ok()?;
+        Some((section, markers.join("\n")))
     }
 }
 
+/// A capture spool: an unnamed file in the log directory. Nothing names it, so the
+/// kernel frees it when its last descriptor closes, also when the process is killed: a
+/// spool can never outlive the process as a stray file. The log is assembled by copying
+/// spools into it, so no spool ever needs a name.
 struct Spool {
     file: File,
-    path: PathBuf,
 }
-impl Spool {
-    fn new(dir: &Path, prefix: &str) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{prefix}-{}.tmp", uuid::Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        // Go's os.OpenFile modes.
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path)?;
-        Ok(Self { file, path })
+
+/// Log directories where a test makes every spool creation fail.
+#[cfg(test)]
+mod failing_spools {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+    pub(super) fn add(dir: &Path) {
+        DIRS.lock().unwrap().insert(dir.to_path_buf());
+    }
+
+    pub(super) fn remove(dir: &Path) {
+        DIRS.lock().unwrap().remove(dir);
+    }
+
+    pub(super) fn contains(dir: &Path) -> bool {
+        DIRS.lock().unwrap().contains(dir)
     }
 }
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+
+/// What a fallback spool is named during the moment between its creation and its
+/// removal, where `O_TMPFILE` is unavailable. [`sweep_spools`] removes any such name a
+/// killed process left.
+const FALLBACK_SPOOL: &str = ".cliproxy-spool-";
+/// The chunk spools are copied in.
+const SPOOL_CHUNK: usize = 64 << 10;
+
+impl Spool {
+    fn new(dir: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        if failing_spools::contains(dir) {
+            return Err(io::Error::other("spool creation fails in this test"));
+        }
+        std::fs::create_dir_all(dir)?;
+        let file = match unnamed(dir) {
+            Ok(file) => file,
+            Err(error) if tmpfile_unsupported(&error) => named_then_removed(dir)?,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { file })
+    }
+
+    /// Reads the spool from `start`, at most `limit` bytes, without moving the file's
+    /// write position.
+    fn reader(&self, start: u64, limit: u64) -> SpoolReader<'_> {
+        SpoolReader {
+            file: &self.file,
+            offset: start,
+            end: start.saturating_add(limit),
+        }
+    }
+
+    /// Copies the spool's first `limit` bytes to `out` in bounded chunks, and fails if
+    /// the spool holds fewer.
+    fn copy_to(&self, limit: u64, out: &mut dyn Write) -> io::Result<()> {
+        let mut reader = self.reader(0, limit);
+        let mut buffer = vec![0; SPOOL_CHUNK.min(usize::try_from(limit).unwrap_or(SPOOL_CHUNK))];
+        let mut copied = 0;
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buffer[..n])?;
+            copied += n as u64;
+        }
+        if copied != limit {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "capture spool is shorter than written",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Positional reads of a spool: a reader never moves the position its writer appends at.
+struct SpoolReader<'a> {
+    file: &'a File,
+    offset: u64,
+    end: u64,
+}
+
+impl Read for SpoolReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let room = usize::try_from(self.end - self.offset).unwrap_or(usize::MAX);
+        let want = buffer.len().min(room);
+        if want == 0 {
+            return Ok(0);
+        }
+        let n = std::os::unix::fs::FileExt::read_at(self.file, &mut buffer[..want], self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+/// An unnamed file in `dir` (`O_TMPFILE`), owner-only like the logs.
+#[cfg(target_os = "linux")]
+fn unnamed(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_TMPFILE)
+        .mode(0o600)
+        .open(dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unnamed(_: &Path) -> io::Result<File> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// The kernel or filesystem has no `O_TMPFILE` (open(2): `EISDIR` from a kernel
+/// without it, `EOPNOTSUPP` from a filesystem without it).
+fn tmpfile_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EISDIR | libc::EOPNOTSUPP | libc::EINVAL)
+        )
+}
+
+/// The fallback: a named file removed as soon as it is open. Only a process killed in
+/// between can leave the name behind, and [`sweep_spools`] removes it at the next start.
+fn named_then_removed(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(format!("{FALLBACK_SPOOL}{}.tmp", uuid::Uuid::new_v4()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    forget_name(&path)?;
+    Ok(file)
+}
+
+/// Removes a fallback spool's name; a sweep that already removed it did the same.
+fn forget_name(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// How old a fallback spool name must be before a sweep removes it. A live process
+/// removes the name as soon as the file is open, so an older one belongs to a process
+/// that was killed in between.
+const STALE_SPOOL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `name` is one [`named_then_removed`] makes: the prefix, a UUID as
+/// `Uuid::new_v4` writes it, and `.tmp`.
+fn fallback_spool_name(name: &str) -> bool {
+    name.strip_prefix(FALLBACK_SPOOL)
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|id| {
+            uuid::Uuid::try_parse(id)
+                .ok()
+                .filter(|uuid| uuid.hyphenated().to_string() == id)
+        })
+        .is_some()
+}
+
+/// Removes fallback spool names that a killed process left in `dir`: only names
+/// [`named_then_removed`] makes, and only once they are [`STALE_SPOOL`] old, so a name
+/// another process is about to remove, or any other file, stays.
+fn sweep_spools(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(fallback_spool_name) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_SPOOL);
+        if stale {
+            let _ = forget_name(&entry.path());
+        }
+    }
+}
+
+/// Sweeps `dir` now and once more when a name left by a kill just before this start
+/// has become stale.
+fn sweep_spools_at_start(dir: &Path) {
+    sweep_spools(dir);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dir = dir.to_path_buf();
+        handle.spawn(async move {
+            tokio::time::sleep(STALE_SPOOL * 2).await;
+            let _ = tokio::task::spawn_blocking(move || sweep_spools(&dir)).await;
+        });
     }
 }
 
@@ -1113,22 +1322,22 @@ const SECTION_MEMORY: usize = 64 << 10;
 /// Long enough for every section header that `section` looks for.
 const SECTION_HEAD: usize = 32;
 
-/// An append-only upstream section of the log (API REQUEST, API RESPONSE or
-/// API WEBSOCKET TIMELINE). Go appends these to file-backed sources
-/// (request_logging.go attachRequestLogSources), so a long stream or WebSocket
-/// session does not grow in memory. Here a section stays in memory until it
-/// passes SECTION_MEMORY bytes, then the buffered bytes and everything after
-/// them go to a spool file in the log directory. If the spool cannot be
-/// written, the section keeps the rest in memory, as Go's writeAttemptResponse
-/// falls back to a strings.Builder.
+/// An append-only section of the log: the request and response bodies, and the
+/// upstream sections (API REQUEST, API RESPONSE, API WEBSOCKET TIMELINE). Go appends
+/// these to file-backed sources (request_logging.go attachRequestLogSources), so a long
+/// stream or WebSocket session does not grow in memory. Here a section stays in memory
+/// until it passes SECTION_MEMORY bytes, then the buffered bytes and everything after
+/// them go to its spool. If the spool cannot be written, the section keeps what it
+/// saved, drops the rest and says so in the log: Go's writeAttemptResponse falls back to
+/// a strings.Builder, which lets a full disk grow the process without bound.
 struct Section {
-    prefix: &'static str,
     memory: Vec<u8>,
     spool: Option<Spool>,
-    /// Bytes at the start of the spool file that belong to the section; a
-    /// failed write can leave more after them, which are never read.
+    /// Bytes at the start of the spool that belong to the section; a failed write can
+    /// leave more after them, which are never read.
     spilled: u64,
-    spill_failed: bool,
+    /// Bytes dropped since the spool could not be written.
+    lost: u64,
     /// The first SECTION_HEAD bytes of the section.
     head: Vec<u8>,
     /// Newlines at the end of the section.
@@ -1138,13 +1347,12 @@ struct Section {
 }
 
 impl Section {
-    fn new(prefix: &'static str) -> Self {
+    fn new() -> Self {
         Self {
-            prefix,
             memory: Vec::new(),
             spool: None,
             spilled: 0,
-            spill_failed: false,
+            lost: 0,
             head: Vec::new(),
             trailing: 0,
             blank: true,
@@ -1153,15 +1361,37 @@ impl Section {
 
     /// A section that holds `bytes` in memory, for a buffer that is already
     /// in memory as a whole.
-    fn from_vec(prefix: &'static str, bytes: Vec<u8>) -> Self {
-        let mut section = Self::new(prefix);
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let mut section = Self::new();
         section.track(&bytes);
         section.memory = bytes;
         section
     }
 
+    /// A section made of the first `len` bytes already in `spool`.
+    fn from_spool(spool: Spool, len: u64) -> io::Result<Self> {
+        let mut section = Self::new();
+        let mut reader = spool.reader(0, len);
+        let mut buffer = vec![0; SPOOL_CHUNK];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            section.track(&buffer[..n]);
+            section.spilled += n as u64;
+        }
+        section.spool = Some(spool);
+        Ok(section)
+    }
+
     fn is_empty(&self) -> bool {
-        self.spilled == 0 && self.memory.is_empty()
+        self.spilled == 0 && self.memory.is_empty() && self.lost == 0
+    }
+
+    /// Newlines at the end of the section as the log shows it.
+    fn trailing(&self) -> usize {
+        if self.lost > 0 { 0 } else { self.trailing }
     }
 
     fn track(&mut self, bytes: &[u8]) {
@@ -1184,43 +1414,94 @@ impl Section {
             return;
         }
         self.track(bytes);
-        if !self.spill_failed && self.memory.len() + bytes.len() > SECTION_MEMORY {
-            if self.spill(dir, bytes).is_ok() {
-                return;
-            }
-            self.spill_failed = true;
+        if self.lost > 0 {
+            self.lost += bytes.len() as u64;
+        } else if self.memory.len() + bytes.len() <= SECTION_MEMORY {
+            self.memory.extend_from_slice(bytes);
+        } else if self.spill(dir, bytes).is_err() {
+            self.lost = bytes.len() as u64;
         }
-        self.memory.extend_from_slice(bytes);
     }
 
-    /// Moves the buffered bytes and then `bytes` to the spool file. On error,
-    /// whatever did not reach the file is still in memory or in `bytes`.
+    /// Moves the buffered bytes and then `bytes` to the spool. On error, whatever did
+    /// not reach the spool is still in memory or in `bytes`.
     fn spill(&mut self, dir: &Path, bytes: &[u8]) -> io::Result<()> {
         if self.spool.is_none() {
-            self.spool = Some(Spool::new(dir, self.prefix)?);
+            self.spool = Some(Spool::new(dir)?);
         }
-        let file = &mut self.spool.as_mut().unwrap().file;
-        file.write_all(&self.memory)?;
+        let file = &self.spool.as_ref().unwrap().file;
+        // Positional writes: reading the spool never moves where it is appended.
+        std::os::unix::fs::FileExt::write_all_at(file, &self.memory, self.spilled)?;
         self.spilled += self.memory.len() as u64;
         // Appends only reach memory while it stays within SECTION_MEMORY, so
         // the kept allocation is bounded too.
         self.memory.clear();
-        file.write_all(bytes)?;
+        std::os::unix::fs::FileExt::write_all_at(file, bytes, self.spilled)?;
         self.spilled += bytes.len() as u64;
         Ok(())
     }
 
     fn write_to(&self, out: &mut dyn Write) -> io::Result<()> {
         if let Some(spool) = self.spool.as_ref().filter(|_| self.spilled > 0) {
-            let copied = io::copy(&mut File::open(&spool.path)?.take(self.spilled), out)?;
-            if copied != self.spilled {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("{} spool is shorter than written", self.prefix),
-                ));
+            spool.copy_to(self.spilled, out)?;
+        }
+        out.write_all(&self.memory)?;
+        if self.lost > 0 {
+            write!(
+                out,
+                "\n[LOG SECTION INCOMPLETE: {} bytes were dropped because the capture spool could not be written]",
+                self.lost
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The section's bytes, for a body redacted as a whole (live calls only, which
+    /// their own read limits keep small).
+    fn to_vec(&self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_to(&mut out)?;
+        Ok(out)
+    }
+
+    /// Reads the section back in bounded chunks: its spool, then what is in memory.
+    fn reader(&self) -> io::Result<Pin<Box<dyn tokio::io::AsyncBufRead + Send + '_>>> {
+        let Some(spool) = self.spool.as_ref().filter(|_| self.spilled > 0) else {
+            return Ok(Box::pin(&self.memory[..]));
+        };
+        // The clone shares the spool's offset, which section writes never use: they
+        // are positional.
+        let mut file = spool.file.try_clone()?;
+        std::io::Seek::seek(&mut file, io::SeekFrom::Start(0))?;
+        let file = tokio::fs::File::from_std(file).take(self.spilled);
+        Ok(Box::pin(tokio::io::BufReader::with_capacity(
+            SPOOL_CHUNK,
+            file.chain(&self.memory[..]),
+        )))
+    }
+
+    /// Whether the section contains any of `needles`, read in bounded chunks.
+    async fn contains(&self, needles: &[&[u8]]) -> io::Result<bool> {
+        let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+        let mut reader = self.reader()?;
+        let mut window = Vec::with_capacity(SPOOL_CHUNK + longest);
+        let mut buffer = vec![0; SPOOL_CHUNK];
+        loop {
+            let n = reader.read(&mut buffer).await?;
+            if n == 0 {
+                return Ok(false);
+            }
+            // Keep the tail of the previous chunk, so a needle across chunks is found.
+            let keep = window.len().min(longest.saturating_sub(1));
+            window.drain(..window.len() - keep);
+            window.extend_from_slice(&buffer[..n]);
+            if needles
+                .iter()
+                .any(|needle| memchr::memmem::find(&window, needle).is_some())
+            {
+                return Ok(true);
             }
         }
-        out.write_all(&self.memory)
     }
 }
 
@@ -1239,10 +1520,12 @@ struct Record {
     id: String,
     timestamp: DateTime<Local>,
     headers: HeaderMap,
-    request_body: Vec<u8>,
+    request_body: Section,
     /// The logged request body is still in a `Content-Encoding` the log could not
     /// decode: it holds raw bytes no text redaction can see into.
     request_undecoded: bool,
+    /// The request body asks for a stream (`"stream":true`).
+    request_streams: bool,
     /// The request's `server.max-request-body-bytes`, if one applied.
     body_limit: Option<u64>,
     deferred: Option<Arc<Mutex<Deferred>>>,
@@ -1252,14 +1535,20 @@ struct Record {
     /// The response came from a NoRoute fallback ([`Unrouted`]).
     unrouted: bool,
     response_headers: HeaderMap,
-    response: Vec<u8>,
+    /// The response body while the response runs, unless it streams to
+    /// `response_spool`: a body that does not stream, or a stream whose spool could not
+    /// be made.
+    response: Section,
+    /// That body as the log shows it, decoded when the log is written.
+    response_body: Section,
     response_spool: Option<Spool>,
     streaming: bool,
     stream_capture: StreamCapture,
     detached: bool,
     metadata_ready: bool,
     websocket_done: bool,
-    timeline: Option<Spool>,
+    /// The downstream WebSocket timeline, from its first part.
+    timeline: Option<Section>,
     api_timeline: Section,
     api_request: Section,
     deferred_api_request: Vec<Bytes>,
@@ -1292,37 +1581,47 @@ impl Record {
             return;
         }
         if forced && self.api_request.is_empty() {
-            self.api_request =
-                Section::from_vec("api-request", std::mem::take(&mut self.deferred_api_request).concat());
+            self.api_request = Section::from_vec(std::mem::take(&mut self.deferred_api_request).concat());
         }
-        if let Some(deferred) = &self.deferred {
-            let body = deferred.lock().unwrap_or_else(PoisonError::into_inner).bytes();
-            if let Ok((body, marker)) = body {
-                let limit = decoded_limit(self.body_limit, DEFERRED_BODY);
-                (self.request_body, self.request_undecoded) = decode_request(body, &self.headers, limit).await;
-                if !marker.is_empty() {
-                    if !self.request_body.is_empty() && !self.request_body.ends_with(b"\n") {
-                        self.request_body.push(b'\n');
-                    }
-                    self.request_body.extend_from_slice(marker.as_bytes());
+        let dir = self.state.dir.clone();
+        let deferred = (self.deferred.as_ref()).and_then(|d| d.lock().unwrap_or_else(PoisonError::into_inner).take());
+        if let Some((body, marker)) = deferred {
+            // Decoded from its spool in bounded chunks, never read back whole.
+            let limit = decoded_limit(self.body_limit, DEFERRED_BODY);
+            let (mut body, undecoded) = decode_logged_request(Raw::Section(body), &self.headers, limit, &dir).await;
+            if !marker.is_empty() {
+                if !body.is_empty() && body.trailing() == 0 {
+                    body.append(&dir, b"\n");
                 }
+                body.append(&dir, marker.as_bytes());
             }
+            (self.request_body, self.request_undecoded) = (body, undecoded);
         }
         let decompress_error = if !self.streaming {
-            let (body, error) = decode(std::mem::take(&mut self.response), &self.response_headers, false, None).await;
-            self.response = body;
+            let raw = Raw::Section(std::mem::replace(&mut self.response, Section::new()));
+            let (body, error) = decode_logged(raw, &self.response_headers, false, None, &dir).await;
+            self.response_body = body;
             error
         } else {
+            // A stream without a spool kept what its section could; a section that lost
+            // bytes says so in the log.
+            self.response_body = std::mem::replace(&mut self.response, Section::new());
             None
         };
         if self.redact_sdp {
             if self.request_undecoded {
                 // Raw compressed SDP would carry its ICE credentials past redaction.
-                self.request_body = UNDECODED_SDP.to_vec();
+                self.request_body = Section::from_vec(UNDECODED_SDP.to_vec());
             }
-            for body in [&mut self.request_body, &mut self.response] {
-                if let std::borrow::Cow::Owned(redacted) = crate::providers::codex_live::redact_sdp(body) {
-                    *body = redacted;
+            for body in [&mut self.request_body, &mut self.response_body] {
+                match body.to_vec() {
+                    Ok(bytes) => {
+                        if let std::borrow::Cow::Owned(redacted) = crate::providers::codex_live::redact_sdp(&bytes) {
+                            *body = Section::from_vec(redacted);
+                        }
+                    }
+                    // Never let an unredacted body through.
+                    Err(_) => *body = Section::from_vec(UNREADABLE_SDP.to_vec()),
                 }
             }
         }
@@ -1395,10 +1694,7 @@ impl Record {
     }
 
     fn format(&self, out: &mut dyn Write, decompress_error: Option<String>) -> io::Result<()> {
-        let websocket = self
-            .timeline
-            .as_ref()
-            .is_some_and(|s| s.file.metadata().is_ok_and(|m| m.len() > 0));
+        let websocket = self.timeline.as_ref().is_some_and(|s| !s.is_empty());
         let downstream = if websocket
             || self
                 .headers
@@ -1436,26 +1732,20 @@ impl Record {
         out.write_all(b"\n\n")?;
         if !websocket {
             out.write_all(b"=== REQUEST BODY ===\n")?;
-            out.write_all(&self.request_body)?;
-            spacing(out, &self.request_body)?;
+            self.request_body.write_to(out)?;
+            pad(
+                out,
+                if self.request_body.is_empty() {
+                    1
+                } else {
+                    self.request_body.trailing()
+                },
+            )?;
         }
-        if let Some(spool) = &self.timeline {
+        if let Some(timeline) = &self.timeline {
             out.write_all(b"=== WEBSOCKET TIMELINE ===\n")?;
-            let mut input = File::open(&spool.path)?;
-            let mut buffer = [0; 8192];
-            let mut trailing = 0;
-            loop {
-                let n = input.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buffer[..n])?;
-                let count = buffer[..n].iter().rev().take_while(|&&b| b == b'\n').count();
-                trailing = if count == n { trailing + count } else { count };
-            }
-            for _ in trailing..3 {
-                out.write_all(b"\n")?;
-            }
+            timeline.write_to(out)?;
+            pad(out, timeline.trailing())?;
         }
         section(out, "API WEBSOCKET TIMELINE", &self.api_timeline, None)?;
         section(out, "API REQUEST", &self.api_request, None)?;
@@ -1476,14 +1766,15 @@ impl Record {
         {
             // A live call's response is at most `live::MAX_BODY`; redacting it whole
             // also covers a marker split across written chunks.
-            let body = std::fs::read(&spool.path)?;
+            let mut body = Vec::new();
+            spool.reader(0, u64::MAX).read_to_end(&mut body)?;
             let body = crate::providers::codex_live::redact_sdp(&body);
             if !(body.starts_with(b"\n") || body.starts_with(b"\r\n")) {
                 out.write_all(b"\n")?;
             }
             out.write_all(&body)?;
         } else if let Some(spool) = &self.response_spool {
-            let mut input = File::open(&spool.path)?;
+            let mut input = spool.reader(0, u64::MAX);
             let mut first = [0; 2];
             let n = input.read(&mut first)?;
             if !(first[..n].starts_with(b"\n") || first[..n].starts_with(b"\r\n")) {
@@ -1492,10 +1783,11 @@ impl Record {
             out.write_all(&first[..n])?;
             io::copy(&mut input, out)?;
         } else {
-            if !(self.response.starts_with(b"\n") || self.response.starts_with(b"\r\n")) {
+            let head = &self.response_body.head;
+            if !(head.starts_with(b"\n") || head.starts_with(b"\r\n")) {
                 out.write_all(b"\n")?;
             }
-            out.write_all(&self.response)?;
+            self.response_body.write_to(out)?;
             if let Some(error) = decompress_error {
                 write!(out, "\n[DECOMPRESSION ERROR: {error}]")?;
             }
@@ -1980,7 +2272,7 @@ fn section(out: &mut dyn Write, name: &str, bytes: &Section, at: Option<DateTime
         }
     }
     bytes.write_to(out)?;
-    pad(out, bytes.trailing)
+    pad(out, bytes.trailing())
 }
 
 fn filename(url: &str, id: &str, at: DateTime<Local>, error: bool) -> String {
@@ -2071,43 +2363,89 @@ fn retain_errors(dir: &Path, max: i64) -> io::Result<()> {
     Ok(())
 }
 
+/// What a redacted log shows for a body it could not read back to redact.
+const UNREADABLE_SDP: &[u8] = b"[BODY OMITTED: it could not be read back, so its SDP could not be redacted]";
+
 /// What a redacted request log shows for a body it could not decode.
 const UNDECODED_SDP: &[u8] =
     b"[REQUEST BODY OMITTED: its Content-Encoding could not be decoded, so its SDP could not be redacted]";
 
+/// A captured body to decode for the log.
+enum Raw<'a> {
+    /// Bytes the request still holds; the log keeps a copy only in its section.
+    Slice(&'a [u8]),
+    Section(Section),
+}
+
+impl Raw<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Slice(bytes) => bytes.is_empty(),
+            Self::Section(section) => section.is_empty(),
+        }
+    }
+
+    fn reader(&self) -> io::Result<Pin<Box<dyn tokio::io::AsyncBufRead + Send + '_>>> {
+        match self {
+            Self::Slice(bytes) => Ok(Box::pin(*bytes)),
+            Self::Section(section) => section.reader(),
+        }
+    }
+
+    /// The raw bytes as the log's section.
+    fn keep(self, dir: &Path) -> Section {
+        match self {
+            Self::Slice(bytes) => {
+                let mut section = Section::new();
+                section.append(dir, bytes);
+                section
+            }
+            Self::Section(section) => section,
+        }
+    }
+}
+
 /// A captured request body as the log shows it, decoded to at most `limit` bytes, and
 /// whether it is still encoded (unsupported encoding, refused window, corrupt data).
-async fn decode_request(raw: Vec<u8>, headers: &HeaderMap, limit: u64) -> (Vec<u8>, bool) {
-    let (body, _, undecoded) = decode_body(raw, headers, true, Some(limit)).await;
+async fn decode_logged_request(raw: Raw<'_>, headers: &HeaderMap, limit: u64, dir: &Path) -> (Section, bool) {
+    let (body, _, undecoded) = decode_body(raw, headers, true, Some(limit), dir).await;
     (body, undecoded)
 }
 
 /// A captured response body as the log shows it, and the decompression error Go writes.
-async fn decode(raw: Vec<u8>, headers: &HeaderMap, request: bool, limit: Option<u64>) -> (Vec<u8>, Option<String>) {
-    let (body, error, _) = decode_body(raw, headers, request, limit).await;
-    (body, error)
-}
-
-/// Shared decoder; the flag is true when encoded bytes come back undecoded.
-async fn decode_body(
-    raw: Vec<u8>,
+async fn decode_logged(
+    raw: Raw<'_>,
     headers: &HeaderMap,
     request: bool,
     limit: Option<u64>,
-) -> (Vec<u8>, Option<String>, bool) {
-    use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZstdDecoder};
+    dir: &Path,
+) -> (Section, Option<String>) {
+    let (body, error, _) = decode_body(raw, headers, request, limit, dir).await;
+    (body, error)
+}
+
+/// Shared decoder; the flag is true when encoded bytes come back undecoded. Each stage
+/// streams through the decoder into a section, which spools all but its first
+/// SECTION_MEMORY bytes, so a large body is never held whole in memory.
+async fn decode_body(
+    raw: Raw<'_>,
+    headers: &HeaderMap,
+    request: bool,
+    limit: Option<u64>,
+    dir: &Path,
+) -> (Section, Option<String>, bool) {
     let encoding = if request {
         // Repeated fields form one ordered coding list. Invalid fields must not
         // look absent: their bytes may still conceal SDP credentials.
         let mut encoding = String::new();
         for value in headers.get_all("content-encoding") {
             let Ok(value) = value.to_str() else {
-                return (raw, None, true);
+                return (raw.keep(dir), None, true);
             };
             for coding in value.split(',') {
                 let coding = coding.trim();
                 if coding.is_empty() {
-                    return (raw, None, true);
+                    return (raw.keep(dir), None, true);
                 }
                 if !encoding.is_empty() {
                     encoding.push(',');
@@ -2124,7 +2462,7 @@ async fn decode_body(
             .to_owned()
     };
     if raw.is_empty() || encoding.is_empty() {
-        return (raw, None, false);
+        return (raw.keep(dir), None, false);
     }
     // Go's response logger accepts one exact encoding, not stacked encodings.
     if !request
@@ -2133,71 +2471,130 @@ async fn decode_body(
             "gzip" | "deflate" | "br" | "zstd"
         )
     {
-        return (raw, None, true);
+        return (raw.keep(dir), None, true);
     }
-    let mut body = raw.clone();
     let stages: Vec<String> = encoding
         .split(',')
         .rev()
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
+    // The output of the stages so far; `None` while it is still `raw`.
+    // A body whose capture already lost bytes is not decoded: the log keeps what it has,
+    // with its marker.
+    if matches!(&raw, Raw::Section(section) if section.lost > 0) {
+        return (raw.keep(dir), None, true);
+    }
+    let mut body: Option<Section> = None;
     for (stage, encoding) in stages.iter().enumerate() {
-        let mut reader: Pin<Box<dyn AsyncRead + Send + '_>> = match encoding.as_str() {
-            "" | "identity" => continue,
-            "zstd" => {
-                let mut decoder = if request {
-                    let window = async_compression::zstd::DParameter::window_log_max(CAPTURE_ZSTD_WINDOW_LOG);
-                    ZstdDecoder::with_params(body.as_slice(), &[window])
-                } else {
-                    ZstdDecoder::new(body.as_slice())
-                };
-                decoder.multiple_members(true);
-                Box::pin(decoder)
-            }
-            // Requests and responses; only a request may use the `x-gzip` alias, as the
-            // handler's decoder accepts it (a response allows the exact list above).
-            "gzip" | "x-gzip" => {
-                let mut decoder = GzipDecoder::new(body.as_slice());
-                decoder.multiple_members(true);
-                Box::pin(decoder)
-            }
-            "deflate" if !request => Box::pin(DeflateDecoder::new(body.as_slice())),
-            "br" if !request => Box::pin(BrotliDecoder::new(body.as_slice())),
-            _ => return (raw, None, true),
-        };
-        let mut output = Vec::new();
-        let result = if let Some(limit) = limit {
-            reader.as_mut().take(limit + 1).read_to_end(&mut output).await
-        } else {
-            reader.read_to_end(&mut output).await
-        };
-        drop(reader);
-        if let Err(error) = result {
-            // ponytail: M4-0254 accepted partial: malformed Brotli can withhold
-            // partial decoded bytes that Go accepts, and codec diagnostic text
-            // differs. Keep the complete raw fallback; port decoder edge behavior
-            // and Go's error classifier only if exact corrupt-stream logs are needed.
-            return (
-                raw,
-                (!request).then(|| format!("failed to decompress {encoding} data: {error}")),
-                true,
-            );
+        if matches!(encoding.as_str(), "" | "identity") {
+            continue;
         }
-        if limit.is_some_and(|limit| output.len() as u64 > limit) {
-            output.truncate(limit.unwrap() as usize);
-            if !output.ends_with(b"\n") {
-                output.push(b'\n');
+        let supported = matches!(encoding.as_str(), "zstd" | "gzip" | "x-gzip")
+            || (!request && matches!(encoding.as_str(), "deflate" | "br"));
+        if !supported {
+            return (raw.keep(dir), None, true);
+        }
+        let decoded = {
+            let input = match &body {
+                Some(section) => section.reader(),
+                None => raw.reader(),
+            };
+            match input {
+                Ok(input) => decode_stage(input, encoding, request, limit, dir).await,
+                Err(error) => Err(error),
             }
-            output.extend_from_slice(b"[DECOMPRESSED REQUEST BODY TRUNCATED]");
+        };
+        let (mut output, over) = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                // ponytail: M4-0254 accepted partial: malformed Brotli can withhold
+                // partial decoded bytes that Go accepts, and codec diagnostic text
+                // differs. Keep the complete raw fallback; port decoder edge behavior
+                // and Go's error classifier only if exact corrupt-stream logs are needed.
+                return (
+                    raw.keep(dir),
+                    (!request).then(|| format!("failed to decompress {encoding} data: {error}")),
+                    true,
+                );
+            }
+        };
+        if over {
+            if output.trailing() == 0 {
+                output.append(dir, b"\n");
+            }
+            output.append(dir, b"[DECOMPRESSED REQUEST BODY TRUNCATED]");
             // Cut short before an outer encoding was undone: still encoded.
             let encoded = stages[stage + 1..]
                 .iter()
                 .any(|e| !matches!(e.as_str(), "" | "identity"));
             return (output, None, encoded);
         }
-        body = output;
+        // An intermediate stage that lost bytes to its spool would feed the next decoder
+        // a prefix that can decode cleanly: keep the raw body instead, still encoded.
+        let later = stages[stage + 1..]
+            .iter()
+            .any(|e| !matches!(e.as_str(), "" | "identity"));
+        if output.lost > 0 && later {
+            return (
+                raw.keep(dir),
+                (!request)
+                    .then(|| format!("failed to decompress {encoding} data: the capture spool could not be written")),
+                true,
+            );
+        }
+        body = Some(output);
     }
-    (body, None, false)
+    (body.unwrap_or_else(|| raw.keep(dir)), None, false)
+}
+
+/// Streams one decoding stage into a section, at most `limit` bytes of it; the flag is
+/// true when the stage had more.
+async fn decode_stage(
+    input: Pin<Box<dyn tokio::io::AsyncBufRead + Send + '_>>,
+    encoding: &str,
+    request: bool,
+    limit: Option<u64>,
+    dir: &Path,
+) -> io::Result<(Section, bool)> {
+    use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZstdDecoder};
+    let mut reader: Pin<Box<dyn AsyncRead + Send + '_>> = match encoding {
+        "zstd" => {
+            let mut decoder = if request {
+                let window = async_compression::zstd::DParameter::window_log_max(CAPTURE_ZSTD_WINDOW_LOG);
+                ZstdDecoder::with_params(input, &[window])
+            } else {
+                ZstdDecoder::new(input)
+            };
+            decoder.multiple_members(true);
+            Box::pin(decoder)
+        }
+        // Requests and responses; only a request may use the `x-gzip` alias, as the
+        // handler's decoder accepts it (a response allows the exact list above).
+        "gzip" | "x-gzip" => {
+            let mut decoder = GzipDecoder::new(input);
+            decoder.multiple_members(true);
+            Box::pin(decoder)
+        }
+        "deflate" => Box::pin(DeflateDecoder::new(input)),
+        _ => Box::pin(BrotliDecoder::new(input)),
+    };
+    let mut output = Section::new();
+    let mut buffer = vec![0; SPOOL_CHUNK];
+    let mut produced: u64 = 0;
+    loop {
+        let n = reader.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok((output, false));
+        }
+        let room = limit.map_or(n, |limit| {
+            usize::try_from(limit - produced).map_or(n, |room| room.min(n))
+        });
+        output.append(dir, &buffer[..room]);
+        produced += room as u64;
+        if room < n {
+            return Ok((output, true));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2255,6 +2652,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cpa-request-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The production decoder over an in-memory body, read back whole for assertions.
+    async fn decode_request(raw: Vec<u8>, headers: &HeaderMap, limit: u64) -> (Vec<u8>, bool) {
+        let dir = scratch();
+        let (body, undecoded) = decode_logged_request(Raw::Slice(&raw), headers, limit, &dir).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        (contents(&body), undecoded)
+    }
+
+    async fn decode(raw: Vec<u8>, headers: &HeaderMap, request: bool, limit: Option<u64>) -> (Vec<u8>, Option<String>) {
+        let dir = scratch();
+        let (body, error) = decode_logged(Raw::Slice(&raw), headers, request, limit, &dir).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        (contents(&body), error)
+    }
+
+    fn spool_bytes(spool: &Spool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        spool.reader(0, u64::MAX).read_to_end(&mut bytes).unwrap();
+        bytes
     }
 
     fn contents(section: &Section) -> Vec<u8> {
@@ -3772,12 +4190,100 @@ mod tests {
         }
     }
 
+    /// A spool has no name from the moment it exists, so a killed process cannot leave
+    /// one behind: the kernel frees an unnamed file with its last descriptor. Reads are
+    /// positional, so copying a spool into the log never moves where it is appended.
+    #[test]
+    fn spools_are_unnamed_and_reads_leave_the_append_position() {
+        let dir = scratch();
+        let mut spool = Spool::new(&dir).unwrap();
+        let mut fallback = Spool {
+            file: named_then_removed(&dir).unwrap(),
+        };
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "a spool has a name");
+        for spool in [&mut spool, &mut fallback] {
+            spool.file.write_all(b"first ").unwrap();
+            assert_eq!(spool_bytes(spool), b"first ");
+            spool.file.write_all(b"second").unwrap();
+            let mut out = Vec::new();
+            spool.copy_to(12, &mut out).unwrap();
+            assert_eq!(out, b"first second");
+            assert_eq!(spool.file.metadata().unwrap().len(), 12);
+            let mut part = Vec::new();
+            spool.reader(6, 3).read_to_end(&mut part).unwrap();
+            assert_eq!(part, b"sec");
+            assert_eq!(
+                spool.copy_to(13, &mut Vec::new()).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            let mode = std::os::unix::fs::PermissionsExt::mode(&spool.file.metadata().unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The start-up sweep removes only names a killed fallback spool can leave, and
+    /// only stale ones: never another file, nor a name a live process is about to
+    /// remove.
+    #[test]
+    fn the_sweep_removes_only_stale_fallback_spool_names() {
+        let dir = scratch();
+        let stale = std::time::SystemTime::now() - STALE_SPOOL * 2;
+        let generated = format!("{FALLBACK_SPOOL}{}.tmp", uuid::Uuid::new_v4());
+        let fresh = format!("{FALLBACK_SPOOL}{}.tmp", uuid::Uuid::new_v4());
+        let upper = format!(
+            "{FALLBACK_SPOOL}{}.tmp",
+            uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()
+        );
+        for (name, old) in [
+            (generated.as_str(), true),
+            (fresh.as_str(), false),
+            (upper.as_str(), true),
+            (".cliproxy-spool-publisher.tmp", true),
+            (".cliproxy-spool-0b6f1d5e.tmp", true),
+            (".cliproxy-spool-keep.txt", true),
+            ("websocket-timeline-0b6f1d5e.tmp", true),
+            ("v1-responses-2026-12-18T101010-0b6f1d5e.log", true),
+        ] {
+            let file = File::create(dir.join(name)).unwrap();
+            if old {
+                file.set_modified(stale).unwrap();
+            }
+        }
+        sweep_spools(&dir);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = vec![
+            fresh.clone(),
+            upper.clone(),
+            ".cliproxy-spool-0b6f1d5e.tmp".to_owned(),
+            ".cliproxy-spool-keep.txt".to_owned(),
+            ".cliproxy-spool-publisher.tmp".to_owned(),
+            "v1-responses-2026-12-18T101010-0b6f1d5e.log".to_owned(),
+            "websocket-timeline-0b6f1d5e.tmp".to_owned(),
+        ];
+        want.sort();
+        assert_eq!(left, want);
+        sweep_spools(&dir.join("missing"));
+        // A creator whose name a sweep already removed still has its spool.
+        forget_name(&dir.join(&generated)).unwrap();
+        assert!(forget_name(&dir.join("missing").join("x")).is_ok());
+        assert!(tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EISDIR)));
+        assert!(!tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EACCES)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn deferred_body_boundaries_are_transparent_and_disk_errors_are_sticky() {
         for size in [32 << 20, (32 << 20) + 1] {
             let dir = scratch();
             let capture = Arc::new(Mutex::new(Deferred {
-                spool: Spool::new(&dir, "request-body").unwrap(),
+                spool: Some(Spool::new(&dir).unwrap()),
                 length: None,
                 read: 0,
                 captured: 0,
@@ -3790,8 +4296,11 @@ mod tests {
                 deferred: capture.clone(),
             });
             assert_eq!(axum::body::to_bytes(body, usize::MAX).await.unwrap().len(), size);
-            let (bytes, marker) = capture.lock().unwrap().bytes().unwrap();
-            assert_eq!(bytes.len(), 32 << 20);
+            let (section, marker) = capture.lock().unwrap().take().unwrap();
+            assert_eq!(section.spilled, 32 << 20);
+            assert!(section.memory.is_empty(), "the body stays in its spool");
+            assert_eq!(contents(&section), vec![b'x'; 32 << 20]);
+            assert!(capture.lock().unwrap().take().is_none(), "taken once");
             assert_eq!(
                 marker,
                 if size == 32 << 20 {
@@ -3805,10 +4314,10 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
         }
         let dir = scratch();
-        let mut spool = Spool::new(&dir, "request-body").unwrap();
+        let mut spool = Spool::new(&dir).unwrap();
         spool.file = unwritable(&dir);
         let capture = Arc::new(Mutex::new(Deferred {
-            spool,
+            spool: Some(spool),
             length: None,
             read: 0,
             captured: 0,
@@ -3821,7 +4330,7 @@ mod tests {
             deferred: capture.clone(),
         });
         assert_eq!(axum::body::to_bytes(body, usize::MAX).await.unwrap(), "still forwarded");
-        assert!(capture.lock().unwrap().bytes().is_err());
+        assert!(capture.lock().unwrap().take().is_none());
         assert_eq!(capture.lock().unwrap().captured, 0);
         drop(capture);
         std::fs::remove_dir_all(dir).unwrap();
@@ -4149,9 +4658,7 @@ mod tests {
         use crate::execution::CaptureEvent::*;
         let dir = scratch();
         let state = management(&dir, true, false);
-        let spool_dir = dir.clone();
         let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| {
-            let spool_dir = spool_dir.clone();
             async move {
                 let sink = log.capture_sink();
                 let sent = crate::execution::SentCredentials::new(["at-FAKE"]);
@@ -4175,12 +4682,15 @@ mod tests {
                 sink.record_sent(WebsocketResponse(br#"{"m":"at-OTHER"}"#), &sent);
                 sink.record(WebsocketResponse(br#"{"unbound":"at-FAKE-UNBOUND"}"#));
                 // The spool already holds what passed the memory bound.
-                let spools: Vec<Vec<u8>> = std::fs::read_dir(&spool_dir)
-                    .unwrap()
-                    .flatten()
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
-                    .map(|e| std::fs::read(e.path()).unwrap())
-                    .collect();
+                let spools: Vec<Vec<u8>> = {
+                    let locked = log.0.lock().unwrap();
+                    let record = locked.as_ref().unwrap();
+                    [&record.api_timeline, &record.api_request, &record.api_response]
+                        .into_iter()
+                        .filter_map(|section| section.spool.as_ref())
+                        .map(spool_bytes)
+                        .collect()
+                };
                 assert!(!spools.is_empty(), "the section spooled");
                 for spool in &spools {
                     // The client's own request body aside.
@@ -4654,5 +5164,300 @@ mod tests {
         let mut stream = vec![chunk.clone(); CHUNKS].join(&b"\n\n"[..]);
         stream.extend_from_slice(b"\n\n\n=== RESPONSE ===\nStatus: 200\n");
         expect(start, &stream);
+    }
+
+    /// A section writes the same bytes, and pads the log the same way, whether it kept
+    /// them in memory or spooled them: written in pieces across the memory bound, or
+    /// made from bytes already in a spool.
+    #[test]
+    fn spooled_sections_write_the_bytes_of_in_memory_ones() {
+        let dir = scratch();
+        let text: Vec<u8> = (0..3 * SECTION_MEMORY + 17).map(|i| b'a' + (i % 23) as u8).collect();
+        for body in [
+            Vec::new(),
+            b"\n\n".to_vec(),
+            b"=== API REQUEST 1 ===\nshort\n".to_vec(),
+            vec![b'z'; SECTION_MEMORY],
+            vec![b'z'; SECTION_MEMORY + 1],
+            [&text[..], b"\n\n"].concat(),
+            [b"\r\n".as_slice(), &text, b"\n"].concat(),
+        ] {
+            let memory = Section::from_vec(body.clone());
+            let mut pieces = Section::new();
+            for piece in body.chunks(SECTION_MEMORY / 3 + 5) {
+                pieces.append(&dir, piece);
+            }
+            let mut whole = Section::new();
+            whole.append(&dir, &body);
+            let mut spool = Spool::new(&dir).unwrap();
+            spool.file.write_all(&body).unwrap();
+            let from_spool = Section::from_spool(spool, body.len() as u64).unwrap();
+            if body.len() > SECTION_MEMORY {
+                assert!(
+                    pieces.spool.is_some() && whole.spool.is_some(),
+                    "{} spooled",
+                    body.len()
+                );
+                assert!(pieces.memory.len() <= SECTION_MEMORY);
+            }
+            for section in [&pieces, &whole, &from_spool] {
+                assert_eq!(contents(section), body);
+                assert_eq!(section.head, memory.head);
+                assert_eq!(section.trailing(), memory.trailing());
+                assert_eq!(section.blank, memory.blank);
+                assert_eq!(section.is_empty(), memory.is_empty());
+                let (mut logged, mut expected) = (Vec::new(), Vec::new());
+                super::section(&mut logged, "API RESPONSE", section, None).unwrap();
+                super::section(&mut expected, "API RESPONSE", &memory, None).unwrap();
+                assert_eq!(logged, expected);
+            }
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "spools stay unnamed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A section whose spool fails keeps what it saved, holds nothing more in memory,
+    /// and says in the log how much it dropped.
+    #[test]
+    fn a_failed_spool_drops_bytes_instead_of_buffering_them() {
+        let dir = scratch();
+        let mut section = Section::new();
+        section.append(&dir, b"kept\n");
+        section.spool = Some(Spool { file: unwritable(&dir) });
+        for _ in 0..64 {
+            section.append(&dir, &vec![b'x'; SECTION_MEMORY]);
+        }
+        assert!(section.memory.len() <= SECTION_MEMORY, "{}", section.memory.len());
+        assert_eq!(section.lost, 64 * SECTION_MEMORY as u64);
+        assert_eq!(section.trailing(), 0);
+        assert_eq!(
+            contents(&section),
+            format!(
+                "kept\n\n[LOG SECTION INCOMPLETE: {} bytes were dropped because the capture spool could not be written]",
+                64 * SECTION_MEMORY
+            )
+            .into_bytes()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Decoding streams into a spooled section: a body larger than the memory bound
+    /// decodes, and truncates at its limit, to the bytes an in-memory decode gives.
+    #[tokio::test]
+    async fn large_bodies_decode_from_and_into_spools() {
+        let dir = scratch();
+        let mut zstd = HeaderMap::new();
+        zstd.insert("content-encoding", "zstd".parse().unwrap());
+        let plain = sample_text(4 * SECTION_MEMORY + 3);
+        let compressed = zstd::encode_all(&plain[..], 3).unwrap();
+        let mut spool = Spool::new(&dir).unwrap();
+        spool.file.write_all(&compressed).unwrap();
+        let raw = Section::from_spool(spool, compressed.len() as u64).unwrap();
+        let (body, undecoded) = decode_logged_request(Raw::Section(raw), &zstd, 1 << 30, &dir).await;
+        assert!(!undecoded);
+        assert!(body.spool.is_some() && body.memory.len() <= SECTION_MEMORY);
+        assert_eq!(contents(&body), plain);
+        let limit = 2 * SECTION_MEMORY as u64 + 1;
+        let (body, undecoded) = decode_logged_request(Raw::Slice(&compressed), &zstd, limit, &dir).await;
+        assert!(!undecoded);
+        assert_eq!(
+            contents(&body),
+            [&plain[..limit as usize], b"\n[DECOMPRESSED REQUEST BODY TRUNCATED]"].concat()
+        );
+        assert_eq!(decode_request(compressed, &zstd, limit).await, (contents(&body), false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An eagerly captured request body leaves the record's memory for its spool while
+    /// the request runs, and the log shows it byte for byte.
+    #[tokio::test]
+    async fn eager_request_bodies_are_spooled_not_retained() {
+        let dir = scratch();
+        let state = management(&dir, true, false);
+        let body = [&sample_text(3 * SECTION_MEMORY)[..], b"\"stream\": true}\n"].concat();
+        let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| async move {
+            {
+                let locked = log.0.lock().unwrap();
+                let record = locked.as_ref().unwrap();
+                assert!(record.request_body.spool.is_some());
+                assert!(record.request_body.memory.len() <= SECTION_MEMORY);
+                assert!(record.request_streams);
+            }
+            "done"
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/fixture")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let mut content = Vec::new();
+        for _ in 0..500 {
+            if let [log] = &logs(&dir)[..] {
+                content = std::fs::read(log).unwrap();
+                if content.trim_ascii_end().ends_with(b"done") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let expected = [b"=== REQUEST BODY ===\n".as_slice(), &body, b"\n\n=== RESPONSE ===\n"].concat();
+        assert!(
+            find(&content, &expected),
+            "{}",
+            String::from_utf8_lossy(&content[..400.min(content.len())])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stream whose spool cannot be made keeps a bounded head in its section, and the
+    /// log says how much of the rest it dropped, instead of growing in memory or
+    /// writing an empty response.
+    #[tokio::test]
+    async fn a_stream_without_a_spool_stays_bounded_and_says_so() {
+        use futures_util::StreamExt;
+        let dir = scratch();
+        failing_spools::add(&dir);
+        let state = management(&dir, true, false);
+        let chunk = vec![b'e'; 16 << 10];
+        const CHUNKS: usize = 40;
+        let app = axum::Router::new().fallback({
+            let chunk = chunk.clone();
+            move |axum::Extension(log): axum::Extension<RequestLog>| {
+                let chunk = chunk.clone();
+                async move {
+                    let stream = futures_util::stream::iter(0..CHUNKS).map(move |i| {
+                        if i + 1 == CHUNKS {
+                            let locked = log.0.lock().unwrap();
+                            let record = locked.as_ref().unwrap();
+                            assert!(record.streaming && record.response_spool.is_none());
+                            assert!(record.response.memory.len() <= SECTION_MEMORY);
+                        }
+                        Ok::<_, io::Error>(Bytes::from(chunk.clone()))
+                    });
+                    ([("content-type", "text/event-stream")], Body::from_stream(stream))
+                }
+            }
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/fixture")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), CHUNKS * chunk.len(), "the client gets the whole stream");
+        let mut content = String::new();
+        for _ in 0..500 {
+            if let [log] = &logs(&dir)[..] {
+                content = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+                if content.contains("[LOG SECTION INCOMPLETE") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let kept = SECTION_MEMORY / chunk.len() * chunk.len();
+        let lost = CHUNKS * chunk.len() - kept;
+        let expected = format!(
+            "\n{}\n[LOG SECTION INCOMPLETE: {lost} bytes were dropped because the capture spool could not be written]",
+            "e".repeat(kept)
+        );
+        assert!(content.contains(&expected), "{}", &content[..content.len().min(600)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A decoding stage that loses bytes to a failed spool stops the decode: the next
+    /// stage never sees a prefix that ends on a member boundary and decodes cleanly. The
+    /// log keeps the raw body, marked as still encoded.
+    #[tokio::test]
+    async fn an_incomplete_intermediate_stage_stops_decoding() {
+        use std::io::Write as _;
+        let dir = scratch();
+        failing_spools::add(&dir);
+        let stored = |data: &[u8]| {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        };
+        // A first member exactly as long as the memory a section keeps.
+        let first = (SECTION_MEMORY - 200..SECTION_MEMORY)
+            .map(|n| stored(&sample_text(n)))
+            .find(|member| member.len() == SECTION_MEMORY)
+            .expect("a member of exactly SECTION_MEMORY bytes");
+        let inner = [first, stored(b"the second member")].concat();
+        let raw = zstd::encode_all(&inner[..], 3).unwrap();
+        assert!(raw.len() < SECTION_MEMORY);
+        let mut headers = HeaderMap::new();
+        headers.insert("content-encoding", "gzip, zstd".parse().unwrap());
+        let (body, undecoded) = decode_logged_request(Raw::Slice(&raw), &headers, 1 << 30, &dir).await;
+        assert!(undecoded);
+        assert_eq!(contents(&body), raw);
+        // A raw section that already lost bytes is not decoded at all.
+        let mut lossy = Section::new();
+        lossy.lost = 1;
+        lossy.memory = raw.clone();
+        let (body, undecoded) = decode_logged_request(Raw::Section(lossy), &headers, 1 << 30, &dir).await;
+        assert!(undecoded && body.lost == 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A downstream timeline whose spool fails keeps what it saved and drops every later
+    /// event, even once the disk recovers, and the log marks it incomplete: no event is
+    /// appended after a damaged one.
+    #[tokio::test]
+    async fn a_failed_timeline_spool_drops_later_events_and_says_so() {
+        let dir = scratch();
+        failing_spools::add(&dir);
+        let state = management(&dir, true, false);
+        let spool_dir = dir.clone();
+        let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| {
+            let spool_dir = spool_dir.clone();
+            async move {
+                let timeline = log.detach_websocket().unwrap();
+                let sent = crate::execution::SentCredentials::default();
+                timeline
+                    .append_part(&[b"first ".as_slice(), &vec![b'a'; 40 << 10]].concat(), &sent)
+                    .unwrap();
+                timeline
+                    .append_part(&[b"second ".as_slice(), &vec![b'b'; 40 << 10]].concat(), &sent)
+                    .unwrap();
+                failing_spools::remove(&spool_dir);
+                timeline.append_part(b"after recovery", &sent).unwrap();
+                drop(timeline);
+                StatusCode::OK
+            }
+        });
+        let mut app = router(&state, authed(app));
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/fixture")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let mut content = String::new();
+        for _ in 0..500 {
+            if let [log] = &logs(&dir)[..] {
+                content = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+                if content.contains("=== WEBSOCKET TIMELINE") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // The second part's separator still fitted in memory; the part, its newline and
+        // everything after it were dropped.
+        let lost = "second ".len() + (40 << 10) + "\n".len() + "\n".len() + "after recovery".len() + 1;
+        let expected = format!(
+            "=== WEBSOCKET TIMELINE ===\nfirst {}\n\n\n[LOG SECTION INCOMPLETE: {lost} bytes were dropped because the capture spool could not be written]\n\n\n",
+            "a".repeat(40 << 10)
+        );
+        assert!(content.contains(&expected), "{}", &content[..content.len().min(300)]);
+        assert!(!content.contains("after recovery"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

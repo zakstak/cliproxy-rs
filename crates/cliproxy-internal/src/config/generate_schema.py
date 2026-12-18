@@ -107,6 +107,11 @@ put("access.allow-open-access", "bool")
 put("oauth.providers.codex.chatgpt-keep-alive", "bool")
 put("observability.usage.claude-cache-telemetry", "bool")
 put("routing.cooldown.max-trusted-cooldown", "string")
+put("server.overload", {"fields": {
+    "recording-path": "string",
+    "min-recording-free-bytes": "int",
+    "max-memory-bytes": "int",
+}})
 schema["fields"]["worker-threads"] = "int"
 put("storage.backend", "string")
 put("storage.sqlite-path", "string")

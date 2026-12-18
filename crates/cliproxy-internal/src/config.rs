@@ -17,6 +17,7 @@ mod binary;
 pub mod credentials;
 mod document;
 pub mod go_url;
+pub(crate) mod overload;
 mod sanitize;
 mod schema;
 mod text;
@@ -879,6 +880,7 @@ impl Config {
         };
         trusted::validate(&trusted_proxies)?;
         validate::go_custom(document.value())?;
+        overload::Policy::parse(document.value())?;
         let oauth_only = schema::oauth_only_paths(&Value::Mapping(root.clone()));
         let cfg = Config {
             host,

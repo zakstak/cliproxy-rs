@@ -71,6 +71,16 @@ async fn proxy(upstream: &str, websockets: bool) -> Proxy {
 /// [`proxy`] with `extra` appended to the config and usage statistics on; also returns
 /// the runtime and the credential's ID.
 async fn proxy_with(upstream: &str, websockets: bool, extra: &str) -> (Proxy, Arc<crate::runtime::Runtime>, String) {
+    proxy_setup(upstream, websockets, extra, |_| {}).await
+}
+
+/// [`proxy_with`], running `before` on the runtime before the client connects.
+async fn proxy_setup(
+    upstream: &str,
+    websockets: bool,
+    extra: &str,
+    before: impl FnOnce(&Arc<crate::runtime::Runtime>),
+) -> (Proxy, Arc<crate::runtime::Runtime>, String) {
     let dir = std::env::temp_dir().join(format!("cpa-ws-interrupt-ack-{}", uuid::Uuid::new_v4()));
     let ws = if websockets { "    websockets: true\n" } else { "" };
     let cfg = Config::parse(&format!(
@@ -91,6 +101,7 @@ async fn proxy_with(upstream: &str, websockets: bool, extra: &str) -> (Proxy, Ar
         true,
         &Config::parse("observability: {usage: {usage-statistics-enabled: true}}\n").unwrap(),
     );
+    before(&rt);
     let proxy = serve(router(rt.clone())).await;
     let socket = wreq::Client::new()
         .websocket(format!("ws://{proxy}/v1/responses"))
@@ -248,6 +259,102 @@ async fn an_http_turn_acknowledges_its_local_interrupt() {
     assert_eq!(client.read_kind().await, "response.created");
     assert_eq!(client.read_kind().await, "response.completed");
     assert_eq!(*calls.lock().unwrap(), 2);
+}
+
+/// An HTTP upstream whose first response streams `response.created` and an item and
+/// then never ends; later responses complete. Returns the URL and the call count.
+async fn hanging_http_upstream() -> (String, Arc<Mutex<usize>>) {
+    let calls: Arc<Mutex<usize>> = Arc::default();
+    let counter = calls.clone();
+    let upstream = serve(axum::Router::new().fallback(move || {
+        let call = {
+            let mut calls = counter.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        async move {
+            let first = concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg_partial\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}}\n\n",
+            );
+            let second = concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n",
+            );
+            let head = futures_util::stream::once(async move {
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(if call == 1 { first } else { second }))
+            });
+            let body = if call == 1 {
+                axum::body::Body::from_stream(head.chain(futures_util::stream::pending()))
+            } else {
+                axum::body::Body::from_stream(head)
+            };
+            ([("content-type", "text/event-stream")], body)
+        }
+    }))
+    .await;
+    (upstream, calls)
+}
+
+/// A follow-up create with the full input, for a turn served over HTTP.
+const CREATE_NEXT: &str = r#"{"type":"response.create","model":"gpt-fixture","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]}"#;
+
+/// With the process's frame budget spent and a create queued behind a running response,
+/// the reader still reads the interrupt that ends that response: control frames never
+/// wait on the budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spent_frame_budget_never_holds_back_an_interrupt() {
+    let (upstream, calls) = hanging_http_upstream().await;
+    let (mut client, _rt, _) = proxy_setup(&upstream, false, "", |rt| {
+        crate::gateway::websocket::test_budget::set(rt, 1);
+    })
+    .await;
+    client.send(CREATE).await;
+    assert_eq!(client.read_kind().await, "response.created");
+    assert_eq!(client.read_kind().await, "response.output_item.done");
+    // Queued behind the running response, which holds the whole budget.
+    client.send(CREATE_NEXT).await;
+    client.send(INTERRUPT_R1).await;
+    assert_eq!(client.read().await, ACCEPTED_R1, "the interrupt is read at once");
+    assert_eq!(client.read_kind().await, "response.incomplete");
+    assert_eq!(
+        client.read_kind().await,
+        "response.created",
+        "the queued create runs next"
+    );
+    assert_eq!(client.read_kind().await, "response.completed");
+    assert_eq!(*calls.lock().unwrap(), 2);
+}
+
+/// A frame that would wait behind queued input while the budget is spent ends the
+/// connection with a retryable local error, instead of being held or blocking the read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_beyond_a_spent_frame_budget_ends_the_connection() {
+    let (upstream, calls) = hanging_http_upstream().await;
+    let (mut client, _rt, _) = proxy_setup(&upstream, false, "", |rt| {
+        crate::gateway::websocket::test_budget::set(rt, 1);
+    })
+    .await;
+    client.send(CREATE).await;
+    assert_eq!(client.read_kind().await, "response.created");
+    assert_eq!(client.read_kind().await, "response.output_item.done");
+    client.send(CREATE_NEXT).await;
+    client.send(CREATE_NEXT).await;
+    let error: serde_json::Value = serde_json::from_str(&client.read().await).unwrap();
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["status"], 503);
+    assert_eq!(error["error"]["code"], "websocket_connection_limit_reached");
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.socket.next().await {
+                Some(Ok(WsMessage::Text(text))) => panic!("unexpected frame after the error: {text:?}"),
+                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    });
+    end.await.expect("the connection ends");
+    assert_eq!(*calls.lock().unwrap(), 1, "no queued create reaches the upstream");
 }
 
 /// zakstak/cliproxy-rs#7 and #25: Codex cancels a response after `response.created` and

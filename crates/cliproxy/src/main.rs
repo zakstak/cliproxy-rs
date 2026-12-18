@@ -562,7 +562,28 @@ fn flag_error(cmd: &mut clap::Command, message: &str) -> ! {
     std::process::exit(2);
 }
 
+/// glibc raises its mmap threshold to the size of each large block a process frees, up
+/// to 32 MiB. After the first multi-megabyte request, request-sized buffers come from the
+/// heap arenas instead, and an arena returns memory to the system only from its top, so
+/// a burst of large requests keeps its peak resident long after the requests end.
+/// Fixing the threshold at glibc's default keeps every buffer of 128 KiB or more in its
+/// own mapping, returned when it is freed. An operator's own `MALLOC_MMAP_THRESHOLD_` or
+/// `glibc.malloc.mmap_threshold` tunable wins.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_large_buffers() {
+    let tuned = std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
+        || std::env::var("GLIBC_TUNABLES").is_ok_and(|t| t.contains("glibc.malloc.mmap_threshold"));
+    if !tuned {
+        // SAFETY: mallopt only changes allocator parameters; no other thread runs yet.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10) };
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_large_buffers() {}
+
 fn main() -> anyhow::Result<()> {
+    return_large_buffers();
     cliproxy_internal::gateway::logging::init();
     let raw: Vec<String> = std::env::args().collect();
     // First, so .env, the default config and relative paths resolve there.

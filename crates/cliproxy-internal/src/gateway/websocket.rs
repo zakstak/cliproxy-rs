@@ -48,8 +48,8 @@
 //! state is never repeated.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
@@ -116,6 +116,61 @@ const MAX_MESSAGE: usize = crate::gateway::MAX_REQUEST_BYTES;
 const TERMINAL_WRITE: Duration = Duration::from_secs(1);
 /// `readResponsesWebsocketInput`'s queue: client frames backpressure the client.
 const INPUT_QUEUE: usize = 16;
+/// Bytes of client frames one connection holds (queued, waiting in its duplex stream or
+/// still referenced by its turn) before a frame sent ahead of its turns ends it.
+const CONNECTION_FRAME_BYTES: usize = 2 * MAX_MESSAGE;
+/// The same bound across every connection of the process.
+const SHARED_FRAME_BYTES: usize = 8 * MAX_MESSAGE;
+static SHARED_FRAMES: LazyLock<Arc<FrameBudget>> = LazyLock::new(|| FrameBudget::new(SHARED_FRAME_BYTES));
+
+/// The process-wide frame budget a connection of `rt` charges.
+fn shared_frames(rt: &Arc<Runtime>) -> Arc<FrameBudget> {
+    #[cfg(test)]
+    if let Some(budget) = test_budget::get(rt) {
+        return budget;
+    }
+    let _ = rt;
+    SHARED_FRAMES.clone()
+}
+
+/// A process-wide frame budget for one test runtime, so a test can exhaust it without
+/// touching the connections of other tests. An entry holds its runtime weakly and goes
+/// with it.
+#[cfg(test)]
+pub(crate) mod test_budget {
+    use super::{Arc, FrameBudget, Runtime};
+    use std::sync::{LazyLock, Mutex, Weak};
+
+    type Entry = (Weak<Runtime>, Arc<FrameBudget>);
+    static BUDGETS: LazyLock<Mutex<Vec<Entry>>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn set(rt: &Arc<Runtime>, limit: usize) {
+        let mut budgets = BUDGETS.lock().unwrap();
+        budgets.retain(|(owner, _)| owner.strong_count() > 0 && !owner.ptr_eq(&Arc::downgrade(rt)));
+        budgets.push((Arc::downgrade(rt), FrameBudget::new(limit)));
+    }
+
+    pub(super) fn get(rt: &Arc<Runtime>) -> Option<Arc<FrameBudget>> {
+        let rt = Arc::downgrade(rt);
+        let budgets = BUDGETS.lock().unwrap();
+        budgets
+            .iter()
+            .find(|(owner, _)| owner.ptr_eq(&rt))
+            .map(|(_, budget)| budget.clone())
+    }
+
+    /// Frame bytes the runtime's connections still hold.
+    pub(crate) fn used(rt: &Arc<Runtime>) -> usize {
+        get(rt).map_or(0, |budget| budget.used())
+    }
+
+    /// Whether an entry still names `rt`, once dropped entries are gone.
+    pub(super) fn holds(rt: &Weak<Runtime>) -> bool {
+        let mut budgets = BUDGETS.lock().unwrap();
+        budgets.retain(|(owner, _)| owner.strong_count() > 0);
+        budgets.iter().any(|(owner, _)| owner.ptr_eq(rt))
+    }
+}
 
 /// The connection's write half, shared with the reader, which writes the error for a
 /// rejected `response.interrupt` (Go's `responsesWebsocketWriter`).
@@ -576,6 +631,40 @@ struct Connection {
     local: Arc<LocalInterrupt>,
     /// The listener's shutdown drain; `None` when the router is served without one.
     drain: Option<crate::gateway::listener::Drain>,
+    /// Busy refusals a duplex stream delivers among its events ([`LocalRefusals`]).
+    refusals: LocalRefusals,
+}
+
+/// Busy refusals made for a duplex stream, which delivers them in order among the
+/// upstream's events. Like a serial turn's refusal, they reach the client without
+/// joining the request log. Each is known by its buffer, which the entry keeps alive so
+/// no upstream frame can reuse its address; an upstream frame with the same text is
+/// still logged.
+#[derive(Clone, Default)]
+struct LocalRefusals(Arc<std::sync::Mutex<Vec<Bytes>>>);
+
+impl LocalRefusals {
+    fn made(&self, event: Bytes) -> Bytes {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.clone());
+        event
+    }
+
+    /// Whether `chunk` is one of these refusals; it is forgotten once delivered.
+    fn take(&self, chunk: &Bytes) -> bool {
+        let mut made = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found = made
+            .iter()
+            .position(|event| event.as_ptr() == chunk.as_ptr() && event.len() == chunk.len());
+        found.map(|at| made.swap_remove(at)).is_some()
+    }
+
+    /// Refusals of a stream that ended undelivered.
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
 }
 
 /// The downstream reader task and the queue it fills.
@@ -588,19 +677,22 @@ struct Client {
     ended: watch::Receiver<Option<String>>,
     stop: Arc<Notify>,
     reader: tokio::task::JoinHandle<()>,
+    /// The connection's frame budgets, which its duplex stream checks too.
+    budgets: FrameBudgets,
 }
 
 impl Client {
-    fn spawn(stream: SplitStream<WebSocket>, control: Control) -> Self {
+    fn spawn(stream: SplitStream<WebSocket>, control: Control, budgets: FrameBudgets) -> Self {
         let (tx, rx) = mpsc::channel(INPUT_QUEUE);
         let (ended_tx, ended) = watch::channel(None);
         let stop = Arc::new(Notify::new());
-        let reader = tokio::spawn(read_input(stream, tx, ended_tx, stop.clone(), control));
+        let reader = tokio::spawn(read_input(stream, tx, ended_tx, stop.clone(), control, budgets.clone()));
         Self {
             frames: Arc::new(tokio::sync::Mutex::new(rx)),
             ended,
             stop,
             reader,
+            budgets,
         }
     }
 
@@ -608,11 +700,13 @@ impl Client {
     /// before the client left would start a turn that the cancellation ends at once;
     /// skip it.
     async fn next(&mut self) -> Option<Bytes> {
-        let Self { frames, ended, .. } = self;
+        let Self {
+            frames, ended, budgets, ..
+        } = self;
         tokio::select! {
             biased;
             () = gone(ended) => None,
-            frame = async { frames.lock().await.recv().await } => frame,
+            frame = async { frames.lock().await.recv().await } => frame.filter(|_| !budgets.ended()),
         }
     }
 
@@ -641,6 +735,126 @@ impl Client {
     }
 }
 
+/// Decoded client frame bytes, counted from the moment the reader holds a frame until
+/// its last reference is gone.
+struct FrameBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl FrameBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicUsize::new(0),
+        })
+    }
+
+    fn has_room(&self) -> bool {
+        self.used.load(Ordering::Acquire) < self.limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn charge(self: &Arc<Self>, bytes: usize) -> FrameCharge {
+        self.used.fetch_add(bytes, Ordering::AcqRel);
+        FrameCharge {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+}
+
+struct FrameCharge {
+    budget: Arc<FrameBudget>,
+    bytes: usize,
+}
+
+impl Drop for FrameCharge {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+struct RetainedFrame {
+    bytes: Bytes,
+    _charges: [FrameCharge; 2],
+}
+
+impl AsRef<[u8]> for RetainedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Charges a frame the reader just decoded to its connection and to the process. Every
+/// clone (the queue's, the turn's, the executor's) shares the charge, released with the
+/// last of them.
+fn retain_frame(bytes: Bytes, connection: &Arc<FrameBudget>, shared: &Arc<FrameBudget>) -> Bytes {
+    let charges = [connection.charge(bytes.len()), shared.charge(bytes.len())];
+    Bytes::from_owner(RetainedFrame {
+        bytes,
+        _charges: charges,
+    })
+}
+
+/// A connection's frame budgets: its own and the process's.
+#[derive(Clone)]
+struct FrameBudgets {
+    connection: Arc<FrameBudget>,
+    shared: Arc<FrameBudget>,
+    /// The reader ended the connection over a budget: queued frames are dropped, not
+    /// handed to a turn.
+    ended: Arc<AtomicBool>,
+}
+
+impl FrameBudgets {
+    fn new(shared: Arc<FrameBudget>) -> Self {
+        Self {
+            connection: FrameBudget::new(CONNECTION_FRAME_BYTES),
+            shared,
+            ended: Arc::default(),
+        }
+    }
+
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    fn retain(&self, frame: Bytes) -> Bytes {
+        retain_frame(frame, &self.connection, &self.shared)
+    }
+
+    /// Whether the connection or the process holds more frame bytes than it may. A frame
+    /// that would wait behind earlier input then ends the connection instead
+    /// ([`input_over_budget`]).
+    fn spent(&self) -> bool {
+        !(self.connection.has_room() && self.shared.has_room())
+    }
+}
+
+/// The local error that ends a connection whose client sent a frame ahead of its turns
+/// while its frame budget is spent: retryable for the pinned client, which then
+/// reconnects and sends its request again.
+fn input_over_budget() -> String {
+    let body = serde_json::json!({"error": {
+        "type": "server_error",
+        "code": "websocket_connection_limit_reached",
+        "message": "Gateway busy: too much client input is waiting on this connection or the gateway. Reconnect and retry.",
+    }});
+    crate::gateway::websocket_requests::error_payload(StatusCode::SERVICE_UNAVAILABLE.as_u16(), &body.to_string(), None)
+}
+
+/// Why the reader ended a connection over its frame budget.
+const INPUT_OVER_BUDGET: &str = "websocket input exceeds the frame budget";
+
 async fn gone(ended: &mut watch::Receiver<Option<String>>) {
     // `changed` fails once the reader dropped the sender.
     while ended.changed().await.is_ok() {}
@@ -648,13 +862,16 @@ async fn gone(ended: &mut watch::Receiver<Option<String>>) {
 
 /// `readResponsesWebsocketInput`: the only downstream reader. Interrupts are handled
 /// at once, so they do not wait behind the response in flight; the bounded queue
-/// backpressures the client instead of retaining unlimited input.
+/// backpressures the client instead of retaining unlimited input. The reader never waits
+/// on the frame budgets: a close or an interrupt is always read. A frame that would wait
+/// behind queued input while a budget is spent ends the connection with a local error.
 async fn read_input(
     mut stream: SplitStream<WebSocket>,
     frames: mpsc::Sender<Bytes>,
     ended: watch::Sender<Option<String>>,
     stop: Arc<Notify>,
     control: Control,
+    budgets: FrameBudgets,
 ) {
     let cause = loop {
         let message = tokio::select! {
@@ -673,10 +890,30 @@ async fn read_input(
             Some(Ok(_)) => continue,
             Some(Err(_)) | None => break gorilla_close(1006, "unexpected EOF"),
         };
+        let frame = budgets.retain(frame);
         match control.interrupt(&frame).await {
             Some(Ok(())) => continue,
             Some(Err(write)) => break write,
             None => {}
+        }
+        if frames.capacity() < frames.max_capacity() && budgets.spent() {
+            drop(frame);
+            // Ended before the error is written, which can wait on the writer: no frame
+            // still queued may start a turn meanwhile.
+            budgets.end();
+            tracing::warn!(
+                connection_bytes = budgets.connection.used.load(Ordering::Acquire),
+                process_bytes = budgets.shared.used.load(Ordering::Acquire),
+                "ending a Responses WebSocket connection: {INPUT_OVER_BUDGET}"
+            );
+            ended.send_replace(Some(INPUT_OVER_BUDGET.to_owned()));
+            drop((ended, frames));
+            let event = input_over_budget();
+            let _ = tokio::time::timeout(TERMINAL_WRITE, async {
+                control.writer.lock().await.send(Message::Text(event.into())).await
+            })
+            .await;
+            return;
         }
         tokio::select! {
             biased;
@@ -687,6 +924,82 @@ async fn read_input(
         }
     };
     ended.send_replace(Some(cause));
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+
+    /// Once the reader ended the connection over the budget, a frame still queued
+    /// starts no turn, even before the reader's end is published.
+    #[tokio::test]
+    async fn a_connection_ended_over_budget_hands_out_no_queued_frame() {
+        let (tx, rx) = mpsc::channel(4);
+        let (ended_tx, ended) = watch::channel(None);
+        let budgets = FrameBudgets::new(FrameBudget::new(100));
+        let mut client = Client {
+            frames: Arc::new(tokio::sync::Mutex::new(rx)),
+            ended,
+            stop: Arc::new(Notify::new()),
+            reader: tokio::spawn(async {}),
+            budgets: budgets.clone(),
+        };
+        tx.send(Bytes::from_static(b"first")).await.unwrap();
+        assert_eq!(client.next().await.as_deref(), Some(&b"first"[..]));
+        tx.send(Bytes::from_static(b"queued")).await.unwrap();
+        budgets.end();
+        assert_eq!(client.next().await, None);
+        drop((tx, ended_tx));
+    }
+
+    /// A test's budget goes with its runtime, so a later runtime at the same address
+    /// never inherits it.
+    #[test]
+    fn a_test_budget_goes_with_its_runtime() {
+        let dir = std::env::temp_dir().join(format!("cpa-ws-budget-{}", uuid::Uuid::new_v4()));
+        let config = Config::parse(&format!("auth-dir: '{}'\n", dir.display())).unwrap();
+        let rt = Arc::new(crate::gateway::testing::runtime(
+            config,
+            Vec::new(),
+            crate::providers::Executors {
+                claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+                codex: Default::default(),
+                meta: Default::default(),
+                xai: Default::default(),
+            },
+        ));
+        test_budget::set(&rt, 7);
+        let weak = Arc::downgrade(&rt);
+        assert!(test_budget::holds(&weak));
+        assert_eq!(shared_frames(&rt).limit, 7);
+        drop(rt);
+        assert!(!test_budget::holds(&weak));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn decoded_frames_are_charged_until_their_last_reference_is_gone() {
+        let budgets = FrameBudgets {
+            connection: FrameBudget::new(10),
+            shared: FrameBudget::new(15),
+            ended: Arc::default(),
+        };
+        let frame = budgets.retain(Bytes::from_static(b"0123456789ab"));
+        let alias = frame.clone();
+        assert_eq!(frame, b"0123456789ab"[..]);
+        assert_eq!(budgets.connection.used(), 12);
+        assert_eq!(budgets.shared.used(), 12);
+        assert!(budgets.spent());
+        drop(frame);
+        assert_eq!(budgets.shared.used(), 12);
+        drop(alias);
+        assert_eq!(budgets.connection.used(), 0);
+        assert_eq!(budgets.shared.used(), 0);
+        assert!(!budgets.spent());
+        let payload: serde_json::Value = serde_json::from_str(&input_over_budget()).unwrap();
+        assert_eq!(payload["status"], 503);
+        assert_eq!(payload["error"]["code"], "websocket_connection_limit_reached");
+    }
 }
 
 /// `responsesLocalInterrupt`: the reader hands an interrupt to the turn in flight when
@@ -1033,6 +1346,7 @@ impl Connection {
             home: Arc::default(),
             local: Arc::default(),
             drain: None,
+            refusals: LocalRefusals::default(),
         }
     }
 
@@ -1061,6 +1375,7 @@ impl Connection {
                 timeline: sink.timeline.clone(),
                 authority: self.authority.clone(),
             },
+            FrameBudgets::new(shared_frames(&self.rt)),
         );
         {
             let authority = self.authority.clone();
@@ -1074,8 +1389,21 @@ impl Connection {
             // `WithWebsocketAuthCheck`. ponytail: Go falls back to the execution session's
             // snapshot of a credential removed since; a missing credential counts as enabled.
             let enabled = move |id: &str| store.get(id).is_none_or(|c| !c.disabled);
+            let rt = self.rt.clone();
             self.rt.executors.codex.attach_steering(&self.session, {
-                let input = SteeringInput::new(client.frames.clone(), enabled);
+                let budgets = client.budgets.clone();
+                let refusals = self.refusals.clone();
+                let input = SteeringInput::new(client.frames.clone(), enabled)
+                    .admission(move || {
+                        super::overload::check(&rt.config()).map(|busy| refusals.made(Bytes::from(busy.websocket())))
+                    })
+                    .frame_budget(
+                        {
+                            let budgets = budgets.clone();
+                            move || budgets.spent()
+                        },
+                        move || budgets.ended(),
+                    );
                 match &self.drain {
                     Some(drain) => input.draining(drain.admission()),
                     None => input,
@@ -1111,7 +1439,6 @@ impl Connection {
                 }
                 break;
             };
-            sink.event("request", &frame);
             // The turn wins ties so frames already received reach the client before a
             // simultaneous upstream-loss signal closes the connection. A duplex turn owns
             // closure: it drains acknowledgements and pending events in order first. A
@@ -1167,9 +1494,11 @@ impl Connection {
                     close_for_upstream_loss(&mut sink, &error, self.codex_client).await;
                     break;
                 }
-                // The client left mid-turn: Go's forward returns the cancelled context.
+                // The client left mid-turn: Go's forward returns the cancelled context. A
+                // connection the reader ended over the frame budget says so instead.
                 Err(Stop::Left) => {
-                    sink.terminate("context canceled");
+                    let over_budget = client.close_text().filter(|cause| cause == INPUT_OVER_BUDGET);
+                    sink.terminate(over_budget.as_deref().unwrap_or("context canceled"));
                     break;
                 }
                 Err(Stop::Closing) => {
@@ -1190,17 +1519,31 @@ impl Connection {
     /// which reads them through the request boundary; the fallback path reads a lossy
     /// UTF-8 copy, as before.
     async fn turn(&mut self, socket: &mut Sink, frame: Bytes) -> Flow {
+        // A refusal an earlier duplex stream made but never delivered is gone with it.
+        self.refusals.clear();
         // Every turn is admitted under the client authority bound at the upgrade, a frame
         // queued before a key was revoked included (N1 #111 W2). The refused frame
         // reaches no upstream; the connection stays open, as in Go.
         if let Some(refusal) = self.authority.refusal() {
+            socket.event("request", &frame);
             return match send_text(socket, String::from_utf8_lossy(&refusal.event).into_owned()).await {
                 true => Flow::Next,
                 false => Flow::End,
             };
         }
-        let payload = String::from_utf8_lossy(&frame).into_owned();
         let cfg = self.rt.config();
+        if let Some(busy) = super::overload::check(&cfg) {
+            // Avoid recording the refused payload or adding an overload event to the
+            // recording. Existing upstream state is still available to the next turn.
+            return if socket.send(Message::Text(busy.websocket().into())).await.is_ok() {
+                Flow::Next
+            } else {
+                Flow::End
+            };
+        }
+        socket.event("request", &frame);
+        // Borrows the frame unless it is not UTF-8: frames run to several megabytes.
+        let payload = String::from_utf8_lossy(&frame);
         let explicit_model = field(&payload, "model");
         let mut request_model = explicit_model.clone();
         if request_model.is_empty() {
@@ -1303,7 +1646,7 @@ impl Connection {
             // native still ends with this error, before anything is sent. A missing
             // previous response is the connection's state, not the frame's: it stays local.
             Err(error) if kind == CREATE && !is_prewarm && error.status != 409 => {
-                (payload.clone(), self.last_request.clone(), Some(error))
+                (payload.clone().into_owned(), self.last_request.clone(), Some(error))
             }
             Err(error) => {
                 // Request-shape errors keep the connection open.
@@ -1378,6 +1721,11 @@ impl Connection {
         let model = rawjson::get(&request, "model").str().to_owned();
         let attempt = self.attempt(&frame, &request, &model, fallback_error.as_ref(), &mut ctx);
         let started = pinging(socket, keepalive_interval(&cfg), attempt).await;
+        // The attempt took what it sends. Release the turn's own copies of the request
+        // before the response streams, which can take minutes: each is as large as the
+        // client's frame.
+        drop((payload, request, updated));
+        drop(frame);
         let forwarded = match started {
             Ok(started) => self.forward(socket, started, &cfg, &mut ctx).await,
             // No native attempt served the frame: the fallback's refusal stands, as an
@@ -1829,6 +2177,15 @@ impl Connection {
                     return Forwarded::End;
                 }
                 Some(Err(error)) => return self.failed(socket, ctx, &error, preserved_event).await,
+                Some(Ok(chunk)) if self.refusals.take(&chunk) => {
+                    // A duplex stream's busy refusal: delivered, never recorded, as a
+                    // serial turn's refusal is not.
+                    let text = String::from_utf8_lossy(&chunk).into_owned();
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        return Forwarded::End;
+                    }
+                    continue;
+                }
                 Some(Ok(chunk)) => chunk,
             };
             deadline = keepalive.map(|k| tokio::time::Instant::now() + k);

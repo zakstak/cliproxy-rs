@@ -21,6 +21,7 @@ pub mod model_updater;
 mod models;
 pub mod observability;
 mod openai;
+pub(crate) mod overload;
 pub mod pprof;
 mod realtime;
 pub mod remote;

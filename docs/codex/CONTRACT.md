@@ -880,6 +880,22 @@ bounded:
 
 The proxy reads client frames only while the write queue has room, so a stalled
 upstream backpressures the client. A full queue ends the connection with a local error.
+The downstream reader also counts the bytes of every decoded client frame until the
+last reference to it is gone. The reader never waits on that count. It does wait while
+its own queue holds 16 frames that no turn has taken yet, as it did before the budget
+existed: a close or a `response.interrupt` sent behind 16 queued frames is read only
+once a turn takes one of them.
+
+A frame that would wait behind input the connection has not yet handed to a turn ends
+the connection while the connection holds 128 MiB or the process holds 512 MiB of
+frames. That input is the reader's queue, or a create or steer that a duplex stream
+holds until steering settles, which keeps the frame's charge. The reader sends a local
+503 `error` event with `websocket_connection_limit_reached`, which the pinned client
+retries. A duplex stream ends with a local connection error, as for its create bound.
+Once the connection ends, no queued frame reaches the upstream. A frame with nothing
+ahead of it is always accepted. Required input or a steer that a duplex stream has to
+hold behind steering state can still end the connection when other connections have
+spent the process's budget.
 
 A steer is in flight from admission to the upstream writer until upstream releases it: a
 `response.steer.failed` for it, or, once accepted, the `response.created` of its
@@ -1831,6 +1847,11 @@ Passive accounting reads a copy and changes nothing.
   is classified by `responses_websocket.rs:712-764`. `previous_response_not_found` and
   `websocket_connection_limit_reached` are retryable, and the client retries
   `previous_response_not_found` with full input on its own.
+  When an operator enables `server.overload`, a new turn that exceeds a
+  configured resource threshold gets a local 503 event with
+  `websocket_connection_limit_reached` and `Retry-After: 3`. A duplex create is
+  checked when it would go upstream. In-progress responses and their interrupt
+  and steering frames retain their normal behavior.
 - Handshake metadata. The client reads `x-reasoning-included`, `openai-model` and
   `x-codex-turn-state` from the WebSocket upgrade response
   (`responses_websocket.rs:617-630`). It also reads `x-codex-turn-state` from a
