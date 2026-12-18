@@ -115,6 +115,7 @@ pub fn router(management: &Arc<Management>, app: axum::Router) -> axum::Router {
             .unwrap_or(Path::new("."))
             .join(&management.log_dir)
     };
+    sweep_spools(&dir);
     app.layer(axum::middleware::from_fn_with_state(
         CaptureState {
             rt: management.rt.clone(),
@@ -190,10 +191,10 @@ async fn capture(State(state): State<CaptureState>, mut request: Request, next: 
             metadata_ready: false,
             websocket_done: false,
             timeline: None,
-            api_timeline: Section::new("api-websocket-timeline"),
-            api_request: Section::new("api-request"),
+            api_timeline: Section::new(),
+            api_request: Section::new(),
             deferred_api_request: Vec::new(),
-            api_response: Section::new("api-response"),
+            api_response: Section::new(),
             api_timestamp: None,
             api_errors: Vec::new(),
             upstream: UpstreamCapture::default(),
@@ -269,7 +270,7 @@ pub(crate) async fn authenticated_body(mut request: Request) -> Result<Request, 
     if multipart || length == Some(0) || request.body().is_end_stream() {
         return Ok(request);
     }
-    let Ok(spool) = Spool::new(&dir, "request-body") else {
+    let Ok(spool) = Spool::new(&dir) else {
         return Ok(request);
     };
     let deferred = Arc::new(Mutex::new(Deferred {
@@ -344,7 +345,7 @@ async fn capture_response(sink: RequestLog, head: bool, mut response: Response) 
                             .any(|window| window == *needle)
                     })));
     let chunks = if record.streaming && !head {
-        match Spool::new(&record.state.dir, "response-body") {
+        match Spool::new(&record.state.dir) {
             Ok(spool) => match spool.file.try_clone() {
                 Ok(file) => {
                     record.response_spool = Some(spool);
@@ -885,10 +886,10 @@ impl WebsocketLog {
             let mut record = sink.0.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(record) = record.as_mut() {
                 if record.timeline.is_none() {
-                    record.timeline = Some(Spool::new(&record.state.dir, "websocket-timeline")?);
+                    record.timeline = Some(Spool::new(&record.state.dir)?);
                 }
                 let spool = record.timeline.as_mut().unwrap();
-                if spool.file.metadata()?.len() > 0 {
+                if spool.len()? > 0 {
                     spool.file.write_all(b"\n")?;
                 }
                 spool.file.write_all(part)?;
@@ -1089,29 +1090,149 @@ impl Deferred {
                 ),
             });
         }
-        Ok((std::fs::read(&self.spool.path)?, markers.join("\n")))
+        let mut body = Vec::new();
+        self.spool.reader(0, self.captured).read_to_end(&mut body)?;
+        Ok((body, markers.join("\n")))
     }
 }
 
+/// A capture spool: an unnamed file in the log directory. Nothing names it, so the
+/// kernel frees it when its last descriptor closes, also when the process is killed: a
+/// spool can never outlive the process as a stray file. The log is assembled by copying
+/// spools into it, so no spool ever needs a name.
 struct Spool {
     file: File,
-    path: PathBuf,
 }
+
+/// What a fallback spool is named during the moment between its creation and its
+/// removal, where `O_TMPFILE` is unavailable. [`sweep_spools`] removes any such name a
+/// killed process left.
+const FALLBACK_SPOOL: &str = ".cliproxy-spool-";
+/// The chunk spools are copied in.
+const SPOOL_CHUNK: usize = 64 << 10;
+
 impl Spool {
-    fn new(dir: &Path, prefix: &str) -> io::Result<Self> {
+    fn new(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{prefix}-{}.tmp", uuid::Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        // Go's os.OpenFile modes.
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path)?;
-        Ok(Self { file, path })
+        let file = match unnamed(dir) {
+            Ok(file) => file,
+            Err(error) if tmpfile_unsupported(&error) => named_then_removed(dir)?,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { file })
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    /// Reads the spool from `start`, at most `limit` bytes, without moving the file's
+    /// write position.
+    fn reader(&self, start: u64, limit: u64) -> SpoolReader<'_> {
+        SpoolReader {
+            file: &self.file,
+            offset: start,
+            end: start.saturating_add(limit),
+        }
+    }
+
+    /// Copies the spool's first `limit` bytes to `out` in bounded chunks, and fails if
+    /// the spool holds fewer.
+    fn copy_to(&self, limit: u64, out: &mut dyn Write) -> io::Result<()> {
+        let mut reader = self.reader(0, limit);
+        let mut buffer = vec![0; SPOOL_CHUNK.min(usize::try_from(limit).unwrap_or(SPOOL_CHUNK))];
+        let mut copied = 0;
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buffer[..n])?;
+            copied += n as u64;
+        }
+        if copied != limit {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "capture spool is shorter than written",
+            ));
+        }
+        Ok(())
     }
 }
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+
+/// Positional reads of a spool: a reader never moves the position its writer appends at.
+struct SpoolReader<'a> {
+    file: &'a File,
+    offset: u64,
+    end: u64,
+}
+
+impl Read for SpoolReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let room = usize::try_from(self.end - self.offset).unwrap_or(usize::MAX);
+        let want = buffer.len().min(room);
+        if want == 0 {
+            return Ok(0);
+        }
+        let n = std::os::unix::fs::FileExt::read_at(self.file, &mut buffer[..want], self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+/// An unnamed file in `dir` (`O_TMPFILE`), owner-only like the logs.
+#[cfg(target_os = "linux")]
+fn unnamed(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_TMPFILE)
+        .mode(0o600)
+        .open(dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unnamed(_: &Path) -> io::Result<File> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// The kernel or filesystem has no `O_TMPFILE` (open(2): `EISDIR` from a kernel
+/// without it, `EOPNOTSUPP` from a filesystem without it).
+fn tmpfile_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EISDIR | libc::EOPNOTSUPP | libc::EINVAL)
+        )
+}
+
+/// The fallback: a named file removed as soon as it is open. Only a process killed in
+/// between can leave the name behind, and [`sweep_spools`] removes it at the next start.
+fn named_then_removed(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(format!("{FALLBACK_SPOOL}{}.tmp", uuid::Uuid::new_v4()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// Removes fallback spool names that a killed process left in `dir`. Every live spool
+/// is already unnamed, so this never takes a spool from a running process; one that
+/// races this sweep only finds its own removal already done.
+fn sweep_spools(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(FALLBACK_SPOOL) && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1129,7 +1250,6 @@ const SECTION_HEAD: usize = 32;
 /// written, the section keeps the rest in memory, as Go's writeAttemptResponse
 /// falls back to a strings.Builder.
 struct Section {
-    prefix: &'static str,
     memory: Vec<u8>,
     spool: Option<Spool>,
     /// Bytes at the start of the spool file that belong to the section; a
@@ -1145,9 +1265,8 @@ struct Section {
 }
 
 impl Section {
-    fn new(prefix: &'static str) -> Self {
+    fn new() -> Self {
         Self {
-            prefix,
             memory: Vec::new(),
             spool: None,
             spilled: 0,
@@ -1160,8 +1279,8 @@ impl Section {
 
     /// A section that holds `bytes` in memory, for a buffer that is already
     /// in memory as a whole.
-    fn from_vec(prefix: &'static str, bytes: Vec<u8>) -> Self {
-        let mut section = Self::new(prefix);
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let mut section = Self::new();
         section.track(&bytes);
         section.memory = bytes;
         section
@@ -1204,7 +1323,7 @@ impl Section {
     /// whatever did not reach the file is still in memory or in `bytes`.
     fn spill(&mut self, dir: &Path, bytes: &[u8]) -> io::Result<()> {
         if self.spool.is_none() {
-            self.spool = Some(Spool::new(dir, self.prefix)?);
+            self.spool = Some(Spool::new(dir)?);
         }
         let file = &mut self.spool.as_mut().unwrap().file;
         file.write_all(&self.memory)?;
@@ -1219,13 +1338,7 @@ impl Section {
 
     fn write_to(&self, out: &mut dyn Write) -> io::Result<()> {
         if let Some(spool) = self.spool.as_ref().filter(|_| self.spilled > 0) {
-            let copied = io::copy(&mut File::open(&spool.path)?.take(self.spilled), out)?;
-            if copied != self.spilled {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("{} spool is shorter than written", self.prefix),
-                ));
-            }
+            spool.copy_to(self.spilled, out)?;
         }
         out.write_all(&self.memory)
     }
@@ -1299,8 +1412,7 @@ impl Record {
             return;
         }
         if forced && self.api_request.is_empty() {
-            self.api_request =
-                Section::from_vec("api-request", std::mem::take(&mut self.deferred_api_request).concat());
+            self.api_request = Section::from_vec(std::mem::take(&mut self.deferred_api_request).concat());
         }
         if let Some(deferred) = &self.deferred {
             let body = deferred.lock().unwrap_or_else(PoisonError::into_inner).bytes();
@@ -1402,10 +1514,7 @@ impl Record {
     }
 
     fn format(&self, out: &mut dyn Write, decompress_error: Option<String>) -> io::Result<()> {
-        let websocket = self
-            .timeline
-            .as_ref()
-            .is_some_and(|s| s.file.metadata().is_ok_and(|m| m.len() > 0));
+        let websocket = self.timeline.as_ref().is_some_and(|s| s.len().is_ok_and(|n| n > 0));
         let downstream = if websocket
             || self
                 .headers
@@ -1448,8 +1557,8 @@ impl Record {
         }
         if let Some(spool) = &self.timeline {
             out.write_all(b"=== WEBSOCKET TIMELINE ===\n")?;
-            let mut input = File::open(&spool.path)?;
-            let mut buffer = [0; 8192];
+            let mut input = spool.reader(0, u64::MAX);
+            let mut buffer = vec![0; SPOOL_CHUNK];
             let mut trailing = 0;
             loop {
                 let n = input.read(&mut buffer)?;
@@ -1483,14 +1592,15 @@ impl Record {
         {
             // A live call's response is at most `live::MAX_BODY`; redacting it whole
             // also covers a marker split across written chunks.
-            let body = std::fs::read(&spool.path)?;
+            let mut body = Vec::new();
+            spool.reader(0, u64::MAX).read_to_end(&mut body)?;
             let body = crate::providers::codex_live::redact_sdp(&body);
             if !(body.starts_with(b"\n") || body.starts_with(b"\r\n")) {
                 out.write_all(b"\n")?;
             }
             out.write_all(&body)?;
         } else if let Some(spool) = &self.response_spool {
-            let mut input = File::open(&spool.path)?;
+            let mut input = spool.reader(0, u64::MAX);
             let mut first = [0; 2];
             let n = input.read(&mut first)?;
             if !(first[..n].starts_with(b"\n") || first[..n].starts_with(b"\r\n")) {
@@ -2262,6 +2372,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cpa-request-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn spool_bytes(spool: &Spool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        spool.reader(0, u64::MAX).read_to_end(&mut bytes).unwrap();
+        bytes
     }
 
     fn contents(section: &Section) -> Vec<u8> {
@@ -3779,12 +3895,78 @@ mod tests {
         }
     }
 
+    /// A spool has no name from the moment it exists, so a killed process cannot leave
+    /// one behind: the kernel frees an unnamed file with its last descriptor. Reads are
+    /// positional, so copying a spool into the log never moves where it is appended.
+    #[test]
+    fn spools_are_unnamed_and_reads_leave_the_append_position() {
+        let dir = scratch();
+        let mut spool = Spool::new(&dir).unwrap();
+        let mut fallback = Spool {
+            file: named_then_removed(&dir).unwrap(),
+        };
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "a spool has a name");
+        for spool in [&mut spool, &mut fallback] {
+            spool.file.write_all(b"first ").unwrap();
+            assert_eq!(spool_bytes(spool), b"first ");
+            spool.file.write_all(b"second").unwrap();
+            let mut out = Vec::new();
+            spool.copy_to(12, &mut out).unwrap();
+            assert_eq!(out, b"first second");
+            assert_eq!(spool.len().unwrap(), 12);
+            let mut part = Vec::new();
+            spool.reader(6, 3).read_to_end(&mut part).unwrap();
+            assert_eq!(part, b"sec");
+            assert_eq!(
+                spool.copy_to(13, &mut Vec::new()).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            let mode = std::os::unix::fs::PermissionsExt::mode(&spool.file.metadata().unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The start-up sweep removes only names a killed fallback spool can leave.
+    #[test]
+    fn the_sweep_removes_only_fallback_spool_names() {
+        let dir = scratch();
+        for name in [
+            ".cliproxy-spool-0b6f1d5e.tmp",
+            ".cliproxy-spool-keep.txt",
+            "websocket-timeline-0b6f1d5e.tmp",
+            "v1-responses-2026-12-18T101010-0b6f1d5e.log",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        sweep_spools(&dir);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".cliproxy-spool-keep.txt",
+                "v1-responses-2026-12-18T101010-0b6f1d5e.log",
+                "websocket-timeline-0b6f1d5e.tmp",
+            ]
+        );
+        sweep_spools(&dir.join("missing"));
+        assert!(tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EISDIR)));
+        assert!(!tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EACCES)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn deferred_body_boundaries_are_transparent_and_disk_errors_are_sticky() {
         for size in [32 << 20, (32 << 20) + 1] {
             let dir = scratch();
             let capture = Arc::new(Mutex::new(Deferred {
-                spool: Spool::new(&dir, "request-body").unwrap(),
+                spool: Spool::new(&dir).unwrap(),
                 length: None,
                 read: 0,
                 captured: 0,
@@ -3812,7 +3994,7 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
         }
         let dir = scratch();
-        let mut spool = Spool::new(&dir, "request-body").unwrap();
+        let mut spool = Spool::new(&dir).unwrap();
         spool.file = unwritable(&dir);
         let capture = Arc::new(Mutex::new(Deferred {
             spool,
@@ -4156,9 +4338,7 @@ mod tests {
         use crate::execution::CaptureEvent::*;
         let dir = scratch();
         let state = management(&dir, true, false);
-        let spool_dir = dir.clone();
         let app = axum::Router::new().fallback(move |axum::Extension(log): axum::Extension<RequestLog>| {
-            let spool_dir = spool_dir.clone();
             async move {
                 let sink = log.capture_sink();
                 let sent = crate::execution::SentCredentials::new(["at-FAKE"]);
@@ -4182,12 +4362,15 @@ mod tests {
                 sink.record_sent(WebsocketResponse(br#"{"m":"at-OTHER"}"#), &sent);
                 sink.record(WebsocketResponse(br#"{"unbound":"at-FAKE-UNBOUND"}"#));
                 // The spool already holds what passed the memory bound.
-                let spools: Vec<Vec<u8>> = std::fs::read_dir(&spool_dir)
-                    .unwrap()
-                    .flatten()
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
-                    .map(|e| std::fs::read(e.path()).unwrap())
-                    .collect();
+                let spools: Vec<Vec<u8>> = {
+                    let locked = log.0.lock().unwrap();
+                    let record = locked.as_ref().unwrap();
+                    [&record.api_timeline, &record.api_request, &record.api_response]
+                        .into_iter()
+                        .filter_map(|section| section.spool.as_ref())
+                        .map(spool_bytes)
+                        .collect()
+                };
                 assert!(!spools.is_empty(), "the section spooled");
                 for spool in &spools {
                     // The client's own request body aside.
