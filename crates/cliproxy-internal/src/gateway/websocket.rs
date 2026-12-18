@@ -134,24 +134,41 @@ fn shared_frames(rt: &Arc<Runtime>) -> Arc<FrameBudget> {
 }
 
 /// A process-wide frame budget for one test runtime, so a test can exhaust it without
-/// touching the connections of other tests.
+/// touching the connections of other tests. An entry holds its runtime weakly and goes
+/// with it.
 #[cfg(test)]
 pub(crate) mod test_budget {
     use super::{Arc, FrameBudget, Runtime};
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, Mutex, Weak};
 
-    static BUDGETS: LazyLock<Mutex<HashMap<usize, Arc<FrameBudget>>>> = LazyLock::new(Mutex::default);
+    type Entry = (Weak<Runtime>, Arc<FrameBudget>);
+    static BUDGETS: LazyLock<Mutex<Vec<Entry>>> = LazyLock::new(Mutex::default);
 
     pub(crate) fn set(rt: &Arc<Runtime>, limit: usize) {
-        BUDGETS
-            .lock()
-            .unwrap()
-            .insert(Arc::as_ptr(rt) as usize, FrameBudget::new(limit));
+        let mut budgets = BUDGETS.lock().unwrap();
+        budgets.retain(|(owner, _)| owner.strong_count() > 0 && !owner.ptr_eq(&Arc::downgrade(rt)));
+        budgets.push((Arc::downgrade(rt), FrameBudget::new(limit)));
     }
 
     pub(super) fn get(rt: &Arc<Runtime>) -> Option<Arc<FrameBudget>> {
-        BUDGETS.lock().unwrap().get(&(Arc::as_ptr(rt) as usize)).cloned()
+        let rt = Arc::downgrade(rt);
+        let budgets = BUDGETS.lock().unwrap();
+        budgets
+            .iter()
+            .find(|(owner, _)| owner.ptr_eq(&rt))
+            .map(|(_, budget)| budget.clone())
+    }
+
+    /// Frame bytes the runtime's connections still hold.
+    pub(crate) fn used(rt: &Arc<Runtime>) -> usize {
+        get(rt).map_or(0, |budget| budget.used())
+    }
+
+    /// Whether an entry still names `rt`, once dropped entries are gone.
+    pub(super) fn holds(rt: &Weak<Runtime>) -> bool {
+        let mut budgets = BUDGETS.lock().unwrap();
+        budgets.retain(|(owner, _)| owner.strong_count() > 0);
+        budgets.iter().any(|(owner, _)| owner.ptr_eq(rt))
     }
 }
 
@@ -721,7 +738,6 @@ impl Client {
 struct FrameBudget {
     limit: usize,
     used: AtomicUsize,
-    freed: Notify,
 }
 
 impl FrameBudget {
@@ -729,7 +745,6 @@ impl FrameBudget {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
-            freed: Notify::new(),
         })
     }
 
@@ -738,7 +753,7 @@ impl FrameBudget {
     }
 
     #[cfg(test)]
-    fn used(&self) -> usize {
+    pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
 
@@ -759,7 +774,6 @@ struct FrameCharge {
 impl Drop for FrameCharge {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        self.budget.freed.notify_waiters();
     }
 }
 
@@ -891,6 +905,31 @@ async fn read_input(
 #[cfg(test)]
 mod frame_budget_tests {
     use super::*;
+
+    /// A test's budget goes with its runtime, so a later runtime at the same address
+    /// never inherits it.
+    #[test]
+    fn a_test_budget_goes_with_its_runtime() {
+        let dir = std::env::temp_dir().join(format!("cpa-ws-budget-{}", uuid::Uuid::new_v4()));
+        let config = Config::parse(&format!("auth-dir: '{}'\n", dir.display())).unwrap();
+        let rt = Arc::new(crate::gateway::testing::runtime(
+            config,
+            Vec::new(),
+            crate::providers::Executors {
+                claude: crate::providers::claude::ClaudeExecutor::new("http://127.0.0.1:9").unwrap(),
+                codex: Default::default(),
+                meta: Default::default(),
+                xai: Default::default(),
+            },
+        ));
+        test_budget::set(&rt, 7);
+        let weak = Arc::downgrade(&rt);
+        assert!(test_budget::holds(&weak));
+        assert_eq!(shared_frames(&rt).limit, 7);
+        drop(rt);
+        assert!(!test_budget::holds(&weak));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn decoded_frames_are_charged_until_their_last_reference_is_gone() {
