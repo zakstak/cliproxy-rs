@@ -117,7 +117,7 @@ pub fn router(management: &Arc<Management>, app: axum::Router) -> axum::Router {
             .unwrap_or(Path::new("."))
             .join(&management.log_dir)
     };
-    sweep_spools(&dir);
+    sweep_spools_at_start(&dir);
     app.layer(axum::middleware::from_fn_with_state(
         CaptureState {
             rt: management.rt.clone(),
@@ -1252,21 +1252,68 @@ fn named_then_removed(dir: &Path) -> io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    std::fs::remove_file(&path)?;
+    forget_name(&path)?;
     Ok(file)
 }
 
-/// Removes fallback spool names that a killed process left in `dir`. Every live spool
-/// is already unnamed, so this never takes a spool from a running process; one that
-/// races this sweep only finds its own removal already done.
+/// Removes a fallback spool's name; a sweep that already removed it did the same.
+fn forget_name(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// How old a fallback spool name must be before a sweep removes it. A live process
+/// removes the name as soon as the file is open, so an older one belongs to a process
+/// that was killed in between.
+const STALE_SPOOL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `name` is one [`named_then_removed`] makes: the prefix, a UUID as
+/// `Uuid::new_v4` writes it, and `.tmp`.
+fn fallback_spool_name(name: &str) -> bool {
+    name.strip_prefix(FALLBACK_SPOOL)
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|id| {
+            uuid::Uuid::try_parse(id)
+                .ok()
+                .filter(|uuid| uuid.hyphenated().to_string() == id)
+        })
+        .is_some()
+}
+
+/// Removes fallback spool names that a killed process left in `dir`: only names
+/// [`named_then_removed`] makes, and only once they are [`STALE_SPOOL`] old, so a name
+/// another process is about to remove, or any other file, stays.
 fn sweep_spools(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(FALLBACK_SPOOL) && name.ends_with(".tmp") {
-            let _ = std::fs::remove_file(entry.path());
+        if !name.to_str().is_some_and(fallback_spool_name) {
+            continue;
         }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_SPOOL);
+        if stale {
+            let _ = forget_name(&entry.path());
+        }
+    }
+}
+
+/// Sweeps `dir` now and once more when a name left by a kill just before this start
+/// has become stale.
+fn sweep_spools_at_start(dir: &Path) {
+    sweep_spools(dir);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dir = dir.to_path_buf();
+        handle.spawn(async move {
+            tokio::time::sleep(STALE_SPOOL * 2).await;
+            let _ = tokio::task::spawn_blocking(move || sweep_spools(&dir)).await;
+        });
     }
 }
 
@@ -4169,17 +4216,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The start-up sweep removes only names a killed fallback spool can leave.
+    /// The start-up sweep removes only names a killed fallback spool can leave, and
+    /// only stale ones: never another file, nor a name a live process is about to
+    /// remove.
     #[test]
-    fn the_sweep_removes_only_fallback_spool_names() {
+    fn the_sweep_removes_only_stale_fallback_spool_names() {
         let dir = scratch();
-        for name in [
-            ".cliproxy-spool-0b6f1d5e.tmp",
-            ".cliproxy-spool-keep.txt",
-            "websocket-timeline-0b6f1d5e.tmp",
-            "v1-responses-2026-12-18T101010-0b6f1d5e.log",
+        let stale = std::time::SystemTime::now() - STALE_SPOOL * 2;
+        let generated = format!("{FALLBACK_SPOOL}{}.tmp", uuid::Uuid::new_v4());
+        let fresh = format!("{FALLBACK_SPOOL}{}.tmp", uuid::Uuid::new_v4());
+        let upper = format!(
+            "{FALLBACK_SPOOL}{}.tmp",
+            uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()
+        );
+        for (name, old) in [
+            (generated.as_str(), true),
+            (fresh.as_str(), false),
+            (upper.as_str(), true),
+            (".cliproxy-spool-publisher.tmp", true),
+            (".cliproxy-spool-0b6f1d5e.tmp", true),
+            (".cliproxy-spool-keep.txt", true),
+            ("websocket-timeline-0b6f1d5e.tmp", true),
+            ("v1-responses-2026-12-18T101010-0b6f1d5e.log", true),
         ] {
-            std::fs::write(dir.join(name), b"x").unwrap();
+            let file = File::create(dir.join(name)).unwrap();
+            if old {
+                file.set_modified(stale).unwrap();
+            }
         }
         sweep_spools(&dir);
         let mut left: Vec<_> = std::fs::read_dir(&dir)
@@ -4188,15 +4251,21 @@ mod tests {
             .map(|e| e.file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(
-            left,
-            [
-                ".cliproxy-spool-keep.txt",
-                "v1-responses-2026-12-18T101010-0b6f1d5e.log",
-                "websocket-timeline-0b6f1d5e.tmp",
-            ]
-        );
+        let mut want = vec![
+            fresh.clone(),
+            upper.clone(),
+            ".cliproxy-spool-0b6f1d5e.tmp".to_owned(),
+            ".cliproxy-spool-keep.txt".to_owned(),
+            ".cliproxy-spool-publisher.tmp".to_owned(),
+            "v1-responses-2026-12-18T101010-0b6f1d5e.log".to_owned(),
+            "websocket-timeline-0b6f1d5e.tmp".to_owned(),
+        ];
+        want.sort();
+        assert_eq!(left, want);
         sweep_spools(&dir.join("missing"));
+        // A creator whose name a sweep already removed still has its spool.
+        forget_name(&dir.join(&generated)).unwrap();
+        assert!(forget_name(&dir.join("missing").join("x")).is_ok());
         assert!(tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
         assert!(tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EISDIR)));
         assert!(!tmpfile_unsupported(&io::Error::from_raw_os_error(libc::EACCES)));
