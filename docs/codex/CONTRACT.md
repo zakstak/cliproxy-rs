@@ -881,10 +881,14 @@ bounded:
 The proxy reads client frames only while the write queue has room, so a stalled
 upstream backpressures the client. A full queue ends the connection with a local error.
 The downstream reader also counts the bytes of every decoded client frame until the
-last reference to it is gone. While frames wait in its queue, it reads no further frame
-once its connection holds 128 MiB or the process holds 512 MiB of them. A connection
-with nothing queued always reads its next frame, so required input, a steer or an
-interrupt for the response in flight never waits for another connection's input.
+last reference to it is gone. It never waits on that count, so a close or a
+`response.interrupt` is always read. A frame that would wait behind input the
+connection has not yet handed to a turn (in the reader's queue), while the connection holds 128 MiB or the process holds 512 MiB of
+frames, ends the connection: the client gets a local 503 `error` event with
+`websocket_connection_limit_reached`, which the pinned client retries, and nothing
+queued reaches the upstream. A frame with nothing ahead of it is always accepted, so
+required input or a steer for the response in flight never fails because of another
+connection's input.
 
 A steer is in flight from admission to the upstream writer until upstream releases it: a
 `response.steer.failed` for it, or, once accepted, the `response.created` of its

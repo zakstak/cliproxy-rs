@@ -116,15 +116,44 @@ const MAX_MESSAGE: usize = crate::gateway::MAX_REQUEST_BYTES;
 const TERMINAL_WRITE: Duration = Duration::from_secs(1);
 /// `readResponsesWebsocketInput`'s queue: client frames backpressure the client.
 const INPUT_QUEUE: usize = 16;
-/// Bytes of client frames one connection holds (queued or still referenced by its turn)
-/// before its reader waits to read another behind frames still queued.
+/// Bytes of client frames one connection holds (queued, waiting in its duplex stream or
+/// still referenced by its turn) before a frame sent ahead of its turns ends it.
 const CONNECTION_FRAME_BYTES: usize = 2 * MAX_MESSAGE;
 /// The same bound across every connection of the process.
 const SHARED_FRAME_BYTES: usize = 8 * MAX_MESSAGE;
 static SHARED_FRAMES: LazyLock<Arc<FrameBudget>> = LazyLock::new(|| FrameBudget::new(SHARED_FRAME_BYTES));
-/// How often a waiting reader looks again whether its turn emptied the queue: taking a
-/// frame off the queue does not free its bytes, so it wakes no one.
-const QUEUE_RECHECK: Duration = Duration::from_millis(50);
+
+/// The process-wide frame budget a connection of `rt` charges.
+fn shared_frames(rt: &Arc<Runtime>) -> Arc<FrameBudget> {
+    #[cfg(test)]
+    if let Some(budget) = test_budget::get(rt) {
+        return budget;
+    }
+    let _ = rt;
+    SHARED_FRAMES.clone()
+}
+
+/// A process-wide frame budget for one test runtime, so a test can exhaust it without
+/// touching the connections of other tests.
+#[cfg(test)]
+pub(crate) mod test_budget {
+    use super::{Arc, FrameBudget, Runtime};
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static BUDGETS: LazyLock<Mutex<HashMap<usize, Arc<FrameBudget>>>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn set(rt: &Arc<Runtime>, limit: usize) {
+        BUDGETS
+            .lock()
+            .unwrap()
+            .insert(Arc::as_ptr(rt) as usize, FrameBudget::new(limit));
+    }
+
+    pub(super) fn get(rt: &Arc<Runtime>) -> Option<Arc<FrameBudget>> {
+        BUDGETS.lock().unwrap().get(&(Arc::as_ptr(rt) as usize)).cloned()
+    }
+}
 
 /// The connection's write half, shared with the reader, which writes the error for a
 /// rejected `response.interrupt` (Go's `responsesWebsocketWriter`).
@@ -600,11 +629,11 @@ struct Client {
 }
 
 impl Client {
-    fn spawn(stream: SplitStream<WebSocket>, control: Control) -> Self {
+    fn spawn(stream: SplitStream<WebSocket>, control: Control, budgets: FrameBudgets) -> Self {
         let (tx, rx) = mpsc::channel(INPUT_QUEUE);
         let (ended_tx, ended) = watch::channel(None);
         let stop = Arc::new(Notify::new());
-        let reader = tokio::spawn(read_input(stream, tx, ended_tx, stop.clone(), control));
+        let reader = tokio::spawn(read_input(stream, tx, ended_tx, stop.clone(), control, budgets));
         Self {
             frames: Arc::new(tokio::sync::Mutex::new(rx)),
             ended,
@@ -671,6 +700,11 @@ impl FrameBudget {
         self.used.load(Ordering::Acquire) < self.limit
     }
 
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
     fn charge(self: &Arc<Self>, bytes: usize) -> FrameCharge {
         self.used.fetch_add(bytes, Ordering::AcqRel);
         FrameCharge {
@@ -714,28 +748,46 @@ fn retain_frame(bytes: Bytes, connection: &Arc<FrameBudget>, shared: &Arc<FrameB
     })
 }
 
-/// Resolves once the reader may decode another frame: nothing waits in its queue, or
-/// both budgets have room. A reader with an empty queue always reads, so a turn that
-/// waits for its client's next frame (required input, a steer, an interrupt) is never
-/// starved by frames other connections hold, and the budgets bound only input a client
-/// sends ahead of its turns.
-async fn frame_room(frames: &mpsc::Sender<Bytes>, connection: &FrameBudget, shared: &FrameBudget) {
-    loop {
-        let own = connection.freed.notified();
-        let all = shared.freed.notified();
-        tokio::pin!(own, all);
-        own.as_mut().enable();
-        all.as_mut().enable();
-        if frames.capacity() == frames.max_capacity() || (connection.has_room() && shared.has_room()) {
-            return;
-        }
-        tokio::select! {
-            () = own => {}
-            () = all => {}
-            () = tokio::time::sleep(QUEUE_RECHECK) => {}
+/// A connection's frame budgets: its own and the process's.
+struct FrameBudgets {
+    connection: Arc<FrameBudget>,
+    shared: Arc<FrameBudget>,
+}
+
+impl FrameBudgets {
+    fn new(shared: Arc<FrameBudget>) -> Self {
+        Self {
+            connection: FrameBudget::new(CONNECTION_FRAME_BYTES),
+            shared,
         }
     }
+
+    fn retain(&self, frame: Bytes) -> Bytes {
+        retain_frame(frame, &self.connection, &self.shared)
+    }
+
+    /// Whether the connection or the process holds more frame bytes than it may. A frame
+    /// that would wait behind earlier input then ends the connection instead
+    /// ([`input_over_budget`]).
+    fn spent(&self) -> bool {
+        !(self.connection.has_room() && self.shared.has_room())
+    }
 }
+
+/// The local error that ends a connection whose client sent a frame ahead of its turns
+/// while its frame budget is spent: retryable for the pinned client, which then
+/// reconnects and sends its request again.
+fn input_over_budget() -> String {
+    let body = serde_json::json!({"error": {
+        "type": "server_error",
+        "code": "websocket_connection_limit_reached",
+        "message": "Gateway busy: too much client input is waiting on this connection or the gateway. Reconnect and retry.",
+    }});
+    crate::gateway::websocket_requests::error_payload(StatusCode::SERVICE_UNAVAILABLE.as_u16(), &body.to_string(), None)
+}
+
+/// Why the reader ended a connection over its frame budget.
+const INPUT_OVER_BUDGET: &str = "websocket input exceeds the frame budget";
 
 async fn gone(ended: &mut watch::Receiver<Option<String>>) {
     // `changed` fails once the reader dropped the sender.
@@ -744,23 +796,22 @@ async fn gone(ended: &mut watch::Receiver<Option<String>>) {
 
 /// `readResponsesWebsocketInput`: the only downstream reader. Interrupts are handled
 /// at once, so they do not wait behind the response in flight; the bounded queue
-/// backpressures the client instead of retaining unlimited input.
+/// backpressures the client instead of retaining unlimited input. The reader never waits
+/// on the frame budgets: a close or an interrupt is always read. A frame that would wait
+/// behind queued input while a budget is spent ends the connection with a local error.
 async fn read_input(
     mut stream: SplitStream<WebSocket>,
     frames: mpsc::Sender<Bytes>,
     ended: watch::Sender<Option<String>>,
     stop: Arc<Notify>,
     control: Control,
+    budgets: FrameBudgets,
 ) {
-    let connection = FrameBudget::new(CONNECTION_FRAME_BYTES);
     let cause = loop {
         let message = tokio::select! {
             biased;
             () = stop.notified() => return,
-            message = async {
-                frame_room(&frames, &connection, &SHARED_FRAMES).await;
-                stream.next().await
-            } => message,
+            message = stream.next() => message,
         };
         // gorilla's `ReadMessage` error: the peer's close frame, else an abnormal closure.
         // The close ends the read at once; the reply is sent within `TERMINAL_WRITE`
@@ -773,11 +824,20 @@ async fn read_input(
             Some(Ok(_)) => continue,
             Some(Err(_)) | None => break gorilla_close(1006, "unexpected EOF"),
         };
-        let frame = retain_frame(frame, &connection, &SHARED_FRAMES);
+        let frame = budgets.retain(frame);
         match control.interrupt(&frame).await {
             Some(Ok(())) => continue,
             Some(Err(write)) => break write,
             None => {}
+        }
+        if frames.capacity() < frames.max_capacity() && budgets.spent() {
+            drop(frame);
+            let event = input_over_budget();
+            let _ = tokio::time::timeout(TERMINAL_WRITE, async {
+                control.writer.lock().await.send(Message::Text(event.into())).await
+            })
+            .await;
+            break INPUT_OVER_BUDGET.to_owned();
         }
         tokio::select! {
             biased;
@@ -796,55 +856,25 @@ mod frame_budget_tests {
 
     #[tokio::test]
     async fn decoded_frames_are_charged_until_their_last_reference_is_gone() {
-        let connection = FrameBudget::new(10);
-        let shared = FrameBudget::new(15);
-        let frame = retain_frame(Bytes::from_static(b"0123456789ab"), &connection, &shared);
+        let budgets = FrameBudgets {
+            connection: FrameBudget::new(10),
+            shared: FrameBudget::new(15),
+        };
+        let frame = budgets.retain(Bytes::from_static(b"0123456789ab"));
         let alias = frame.clone();
         assert_eq!(frame, b"0123456789ab"[..]);
-        assert_eq!(connection.used.load(Ordering::Acquire), 12);
-        assert_eq!(shared.used.load(Ordering::Acquire), 12);
+        assert_eq!(budgets.connection.used(), 12);
+        assert_eq!(budgets.shared.used(), 12);
+        assert!(budgets.spent());
         drop(frame);
-        assert_eq!(shared.used.load(Ordering::Acquire), 12);
+        assert_eq!(budgets.shared.used(), 12);
         drop(alias);
-        assert_eq!(connection.used.load(Ordering::Acquire), 0);
-        assert_eq!(shared.used.load(Ordering::Acquire), 0);
-    }
-
-    /// The budgets hold back only frames read ahead of a queue that still holds some: a
-    /// connection whose turn took everything queued reads on, whatever others hold.
-    #[tokio::test]
-    async fn only_a_reader_with_queued_frames_waits_for_room() {
-        let (tx, mut rx) = mpsc::channel::<Bytes>(4);
-        let first = FrameBudget::new(10);
-        let second = FrameBudget::new(20);
-        let shared = FrameBudget::new(15);
-        let other = retain_frame(Bytes::from(vec![b'x'; 16]), &second, &shared);
-        assert!(!shared.has_room());
-        // Nothing queued: the reader reads although the process is over its budget.
-        assert!(frame_room(&tx, &first, &shared).now_or_never().is_some());
-        tx.send(retain_frame(Bytes::from_static(b"queued"), &first, &shared))
-            .await
-            .unwrap();
-        let mut waiting = Box::pin(frame_room(&tx, &first, &shared));
-        assert!((&mut waiting).now_or_never().is_none());
-        // Another connection releasing its frame makes room.
-        drop(other);
-        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
-            .await
-            .unwrap();
-        // Over the connection's own budget, a queued frame holds the reader back until
-        // the turn takes it off the queue, even while the turn still holds it.
-        let large = retain_frame(Bytes::from(vec![b'y'; 10]), &first, &shared);
-        tx.send(large).await.unwrap();
-        let mut waiting = Box::pin(frame_room(&tx, &first, &shared));
-        assert!((&mut waiting).now_or_never().is_none());
-        let taken = (rx.recv().await.unwrap(), rx.recv().await.unwrap());
-        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
-            .await
-            .unwrap();
-        assert_eq!(first.used.load(Ordering::Acquire), 16);
-        drop(taken);
-        assert_eq!(first.used.load(Ordering::Acquire), 0);
+        assert_eq!(budgets.connection.used(), 0);
+        assert_eq!(budgets.shared.used(), 0);
+        assert!(!budgets.spent());
+        let payload: serde_json::Value = serde_json::from_str(&input_over_budget()).unwrap();
+        assert_eq!(payload["status"], 503);
+        assert_eq!(payload["error"]["code"], "websocket_connection_limit_reached");
     }
 }
 
@@ -1220,6 +1250,7 @@ impl Connection {
                 timeline: sink.timeline.clone(),
                 authority: self.authority.clone(),
             },
+            FrameBudgets::new(shared_frames(&self.rt)),
         );
         {
             let authority = self.authority.clone();
