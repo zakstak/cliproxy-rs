@@ -1698,10 +1698,12 @@ impl Scheduler {
     }
 
     /// The end of a cooldown is a recovery from every dispatch so far. Noted once, before
-    /// the first dispatch or result that finds it ended, so later dispatches are not
-    /// fenced.
+    /// the first dispatch or result that finds it ended, or a restore or migration that
+    /// replaces it, so later dispatches are not fenced.
     fn note_ended(&mut self, c: &Credential, model: &str, now: Instant) {
-        for (key, scope) in [(model, Some(model.to_owned())), ("", None)] {
+        // The model-less key is the credential-wide one.
+        let own = (!model.is_empty()).then(|| (model, Some(model.to_owned())));
+        for (key, scope) in own.into_iter().chain([("", None)]) {
             if let Some(s) = self.cooldowns.get_mut(&(c.id.clone(), key.to_owned()))
                 && s.deadline <= now
                 && s.ended != Some(s.deadline)
@@ -2402,6 +2404,7 @@ impl Scheduler {
             s => u16::try_from(s).unwrap_or(0),
         };
         let key = (c.id.clone(), canonical_model(model).to_owned());
+        self.note_ended(c, &key.1, now);
         let recorded = self.cooldowns.get(&key).map_or(0, |prev| prev.recorded);
         let prev = self.cooldowns.get(&key).filter(|prev| prev.deadline > now);
         let prev_wins = prev.is_some_and(|p| p.deadline > deadline);
@@ -2566,6 +2569,8 @@ impl Scheduler {
                 revision: c.revision,
                 to: to.clone(),
             });
+            self.note_ended(c, from, now);
+            self.note_ended(c, to, now);
             if let Some(mark) = self.recovered.remove(&(c.id.clone(), Some(from.clone()))) {
                 self.note_recovery(&c.id, Some(to.clone()), mark);
             }
@@ -4805,14 +4810,21 @@ mod tests {
             let (mut s, during) = start();
             s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
             assert!(!s.cooling(&c, "m", later), "{scope:?}");
-            // Its end is first seen by the first of two later dispatches.
-            let (mut s, during) = start();
-            let after = s.dispatch_to(&c, "m", 0, later);
-            s.dispatch_to(&c, "m", 0, later);
-            s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
-            assert!(!s.cooling(&c, "m", later), "{scope:?}");
-            s.record_dispatched(&c, "m", &quota, &p, 0, after, later);
-            assert!(s.cooling(&c, "m", later), "{scope:?}: dispatched after the end");
+            // Its end is first seen by the first of two later dispatches, or by one
+            // without a model.
+            for first in ["m", ""] {
+                let (mut s, during) = start();
+                s.dispatch_to(&c, first, 0, later);
+                let after = s.dispatch_to(&c, "m", 0, later);
+                s.dispatch_to(&c, "m", 0, later);
+                s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
+                assert!(!s.cooling(&c, "m", later), "{scope:?} {first:?}");
+                s.record_dispatched(&c, "m", &quota, &p, 0, after, later);
+                assert!(
+                    s.cooling(&c, "m", later),
+                    "{scope:?} {first:?}: dispatched after the end"
+                );
+            }
         }
     }
 
@@ -4911,6 +4923,16 @@ mod tests {
             restored.record_dispatched(&c, "model", &quota, &p, 0, first, later);
             assert!(restored.cooling(&c, "model", later));
         }
+        // A restore that replaces an ended cooldown notes its end first.
+        let later = now + secs(2 * H);
+        let mut saved = saved[0].clone();
+        saved.next_retry_after = Some(wall + secs(H));
+        saved.quota.next_recover_at = saved.next_retry_after;
+        let during = s.dispatch_to(&c, "model", 0, now);
+        assert!(s.restore(&c, &saved, true, Duration::ZERO, later, wall));
+        let quota = hinted(FailureScope::Model, secs(3 * H));
+        s.record_dispatched(&c, "model", &quota, &p, 0, during, later);
+        assert_eq!(entry(&s, &c, "model").deadline, later + secs(H));
     }
 
     /// A restore while serving (`save-cooldown-status` turned on) that reinstalls a
