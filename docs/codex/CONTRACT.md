@@ -836,10 +836,11 @@ connection closes with 1012 when another account can serve the model and no part
 turn's response reached the client: no `response.*` event but `response.metadata`, which,
 like a `codex.rate_limits` notice, carries no response content. The account's cooldown is
 recorded before the close, so the client's replay on a new connection goes to another
-account, and the proxy sends nothing twice. Otherwise the client gets the structured
-limit error, as it does under `session-affinity-rebind-on: never`, where no other account
-may take the conversation. A response still running on a steering connection counts as
-delivered.
+account, and the proxy sends nothing twice. With `disable-cooling`, the replay can reach
+the limited account again; it is a first turn, so its ordinary failover and retry limits
+then apply. Otherwise the client gets the structured limit error, as it does under
+`session-affinity-rebind-on: never`, where no other account may take the conversation. A
+response still running on a steering connection counts as delivered.
 
 When the upstream socket
 is lost, the client connection closes, and the client recovers on its own. A request
