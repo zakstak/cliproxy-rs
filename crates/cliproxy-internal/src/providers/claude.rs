@@ -26,7 +26,7 @@
 //! so do credential identities (`crate::providers::oauth`); request logs belong to the server.
 
 mod alias;
-mod betas;
+pub(crate) mod betas;
 mod cloak;
 mod compaction;
 mod detect;
@@ -1750,9 +1750,9 @@ impl<'a> Ctx<'a> {
     /// Only the cloaked wire sends the turns as they are: an uncloaked request keeps
     /// the caller's own shape, strict cloaking drops caller system text,
     /// `rebuild-mid-system-message` folds the turns into `system`, and a legacy model
-    /// rejects them. A tool added mid-conversation also needs Anthropic's own origin, a
-    /// model that takes inline definitions (not Sonnet 5) and the Messages beta list, so
-    /// without them a request that adds one keeps everything top-level.
+    /// rejects them. A tool added mid-conversation also needs Anthropic's own origin and
+    /// the Messages beta list, so without them a request that adds one keeps everything
+    /// top-level.
     fn system_turns(&self, req: &ExecRequest, count: bool) -> bool {
         if req.source_format != Format::OpenAIResponse
             || self.rebuild_mid_system()
@@ -1762,8 +1762,7 @@ impl<'a> Ctx<'a> {
         }
         let confirmed = detect::detect(&req.headers, &utf8(&req.original_body), count, &self.settings).confirmed;
         let (cloak, strict, ..) = self.wire_policy(confirmed);
-        let inline_tools = !count && self.first_party && !betas::sonnet5(&self.base_model);
-        cloak && !strict && (inline_tools || !adds_tools_mid_conversation(&utf8(&req.body)))
+        cloak && !strict && ((!count && self.first_party) || !adds_tools_mid_conversation(&utf8(&req.body)))
     }
 
     /// `upstream.claude.tool-search` of this run's config snapshot: Go pins it in the

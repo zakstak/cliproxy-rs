@@ -374,6 +374,11 @@ fn a_tool_called_before_its_turn_stays_top_level() {
         assert_eq!(defined(&out), Vec::<Vec<&str>>::new(), "{out}");
         input.extend([assistant("three"), user("four")]);
     }
+    // A call of another tool does not use the definition, which follows its result.
+    input[3]["name"] = json!("alpha");
+    let out = translate(true, &request(json!([tool("alpha")]), json!(input)));
+    assert_eq!(names(&out["tools"]), ["alpha"], "{out}");
+    assert_eq!(defined(&out), [["beta"]], "{out}");
 }
 
 /// A tool added later never changes what an earlier bare call was sent as, whether it
@@ -402,4 +407,54 @@ fn a_later_tool_never_renames_an_earlier_call() {
             assert_eq!(item["namespace"].as_str(), returned, "{item}");
         }
     }
+}
+
+/// A returned name that is a declared tool's own name is that tool, even when a namespace
+/// child is called the same.
+#[test]
+fn a_declared_name_wins_over_a_namespace_child_with_that_name() {
+    let body = request(
+        json!([
+            {"type": "namespace", "name": "mail", "tools": [tool("send")]},
+            {"type": "namespace", "name": "ops", "tools": [tool("mail__send")]},
+        ]),
+        json!([user("one")]),
+    );
+    for item in returned_calls(&body, "mail__send") {
+        assert_eq!(
+            (&item["name"], &item["namespace"]),
+            (&json!("send"), &json!("mail")),
+            "{item}"
+        );
+    }
+}
+
+/// A tool that a search found counts too: a call of the direct `send` it loaded, replayed
+/// without a namespace as the client got it, is not `mail.send`.
+#[test]
+fn a_discovered_tool_makes_a_bare_name_ambiguous() {
+    let body = request(
+        json!([
+            {"type": "tool_search", "execution": "client"},
+            {"type": "namespace", "name": "mail", "tools": [tool("send")]},
+        ]),
+        json!([
+            user("one"),
+            {"type": "tool_search_call", "call_id": "search_1", "execution": "client", "arguments": {"query": "send"}},
+            {"type": "tool_search_output", "call_id": "search_1", "execution": "client", "tools": [tool("send")]},
+            {"type": "function_call", "call_id": "call_1", "name": "send", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        ]),
+    );
+    let ctx = RequestCtx {
+        registry: None,
+        model: "claude-opus-4-8",
+        stream: false,
+        tool_search: true,
+        system_turns: true,
+    };
+    let raw = serde_json::to_vec(&body).unwrap();
+    let out = translate_request(Format::OpenAIResponse, Format::Claude, &ctx, &raw).unwrap();
+    let out: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(out["messages"][3]["content"][0]["name"], "send", "{out}");
 }

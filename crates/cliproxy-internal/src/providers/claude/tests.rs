@@ -4142,7 +4142,8 @@ async fn mid_session_tools_join_the_top_level_where_inline_definitions_are_not_t
         }
         let [_, body, _] = growing_tools(model);
         let (turns, sent) = prepare_responses(&credential, &cfg, &body).await;
-        assert!(!turns, "{name}");
+        // Sonnet 5 still takes the system turns of #183.
+        assert_eq!(turns, name == "sonnet 5", "{name}");
         assert_eq!(
             rawjson::get(&sent.body, "tools").array().len(),
             2,
