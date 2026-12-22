@@ -24,10 +24,13 @@ pub fn inline_cyclic_refs(schema: &[u8]) -> Option<Vec<u8>> {
     }
     on_ref_stack(schema, || {
         let root = GoValue::parse(schema)?;
+        if uses_scope(&root, false) {
+            return None;
+        }
         let mut budget = Budget::new();
         budget.root_is_cycle = true;
         let mut out = resolve_schema_root(&root, &mut budget).marshal();
-        if budget.scoped || !budget.cyclic {
+        if !budget.cyclic {
             return None;
         }
         // A reference that did not resolve may still need them.
@@ -37,6 +40,27 @@ pub fn inline_cyclic_refs(schema: &[u8]) -> Option<Vec<u8>> {
         }
         Some(out)
     })
+}
+
+/// Whether a schema uses `$id`, an anchor, or a dynamic or non-local reference. `names`: the
+/// keys of `value` name schemas and are no keywords (`schemas` is OpenAPI's `components`).
+fn uses_scope(value: &GoValue, names: bool) -> bool {
+    match value {
+        GoValue::Array(items) => items.iter().any(|item| uses_scope(item, false)),
+        GoValue::Object(node) => node.iter().any(|(key, item)| match (key.as_str(), item) {
+            _ if names => uses_scope(item, false),
+            ("$ref", GoValue::String(r)) => r != "#" && !r.starts_with("#/"),
+            (
+                "$id" | "$anchor" | "$dynamicAnchor" | "$recursiveAnchor" | "$dynamicRef" | "$recursiveRef",
+                GoValue::String(_) | GoValue::Bool(_),
+            ) => true,
+            (key, item) => {
+                let names = is_name_map_keyword(key) || key == "schemas";
+                !is_literal_value_keyword(key.as_bytes()) && uses_scope(item, names)
+            }
+        }),
+        _ => false,
+    }
 }
 
 /// Runs `f` on a scoped thread with Go's maximum goroutine stack (1 GiB, reserved, not
@@ -150,8 +174,6 @@ struct Budget {
     root_is_cycle: bool,
     /// Whether a reference led back to itself.
     cyclic: bool,
-    /// Whether a schema uses `$id`, an anchor, or a dynamic or non-local reference.
-    scoped: bool,
 }
 
 impl Budget {
@@ -161,19 +183,7 @@ impl Budget {
             sizes: HashMap::new(),
             root_is_cycle: false,
             cyclic: false,
-            scoped: false,
         }
-    }
-
-    fn note_scope(&mut self, node: &Map) {
-        self.scoped |= node.iter().any(|(key, item)| match (key.as_str(), item) {
-            ("$ref", GoValue::String(r)) => r != "#" && !r.starts_with("#/"),
-            (
-                "$id" | "$anchor" | "$dynamicAnchor" | "$recursiveAnchor" | "$dynamicRef" | "$recursiveRef",
-                GoValue::String(_) | GoValue::Bool(_),
-            ) => true,
-            _ => false,
-        });
     }
 
     /// targetExpansionSize of `reference`'s `target`, memoized.
@@ -212,7 +222,6 @@ fn resolve_schema_root(root: &GoValue, budget: &mut Budget) -> GoValue {
     let GoValue::Object(root_map) = root else {
         return resolve_local_refs(root, root, &mut Active::new(), budget);
     };
-    budget.note_scope(root_map);
     let mut out = Map::new();
     for (key, item) in root_map {
         match key.as_str() {
@@ -315,7 +324,6 @@ fn resolve_local_refs(root: &GoValue, value: &GoValue, active: &mut Active, budg
                 .collect(),
         ),
         GoValue::Object(node) => {
-            budget.note_scope(node);
             if let Some(GoValue::String(reference)) = node.get("$ref")
                 && reference == "#"
                 && budget.root_is_cycle
@@ -374,9 +382,6 @@ fn resolve_ref_fallback(
     budget: &mut Budget,
 ) -> Map {
     let mut out = cyclic_ref_fallback(node, target, reference);
-    if let GoValue::Object(target_map) = target {
-        budget.note_scope(target_map);
-    }
     if let GoValue::Object(target_map) = target
         && let Some(GoValue::String(description)) = target_map.get("description")
         && !description.is_empty()

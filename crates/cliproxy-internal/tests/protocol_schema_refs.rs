@@ -146,7 +146,7 @@ fn schemas_that_are_not_simple_local_cycles_are_left_alone() {
         assert_eq!(inline_cyclic(&schema), None, "{schema}");
     }
     // A scope inside a definition too large to expand still counts.
-    let large = json!({"$id": "https://example.invalid/default", "enum": ["x".repeat(262_144)]});
+    let large = json!({"allOf": [{"$id": "https://example.invalid/default"}], "enum": ["x".repeat(262_144)]});
     assert_eq!(
         inline_cyclic(&json!({
             "properties": {"next": {"$ref": "#"}, "value": {"$ref": "#/components/schemas/default"}},
