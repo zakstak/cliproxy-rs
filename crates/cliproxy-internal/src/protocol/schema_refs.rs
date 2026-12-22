@@ -82,10 +82,11 @@ fn subschemas(value: &GoValue) -> impl Iterator<Item = (bool, &GoValue)> {
         GoValue::Array(items) => out.extend(items.iter().map(|item| (true, item))),
         GoValue::Object(node) => {
             for (key, item) in node {
-                let definitions = matches!(key.as_str(), "$defs" | "definitions");
+                // `schemas` maps names in OpenAPI's `components`.
+                let definitions = matches!(key.as_str(), "$defs" | "definitions" | "schemas");
                 match item {
                     _ if is_literal_value_keyword(key.as_bytes()) || key == "dependentRequired" => {}
-                    GoValue::Object(names) if is_name_map_keyword(key) => {
+                    GoValue::Object(names) if definitions || is_name_map_keyword(key) => {
                         out.extend(names.values().map(|schema| (!definitions, schema)));
                     }
                     _ => out.push((is_applicator(key), item)),

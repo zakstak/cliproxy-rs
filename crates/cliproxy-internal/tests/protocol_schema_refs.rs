@@ -133,6 +133,7 @@ fn every_kind_of_local_cycle_ends() {
         }}),
         // Definitions kept under a keyword JSON Schema does not know.
         json!({"components": {"schemas": {"a": {"items": {"$ref": "#/components/schemas/a"}}}}}),
+        json!({"components": {"schemas": {"default": {"items": {"$ref": "#/components/schemas/default"}}}}}),
         // Names that are not keywords.
         json!({"items": {"$ref": "#"}, "dependentRequired": {"$id": ["a"]}}),
         // A property may be named like a keyword.
@@ -181,6 +182,14 @@ fn schemas_that_are_not_simple_local_cycles_are_left_alone() {
         gs::break_ref_cycles(br##"{"items":{"$ref":"#"}"##),
         None,
         "invalid JSON"
+    );
+}
+
+#[test]
+fn a_cycle_through_an_escaped_ref_keyword_is_cut() {
+    assert_eq!(
+        gs::break_ref_cycles(br##"{"items":{"\u0024ref":"#"}}"##).unwrap(),
+        br##"{"items":{"description":"See: #"}}"##
     );
 }
 
