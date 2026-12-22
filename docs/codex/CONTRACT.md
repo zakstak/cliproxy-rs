@@ -827,10 +827,20 @@ continuation therefore reuses the pick and its socket, with no fresh pick and no
 reconnect. A pick that is lost or released, a credential that Home's snapshot marks
 unavailable, or a continuation for another model drops the pin, and the continuation
 closes with 1012. When it cannot, the connection closes with 1012,
-and the continuation never moves to another socket or account. When the upstream socket
-is lost, the client connection closes, and the client recovers on its own. A request
-the upstream may already have read is never sent again on another socket or account:
-once its `response.create` was written, a loss before anything reached the client (a
+and the continuation never moves to another socket or account.
+
+A connection's first turn fails over before anything is delivered. A later turn that its
+account's subscription limit rejects does not, whether it is a continuation or a new
+`response.create`, with or without `codex.response-steering` (#314). A Codex client's
+connection closes with 1012 when another account can serve the model and no `response.*`
+event of that turn reached the client. The account's cooldown is recorded before the
+close, so the client's replay on a new connection goes to another account, and the proxy
+sends nothing twice. Otherwise the client gets the structured limit error. A response
+still running on a steering connection counts as delivered.
+
+When the upstream socket is lost, the client connection closes, and the client recovers
+on its own. A request the upstream may already have read is never sent again on
+another socket or account: once its `response.create` was written, a loss before anything reached the client (a
 close with any code, a dropped connection, an idle timeout), and a write that failed
 after it may have sent part of the frame (a timeout, an I/O error or a reset), fail the
 turn with a request-scoped error that neither fails over nor cools the credential, and
@@ -839,10 +849,10 @@ the client connection closes as for any lost socket. That holds under
 held. Only a request that provably never left (the socket's loss was recorded before the
 write, or the WebSocket library refused the frame before queueing it) is retried, once,
 on a fresh socket, and an explicit upstream rejection (a wrapped status error, a
-failure event) keeps its failover. A write is provably unsent when it failed or timed
-out before its first frame was handed to the WebSocket library; one that failed or timed out
-after the hand-over may have sent part of it. A message longer than 1 MiB goes as one
-message in frames of at most 1 MiB (FP3 [#117](https://github.com/zakstak/cliproxy-rs/issues/117)):
+failure event) keeps its failover or, on a later turn, the limit rule above. A write is
+provably unsent when it failed or timed out before its first frame was handed to the
+WebSocket library; one that failed or timed out after the hand-over may have sent part of it.
+A message longer than 1 MiB goes as one message in frames of at most 1 MiB (FP3 [#117](https://github.com/zakstak/cliproxy-rs/issues/117)):
 the socket stays locked from its first frame to its last, so no other write comes between
 them, and a failure on any later frame is never unsent. A write that stops between frames
 (failed, timed out, or cancelled with its request) records the socket's loss, so the
