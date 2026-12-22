@@ -343,7 +343,8 @@ impl Updater {
         tokio::spawn(async move {
             let run = async {
                 let mut retry = RETRY_MIN;
-                loop {
+                // The combinator below polls this loop before the token.
+                while !token.is_cancelled() {
                     let current = this.refresh(&token, &source, &proxy, generation).await;
                     if source == EMBED {
                         return;
@@ -1150,6 +1151,8 @@ mod tests {
                 assert_eq!(reads.recv().await.unwrap(), (source.to_owned(), at));
             }
         }
+        // Shutdown at the moment the next retry is due.
+        tokio::time::sleep(RETRY_MIN * 2).await;
         lifetime.token.cancel();
         tokio::time::sleep(REFRESH_INTERVAL * 2).await;
         assert!(reads.try_recv().is_err(), "a read ran after shutdown");

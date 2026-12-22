@@ -144,8 +144,9 @@ place, never `ultra` itself ([#317](https://github.com/zakstak/cliproxy-rs/issue
 As in Go `d059100f` (after v8.0.35), catalogs and configured `thinking` list it under
 `modes`, apart from `levels`, and Codex clients still see it in their model list. A
 Chat Completions or Claude Messages request for `ultra` on a Codex credential is refused
-with 400, whichever catalog is in use and for configured models too, where Go forwards
-`ultra` for a configured model or one whose `levels` list it. Choose `max` or a lower
+with 400 whichever catalog is in use, where Go forwards `ultra` for a configured model
+or one whose `levels` list it. A model without thinking support still has any effort
+removed, and an `(ultra)` model suffix still names no level. Choose `max` or a lower
 effort instead. Native Codex requests are forwarded unchanged.
 
 ## Retained model catalog refresh
