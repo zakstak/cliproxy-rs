@@ -211,7 +211,7 @@ pub(crate) fn spawn_agent_models(rt: &Runtime) -> String {
         let info = facts.lookup(id, None)?;
         Some(codex_client::ModelFacts {
             description: info.description,
-            thinking_levels: info.thinking.map(|t| t.levels).unwrap_or_default(),
+            thinking_levels: info.thinking.map(|t| [t.levels, t.modes].concat()).unwrap_or_default(),
         })
     })
 }

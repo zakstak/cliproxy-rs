@@ -77,6 +77,16 @@ pub(crate) fn upstream_body(req: &ExecRequest, model: &str) -> Result<String, Ex
     .map_err(|e| ExecError::local(e.status(), FailureScope::Request, e.message))?;
     let body = String::from_utf8(thought)
         .map_err(|_| ExecError::local(400, FailureScope::Request, "request body is not valid UTF-8 JSON"))?;
+    // `ultra` is a Codex client mode, never a wire effort. A listed model's levels refuse
+    // it above; a configured or unlisted model's are not validated.
+    let effort = crate::protocol::rawjson::get(&body, "reasoning.effort");
+    if effort.str().trim().eq_ignore_ascii_case("ultra") {
+        return Err(ExecError::local(
+            400,
+            FailureScope::Request,
+            "level \"ultra\" not supported: it is a Codex client mode, not a reasoning effort",
+        ));
+    }
     let body = crate::providers::codex_json::set_str_if_different(body, "model", model);
     Ok(crate::providers::codex_json::set_bool_if_different(
         body, "stream", true,
