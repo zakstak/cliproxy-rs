@@ -2192,7 +2192,7 @@ async fn payload_rules_decide_prompt_cache_retention_after_the_client() {
 #[tokio::test]
 async fn recursive_tool_schemas_are_cut_before_payload_rules() {
     let cfg = Config::parse(
-        "payload:\n  override:\n    - models: [{name: \"muse-*\", protocol: meta}]\n      params: {tools.0.parameters.properties.tree.items.description: ruled}\n",
+        "payload:\n  override:\n    - models: [{name: \"muse-*\", protocol: meta}]\n      params: {tools.0.parameters.properties.tree.items.items.description: ruled}\n",
     )
     .unwrap();
     let tree = r##"{"type":"object","properties":{"tree":{"type":"array","items":{"$ref":"#/properties/tree"}}}}"##;
@@ -2217,7 +2217,7 @@ async fn recursive_tool_schemas_are_cut_before_payload_rules() {
         let cut = |description: &str| {
             json!({"type": "object", "properties": {"tree": {
                 "type": "array",
-                "items": {"type": "array", "description": description}
+                "items": {"type": "array", "items": {"type": "array", "description": description}}
             }}})
         };
         for (path, description) in [

@@ -544,8 +544,8 @@ fn sanitize_web_search_tools(body: &mut Vec<u8>) {
 }
 
 /// Meta answers 400 to a request with a recursive tool schema, even in a tool that is never
-/// called (<https://dev.meta.ai/docs/structured-output>), so the references that close a
-/// cycle are cut in top-level and namespaced functions. Every other schema keeps its bytes.
+/// called (<https://dev.meta.ai/docs/structured-output>), so recursive schemas of top-level
+/// and namespaced functions are inlined until they repeat. Every other schema keeps its bytes.
 fn break_tool_schema_cycles(body: &mut Vec<u8>) {
     let tools = gj::get(body, "tools");
     if !tools.is_array() {
@@ -556,7 +556,7 @@ fn break_tool_schema_cycles(body: &mut Vec<u8>) {
     let mut check = |tool: &gj::Res<'_>| {
         if &*tool.get("type").bytes() == b"function"
             && let Cow::Borrowed(raw) = tool.get("parameters").raw
-            && let Some(schema) = crate::protocol::schema_refs::break_ref_cycles(raw)
+            && let Some(schema) = crate::protocol::schema_refs::inline_cyclic_refs(raw)
         {
             let start = raw.as_ptr() as usize - body.as_ptr() as usize;
             out.extend_from_slice(&body[at..start]);
