@@ -931,9 +931,9 @@ async fn global_cache_scope_never_follows_a_narrower_marker() {
                 body.to_string()
             };
             for (credential, tool, want) in [
-                // Counting adds no identity block, so the caller's tool marker leads there.
+                // Cloaked counts send no prompt-caching-scope beta, so no scope is valid there.
                 (&oauth, Some(&hour), &hour),
-                (&oauth, None, if count { &global } else { &hour }),
+                (&oauth, None, &hour),
                 // An API key is not cloaked: only the caller's own markers decide.
                 (&key, Some(&hour), &hour),
                 (&key, Some(&global), &global),
@@ -950,11 +950,11 @@ async fn global_cache_scope_never_follows_a_narrower_marker() {
     }
 
     let valid = r#"{ "tools":[{"name":"t","cache_control":{"type":"ephemeral","scope":"global"}}], "system":[{"type":"text","text":"plain"},{"type":"text","text":"s","cache_control":{"scope": "global","type":"ephemeral"}}],"cache_control":{"type":"ephemeral","scope":"global"}}"#;
-    assert_eq!(cloak::normalize_scope(valid.to_owned()), valid);
+    assert_eq!(cloak::normalize_scope(valid.to_owned(), false), valid);
     // The top-level marker lands on the last block, after every other one.
     let top = r#"{"cache_control":{"type":"ephemeral","scope":"global"},"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}]}"#;
     assert_eq!(
-        cloak::normalize_scope(top.to_owned()),
+        cloak::normalize_scope(top.to_owned(), false),
         top.replace(r#","scope":"global""#, "")
     );
 }

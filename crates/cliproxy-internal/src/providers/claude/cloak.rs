@@ -766,13 +766,14 @@ pub(crate) fn normalize_ttl(body: String) -> String {
 /// `scope: "global"` is valid only while every earlier marker is global too, and cloaking
 /// puts an unscoped marker first (Go 30828f57). A global marker after a narrower one loses
 /// its `scope` and nothing else. The top-level marker lands on the last block, so it comes
-/// last. Runs after [`enforce_cache_limit`], which bounds the deletes.
-pub(crate) fn normalize_scope(body: String) -> String {
+/// last. `unsupported` drops every `scope: "global"`. Runs after [`enforce_cache_limit`],
+/// which bounds the deletes.
+pub(crate) fn normalize_scope(body: String, unsupported: bool) -> String {
     if !signals::may_contain(&body, &["\"global\""]) || !rawjson::valid(&body) {
         return body;
     }
     let mut paths = Vec::new();
-    let mut narrower = false;
+    let mut narrower = unsupported;
     let mut visit = |path: String, cc: &rawjson::Value| {
         if !valid_cache_control(cc) {
             return;

@@ -1570,7 +1570,7 @@ impl<'a> Ctx<'a> {
         if self.compaction_summary {
             body = compaction::finalize(body);
         }
-        body = cloak::normalize_scope(body);
+        body = cloak::normalize_scope(body, false);
         // 868e137: the payload rules match the fully prepared body and apply once. Only
         // header extraction, signing and read-only checks follow.
         let (edited, touched) = crate::protocol::payload::apply_tracked(
@@ -1719,7 +1719,9 @@ impl<'a> Ctx<'a> {
         if self.cli_profile {
             body = strip_attribution_system(&body);
         }
-        body = cloak::normalize_scope(body);
+        // The proxy's own count betas leave out prompt-caching-scope, so Anthropic refuses
+        // any scope beside them. A count does not depend on it.
+        body = cloak::normalize_scope(body, cloak || (self.cli_profile && !confirmed));
         validate_mid_system(&body, confirmed, self.first_party)?;
         body = cloak::strip_prompt_cache_options(self.count_rules(req, body, baseline));
         let (headers, order) = self
