@@ -273,7 +273,10 @@ pub fn unknown_keys(value: &Value) -> Vec<String> {
                 walk(item, inner, &format!("{path}[{i}]"), out);
             }
         }
-        let Some(map) = value.as_mapping().filter(|_| schema.is_object()) else {
+        // Only a mapping with declared fields has unknown ones: one where a list or a
+        // scalar belongs is a type error, and its keys may be the list's client keys.
+        let mapping = schema.get("fields").or_else(|| schema.get("map"));
+        let Some(map) = value.as_mapping().filter(|_| mapping.is_some()) else {
             return;
         };
         let dot = if path.is_empty() { "" } else { "." };
@@ -619,6 +622,9 @@ mod tests {
             ),
             ["access.*", "api-keys.*", "server.*"]
         );
+        // A mapping in place of the key list: the load refuses it, and nothing is named.
+        let misplaced = "access: {api-keys: {my-own-passphrase: alice}}\nserver: {host: {my-own-passphrase: 1}}\n";
+        assert!(unknown_keys(&yaml(misplaced)).is_empty());
         assert!(unknown("").is_empty());
     }
 }

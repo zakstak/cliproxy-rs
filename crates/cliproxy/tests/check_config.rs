@@ -108,6 +108,7 @@ fn check_config_fails_on_what_the_server_refuses() {
         ("storage: {backend: mongo}\n", "storage.backend"),
         ("tls: {enable: true}\n", "tls.cert"),
         ("auth-dir: ./config.yaml\n", "not a directory"),
+        ("auth-dir: ./config.yaml/auth\n", "auth directory"),
         // Unknown settings are named next to the error.
         ("server: {port: many}\ntotally-unknown: 1\n", "totally-unknown"),
     ] {

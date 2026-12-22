@@ -524,10 +524,8 @@ fn check_config(path: &Path) -> anyhow::Result<()> {
     let config = Config::parse(&text).with_context(context)?;
     cliproxy_internal::storage::HistorySettings::from_config(&config)?;
     cliproxy_internal::gateway::listener::tls_acceptor(&config)?;
-    // A missing directory is created at start; that is no error, and not done here.
-    if config.auth_dir.exists() {
-        ensure_auth_dir(&config.auth_dir)?;
-    }
+    // A missing directory is no error: the start creates it.
+    auth_dir_exists(&config.auth_dir)?;
     println!("{}: no errors", path.display());
     Ok(())
 }
@@ -1150,23 +1148,29 @@ fn standalone_base_url((addr, tls): (SocketAddr, bool)) -> Result<String, String
     Ok(format!("http://{}", SocketAddr::new(ip, addr.port())))
 }
 
-/// Go `Service.ensureAuthDir`.
-fn ensure_auth_dir(dir: &Path) -> anyhow::Result<()> {
+/// Whether `dir` is there; an error when it cannot serve as the auth directory.
+fn auth_dir_exists(dir: &Path) -> anyhow::Result<bool> {
     match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => anyhow::bail!("cliproxy: auth path exists but is not a directory: {}", dir.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
-            builder
-                .create(dir)
-                .with_context(|| format!("cliproxy: failed to create auth directory {}", dir.display()))?;
-            tracing::info!("created missing auth directory: {}", dir.display());
-            Ok(())
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("cliproxy: error checking auth directory {}", dir.display())),
     }
+}
+
+/// Go `Service.ensureAuthDir`.
+fn ensure_auth_dir(dir: &Path) -> anyhow::Result<()> {
+    if auth_dir_exists(dir)? {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+    builder
+        .create(dir)
+        .with_context(|| format!("cliproxy: failed to create auth directory {}", dir.display()))?;
+    tracing::info!("created missing auth directory: {}", dir.display());
+    Ok(())
 }
 
 /// The served routes. In Home mode the config comes from Home and every management
