@@ -304,3 +304,22 @@ Also, the CLI must still fail through this proxy with `model_catalog` rows and `
 `off` web search. In that case, add only the documented route to the Meta provider. It
 must use the existing credential selection and the shared request-logging sink, and it
 must not relay other paths.
+
+## Filtering `response.metadata` for non-Codex clients (#320)
+
+Go ([`86d951cd`](https://github.com/router-for-me/CLIProxyAPI/commit/86d951cd), after
+v8.0.35) drops the Codex backend's private `response.metadata` event for Responses
+clients that are not Codex. Grok Build 1.0.60 and 1.0.70 parse a closed event list and
+fail the whole turn on it (`unknown variant response.metadata`).
+
+Rust forwards the event to every client of the native Codex route, whatever the client
+calls itself.
+
+**Reason:** the [Codex contract](codex/CONTRACT.md) forwards a native stream's events
+byte for byte, unknown and private events included. A filter would make the stream depend
+on the client's headers and would need a new entry for each private event the backend
+adds. A Responses client can ignore event types it does not know.
+
+**Reconsider when:** a client in [CLIENTS.md](CLIENTS.md) fails on the event in its
+current release and cannot be fixed there. The contract would then have to permit the
+filter first, for that event only.

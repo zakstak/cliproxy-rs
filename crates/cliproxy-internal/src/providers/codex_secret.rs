@@ -47,7 +47,7 @@ use http::HeaderMap;
 /// Header names whose values authenticate a request. `chatgpt-account-id` is an account
 /// identity, not an authentication value, and stays out (it is public routing data, and
 /// the #6 account readings handle what names an account).
-const AUTH_HEADERS: [&str; 6] = [
+pub(crate) const AUTH_HEADERS: [&str; 6] = [
     "authorization",
     "proxy-authorization",
     "cookie",

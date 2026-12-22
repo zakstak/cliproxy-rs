@@ -2077,6 +2077,10 @@ impl crate::execution::UsageObserver for Observer {
         ));
     }
 
+    fn reasoning_effort(&self, effort: &str) {
+        self.lock().effort = Some(effort.to_owned());
+    }
+
     fn request_sent(&self, payload: &[u8]) {
         self.lock().sent_tier = Some(requested_tier(payload));
     }

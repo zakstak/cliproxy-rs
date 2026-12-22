@@ -938,6 +938,119 @@ mod steering_usage {
         assert!(rt.store().cooldowns(&credential).is_empty());
     }
 
+    /// #320: an explicit `configuration_update` effort stays in effect for the responses
+    /// that continue it, by response ID, with and without steering. Only the usage records
+    /// say so: every request goes upstream as sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_continuation_records_the_effort_update_it_inherits() {
+        const HIGH: &str = r#"{"type":"configuration_update","reasoning":{"effort":"high"}},"#;
+        const LOW: &str = r#"{"type":"configuration_update","reasoning":{"effort":"low"}},"#;
+        const FORMAT: &str = r#"{"type":"configuration_update","text":{"format":{"type":"text"}}},"#;
+        // Parent, update sent, effort recorded; turn `n` answers as `t<n>`.
+        const TURNS: [(&str, &str, &str); 7] = [
+            ("", HIGH, "high"),
+            ("t0", "", "high"),
+            ("t1", LOW, "low"),
+            ("t2", FORMAT, "low"),
+            ("t1", "", "high"),
+            ("", "", "xhigh"),
+            ("t5", "", "xhigh"),
+        ];
+        async fn reached(up: &Upstream, frames: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while up.frames().len() < frames {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the frame reached upstream");
+        }
+        for config in ["", STEERING] {
+            let up = upstream(vec![], Then::Hold).await;
+            let (mut client, rt, _) = proxy_with(&up.url, true, config).await;
+            let mut sent = Vec::new();
+            for (n, (parent, update, want)) in TURNS.into_iter().enumerate() {
+                let case = format!("{config:?} turn {n}");
+                let parent = match parent {
+                    "" => String::new(),
+                    id => format!(r#""previous_response_id":"{id}","#),
+                };
+                sent.push(format!(
+                    r#"{{"type":"response.create","model":"gpt-fixture",{parent}"reasoning":{{"effort":"xhigh"}},"input":[{update}{{"type":"message","role":"user","content":"hi"}}]}}"#
+                ));
+                client.send(&sent[n]).await;
+                reached(&up, n + 1).await;
+                let (created, end) = (
+                    CREATED_R1.replacen("r1", &format!("t{n}"), 1),
+                    END1.replacen("r1", &format!("t{n}"), 1),
+                );
+                up.push.send(vec![created.clone(), end.clone()]).unwrap();
+                expect(&mut client, &[&created, &end], &case).await;
+                let got = records(&rt, 1).await;
+                assert_eq!(got.len(), 1, "{case}: {got:?}");
+                assert_eq!(got[0]["reasoning_effort"], want, "{case}");
+            }
+            if config == STEERING {
+                // The upstream's own successor of `t4` keeps the update `t4` inherited.
+                const STEER: &str = r#"{"type":"response.steer","previous_response_id":"t4","input":"more"}"#;
+                const CREATED: &str = r#"{"type":"response.created","response":{"id":"auto","previous_response_id":"t4","status":"in_progress","output":[]}}"#;
+                sent.push(STEER.to_owned());
+                client.send(STEER).await;
+                reached(&up, sent.len()).await;
+                let end = END1.replacen("r1", "auto", 1);
+                up.push.send(vec![CREATED.to_owned(), end.clone()]).unwrap();
+                expect(&mut client, &[CREATED, &end], "successor").await;
+                let got = records(&rt, 1).await;
+                assert_eq!(got.len(), 1, "{got:?}");
+                assert_eq!(got[0]["reasoning_effort"], "high", "successor");
+            }
+            assert_eq!(up.frames(), sent, "{config:?}: requests are unchanged");
+        }
+    }
+
+    /// #320: a response keeps its own update when usage statistics were off while it ran,
+    /// and when its terminal event arrives again while a later turn waits for an
+    /// interrupt's acknowledgement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_effort_update_stays_with_its_response() {
+        const CREATED_R0: &str =
+            r#"{"type":"response.created","response":{"id":"r0","status":"in_progress","output":[]}}"#;
+        const COMPLETED_R0: &str =
+            r#"{"type":"response.completed","response":{"id":"r0","status":"completed","output":[]}}"#;
+        let update = |effort: &str| {
+            CREATE.replacen(
+                r#""input":["#,
+                &format!(r#""input":[{{"type":"configuration_update","reasoning":{{"effort":"{effort}"}}}},"#),
+                1,
+            )
+        };
+        let up = upstream(
+            vec![
+                vec![CREATED_R0, COMPLETED_R0],
+                vec![CREATED_R1],
+                vec![INTERRUPTED, COMPLETED_R0, ACCEPTED_R1],
+                vec![CREATED_R2, END2],
+            ],
+            Then::Hold,
+        )
+        .await;
+        let (mut client, rt, _) = proxy_with(&up.url, true, "").await;
+        let config = Config::parse("observability: {usage: {usage-statistics-enabled: true}}\n").unwrap();
+        rt.usage_queue().configure(false, &config);
+        client.send(&update("low")).await;
+        expect(&mut client, &[CREATED_R0, COMPLETED_R0], "statistics off").await;
+        rt.usage_queue().configure(true, &config);
+        client.send(&update("high")).await;
+        expect(&mut client, &[CREATED_R1], "interrupted").await;
+        client.send(INTERRUPT_R1).await;
+        expect(&mut client, &[INTERRUPTED, ACCEPTED_R1], "interrupted").await;
+        client.send(&CREATE_R2.replacen("r1", "r0", 1)).await;
+        expect(&mut client, &[CREATED_R2, END2], "continuation").await;
+        let got = records(&rt, 2).await;
+        let efforts: Vec<_> = got.iter().map(|r| r["reasoning_effort"].as_str().unwrap()).collect();
+        assert_eq!(efforts, ["high", "low"], "{got:?}");
+    }
+
     /// A settled steering record's TTFT runs from its create to its first event with
     /// output (#178): past `response.created`, short of the terminal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
