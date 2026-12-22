@@ -700,6 +700,8 @@ pub(crate) struct Cooldown {
     /// `cooldownRecordedSeq`): a success from a dispatch at or before it predates the
     /// failure and leaves a live cooldown alone. Zero after a restart, as in Go.
     pub recorded: u64,
+    /// The deadline whose end [`Scheduler::note_ended`] has noted.
+    pub ended: Option<Instant>,
     /// The rejected Anthropic unified quota headers of the Claude 429 that set this
     /// quota cooldown's deadline (Go v8.0.67 `cooldownSignals`, cb70eacf), shown on local
     /// cooldown 429s and saved with the cooldown; empty for every other cause, and
@@ -1676,8 +1678,7 @@ impl Scheduler {
                 let disabled = policy.cooling_disabled(c) && !action.force_cooldown;
                 let all = crate::runtime::classify::credential_scoped(error) && !disabled;
                 for ((id, m), s) in &mut self.cooldowns {
-                    // An ended cooldown keeps its watermark ([`Self::recovered_since`]).
-                    if *id == c.id && s.deadline > now && (all || m == model) {
+                    if *id == c.id && (all || m == model) {
                         s.recorded = self.dispatched;
                     }
                 }
@@ -1697,15 +1698,15 @@ impl Scheduler {
     }
 
     /// The end of a cooldown is a recovery from every dispatch so far. Noted once, before
-    /// the first dispatch or result that finds it ended: a mark that reaches the entry's
-    /// last failure has been noted, and later dispatches are not fenced.
+    /// the first dispatch or result that finds it ended, so later dispatches are not
+    /// fenced.
     fn note_ended(&mut self, c: &Credential, model: &str, now: Instant) {
         for (key, scope) in [(model, Some(model.to_owned())), ("", None)] {
-            let Some(s) = self.cooldowns.get(&(c.id.clone(), key.to_owned())) else {
-                continue;
-            };
-            let noted = self.recovered.get(&(c.id.clone(), scope.clone())).copied();
-            if s.deadline <= now && noted.unwrap_or(0) < s.recorded {
+            if let Some(s) = self.cooldowns.get_mut(&(c.id.clone(), key.to_owned()))
+                && s.deadline <= now
+                && s.ended != Some(s.deadline)
+            {
+                s.ended = Some(s.deadline);
                 self.note_recovery(&c.id, scope, self.dispatched);
             }
         }
@@ -2038,6 +2039,7 @@ impl Scheduler {
             quota_kind: kind(reason),
             quota_under: quota_under.filter(|_| !quota),
             recorded: 0,
+            ended: None,
             signals: evidence(deadline).0,
             signals_account: evidence(deadline).1,
             force_until: force,
@@ -2487,6 +2489,7 @@ impl Scheduler {
                 quota_under: quota_under.filter(|_| !quota),
                 // Go `mergeModelState` keeps the live state's watermark.
                 recorded,
+                ended: None,
                 signals,
                 signals_account,
                 force_until: restored_force,
@@ -2891,6 +2894,7 @@ mod tests {
             quota_kind: None,
             quota_under: None,
             recorded: 0,
+            ended: None,
             signals: Default::default(),
             signals_account: String::new(),
             force_until: None,
@@ -4850,10 +4854,10 @@ mod tests {
         }
     }
 
-    /// #313: a recovery follows its model's key through a migration (#95), and a
-    /// restored cooldown, which no dispatch of this process predates, recovers nothing.
+    /// #313: a recovery follows its model's key through a migration (#95), and the end of
+    /// a restored cooldown fences only the dispatches before it.
     #[test]
-    fn a_recovery_follows_a_moved_model_key_and_a_restart_has_none() {
+    fn a_recovery_follows_a_moved_key_and_a_restored_cooldown() {
         let c = cred("a", serde_json::json!({}));
         let p = Policy {
             max_trusted_cooldown: Duration::ZERO,
@@ -4891,13 +4895,22 @@ mod tests {
             "the late failure adds nothing"
         );
 
+        // Restored after a restart or while a request is in flight.
         let saved = s.records(&c, now, wall);
-        let mut restarted = Scheduler::default();
-        assert!(restarted.restore(&c, &saved[0], true, Duration::ZERO, now, wall));
-        let first = restarted.dispatch();
-        let later = now + secs(2 * H);
-        restarted.record_dispatched(&c, "model", &hinted(FailureScope::Model, secs(H)), &p, 0, first, later);
-        assert!(restarted.cooling(&c, "model", later));
+        for in_flight in [false, true] {
+            let mut restored = Scheduler::default();
+            let old = in_flight.then(|| restored.dispatch_to(&c, "model", 0, now));
+            assert!(restored.restore(&c, &saved[0], true, Duration::ZERO, now, wall));
+            let later = now + secs(2 * H);
+            let first = restored.dispatch_to(&c, "model", 0, later);
+            let quota = hinted(FailureScope::Model, secs(H));
+            if let Some(old) = old {
+                restored.record_dispatched(&c, "model", &quota, &p, 0, old, later);
+                assert!(!restored.cooling(&c, "model", later));
+            }
+            restored.record_dispatched(&c, "model", &quota, &p, 0, first, later);
+            assert!(restored.cooling(&c, "model", later));
+        }
     }
 
     /// A restore while serving (`save-cooldown-status` turned on) that reinstalls a
