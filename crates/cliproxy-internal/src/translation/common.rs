@@ -491,6 +491,29 @@ pub fn sanitize_claude_function_name(name: &[u8]) -> Vec<u8> {
 
 const JSON_OBJECT_INSTRUCTION: &str = "You must format your entire response as a valid JSON object. Do not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object.";
 
+/// The schema of a Chat (`json_schema.schema`) or Responses (`schema`) `json_schema` format.
+pub(crate) fn structured_output_schema<'a>(format: &Res<'a>) -> Res<'a> {
+    let schema = format.get("json_schema.schema");
+    if schema.exists() { schema } else { format.get("schema") }
+}
+
+/// A line each for the format's name and description, when it has them.
+pub(crate) fn structured_output_labels(format: &Res<'_>) -> Vec<u8> {
+    let mut out = vec![];
+    for (key, label) in [("name", "Schema Name: "), ("description", "Schema Description: ")] {
+        let mut value = trim_space(&format.get("json_schema").get(key).bytes()).to_vec();
+        if value.is_empty() {
+            value = trim_space(&format.get(key).bytes()).to_vec();
+        }
+        if !value.is_empty() {
+            out.extend_from_slice(label.as_bytes());
+            out.extend_from_slice(&value);
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
 pub fn claude_structured_output_instruction(format: &Res<'_>) -> Vec<u8> {
     if !format.exists() {
         return vec![];
@@ -498,26 +521,12 @@ pub fn claude_structured_output_instruction(format: &Res<'_>) -> Vec<u8> {
     match norm(&format.get("type")).as_str() {
         "json_object" => JSON_OBJECT_INSTRUCTION.into(),
         "json_schema" => {
-            let json_schema = format.get("json_schema");
-            let mut schema = json_schema.get("schema");
-            if !schema.exists() {
-                schema = format.get("schema");
-            }
+            let schema = structured_output_schema(format);
             if !schema.exists() {
                 return JSON_OBJECT_INSTRUCTION.into();
             }
             let mut out = b"You must format your entire response as valid JSON that conforms strictly to the following JSON schema:\n".to_vec();
-            for (key, label) in [("name", "Schema Name: "), ("description", "Schema Description: ")] {
-                let mut value = trim_space(&json_schema.get(key).bytes()).to_vec();
-                if value.is_empty() {
-                    value = trim_space(&format.get(key).bytes()).to_vec();
-                }
-                if !value.is_empty() {
-                    out.extend_from_slice(label.as_bytes());
-                    out.extend_from_slice(&value);
-                    out.push(b'\n');
-                }
-            }
+            out.extend_from_slice(&structured_output_labels(format));
             out.extend_from_slice(b"JSON Schema:\n");
             out.extend_from_slice(&schema.raw);
             out.extend_from_slice(b"\nDo not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object.");

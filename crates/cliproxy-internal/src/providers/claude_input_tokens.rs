@@ -145,6 +145,7 @@ pub(crate) fn claude_input_tokens(payload: &[u8]) -> Option<i64> {
             push(&mut segments, &choice.get("name").str());
         }
     }
+    push_json(&mut segments, &root.get("output_config.format.schema"));
     if segments.is_empty() {
         return Some(0);
     }
@@ -254,4 +255,20 @@ fn push_json(segments: &mut Vec<String>, value: &gj::Res<'_>) {
         raw.to_vec()
     };
     push(segments, &String::from_utf8_lossy(&text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_input_tokens;
+
+    #[test]
+    fn the_output_schema_is_counted() {
+        let body = |config: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"output_config":{config}}}"#);
+            claude_input_tokens(body.as_bytes()).unwrap()
+        };
+        let schema = r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#;
+        let with_schema = body(&format!(r#"{{"format":{{"type":"json_schema","schema":{schema}}}}}"#));
+        assert!(with_schema > body(r#"{"effort":"high"}"#) + 5);
+    }
 }

@@ -220,6 +220,9 @@ async fn proxy(keys: &[(&str, bool)]) -> Proxy {
     proxy_with(keys, "").await
 }
 
+/// A key with weight 0, which weighted round-robin leaves out.
+const DRAINED: &str = "sk-fake-drained";
+
 /// [`proxy`] with `extra` appended to the config.
 async fn proxy_with(keys: &[(&str, bool)], extra: &str) -> Proxy {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -234,6 +237,9 @@ async fn proxy_with(keys: &[(&str, bool)], extra: &str) -> Proxy {
     let mut yaml = format!("host: \"\"\nauth-dir: '{}'\n{extra}codex-api-key:\n", dir.display());
     for (key, ws) in keys {
         yaml.push_str(&format!("  - api-key: {key}\n    base-url: http://{upstream_addr}\n"));
+        if *key == DRAINED {
+            yaml.push_str("    weight: 0\n");
+        }
         if *ws {
             yaml.push_str("    websockets: true\n");
         }
@@ -597,6 +603,201 @@ async fn pinned_continuation_at_its_limit() {
         (0, 2),
         "the continuation stayed on its account"
     );
+}
+
+/// The turn after a completed one, by (response steering, continuation).
+const LATER_TURNS: [(bool, bool); 4] = [(false, true), (true, true), (false, false), (true, false)];
+
+/// Completes a first turn on one of `keys`, under `routing`, and sends a second that gets
+/// `events`.
+async fn later_turn(
+    keys: &[(&str, bool)],
+    routing: &str,
+    codex_client: bool,
+    (steering, continuation): (bool, bool),
+    events: &[String],
+) -> (Proxy, Vec<Frame>) {
+    let config = format!("{routing}{}", if steering { STEERING } else { "" });
+    let proxy = proxy_with(keys, &config).await;
+    for (key, _) in keys {
+        proxy.mock.push(key, completed("resp_1"));
+        proxy.mock.push(key, json!({"events": events}));
+    }
+    let mut socket = connect(&proxy, codex_client).await;
+    socket.send(Message::text(CREATE)).await.unwrap();
+    read(&mut socket, "response.completed").await;
+    let next = if continuation {
+        json!({"type": "response.create", "model": MODEL, "previous_response_id": "resp_1", "input": []}).to_string()
+    } else {
+        CREATE.to_owned()
+    };
+    socket.send(Message::text(next)).await.unwrap();
+    let frames = read(&mut socket, "").await;
+    (proxy, frames)
+}
+
+fn replays(frames: &[Frame]) -> bool {
+    frames.contains(&Frame::Close(1012, "upstream requires HTTP replay".into()))
+}
+
+/// (fewest, most) upstream WebSocket requests the two keys received.
+fn requests(proxy: &Proxy) -> (usize, usize) {
+    let [a, b] = ["sk-fake-a", "sk-fake-b"].map(|key| proxy.mock.seen(key, "ws_frame").len());
+    (a.min(b), a.max(b))
+}
+
+/// #314: a later turn that reaches its account's limit before any of it was delivered
+/// closes with 1012 while another account can serve it, whether it continues a response
+/// or starts one, with and without response steering. The account already cools, so the
+/// client's replay on a new connection goes to the other account at once. Metadata and
+/// rate-limit notices ahead of the failure carry no response content.
+#[tokio::test]
+async fn a_later_turn_at_its_limit_replays_on_another_account() {
+    let keys = [("sk-fake-a", true), ("sk-fake-b", true)];
+    let metadata = json!({"type": "response.metadata", "headers": {"openai-model": MODEL}}).to_string();
+    let notice = json!({"type": "codex.rate_limits", "plan_type": "plus"}).to_string();
+    for turn in LATER_TURNS {
+        for (shape, failure) in account_failures(now() + 7200) {
+            for events in [
+                vec![failure.clone()],
+                vec![metadata.clone(), notice.clone(), failure.clone()],
+            ] {
+                let name = format!("(steering, continuation)={turn:?} {shape} events={}", events.len());
+                let (proxy, frames) = later_turn(&keys, "", true, turn, &events).await;
+                assert!(
+                    replays(&frames) && error_frames(&frames).is_empty(),
+                    "{name}: {frames:?}"
+                );
+                assert_eq!(frames.len(), events.len(), "{name}: {frames:?}");
+                assert_eq!(requests(&proxy), (0, 2), "{name}: the proxy moved nothing itself");
+
+                let mut socket = connect(&proxy, true).await;
+                socket.send(Message::text(CREATE)).await.unwrap();
+                let frames = read(&mut socket, "response.completed").await;
+                assert!(
+                    error_frames(&frames).is_empty() && !closed(&frames),
+                    "{name}: {frames:?}"
+                );
+                assert_eq!(requests(&proxy), (1, 2), "{name}: the limited account was cooling");
+            }
+        }
+    }
+}
+
+/// With no other account to replay on, the client gets the structured limit. An account
+/// the routing strategy leaves out is none, nor is any when a conversation never moves.
+#[tokio::test]
+async fn a_later_turn_at_the_last_accounts_limit_delivers_it() {
+    for turn in LATER_TURNS {
+        for (shape, failure) in account_failures(now() + 7200) {
+            for (other, routing) in [
+                (None, ""),
+                (Some(DRAINED), "routing:\n  strategy: weighted-round-robin\n"),
+                (
+                    Some("sk-fake-b"),
+                    "routing:\n  session-affinity: true\n  session-affinity-rebind-on: never\n",
+                ),
+            ] {
+                let keys: Vec<_> = ["sk-fake-a"].into_iter().chain(other).map(|key| (key, true)).collect();
+                let (_proxy, frames) = later_turn(&keys, routing, true, turn, std::slice::from_ref(&failure)).await;
+                let errors = error_frames(&frames);
+                assert_eq!(errors.len(), 1, "{turn:?} {shape} {keys:?}: {frames:?}");
+                assert_codex_usage_limit(errors[0], Some("plus"), None);
+                assert!(
+                    closed(&frames) && !replays(&frames),
+                    "{turn:?} {shape} {keys:?}: {frames:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Once the client has part of the turn, it gets the limit, never a replay, although
+/// another account is available.
+#[tokio::test]
+async fn a_later_turn_is_never_replayed_after_output() {
+    let keys = [("sk-fake-a", true), ("sk-fake-b", true)];
+    let delta = json!({"type": "response.output_text.delta", "delta": "partial"}).to_string();
+    for turn in LATER_TURNS {
+        for (shape, failure) in account_failures(now() + 7200) {
+            let events = [created("resp_2"), delta.clone(), failure];
+            let (_proxy, frames) = later_turn(&keys, "", true, turn, &events).await;
+            assert_eq!(error_frames(&frames).len(), 1, "{turn:?} {shape}: {frames:?}");
+            assert!(closed(&frames) && !replays(&frames), "{turn:?} {shape}: {frames:?}");
+        }
+    }
+}
+
+/// Response steering runs every turn in one stream. A create rejected while another
+/// response runs would replay that response's output, so it gets the limit; one after a
+/// response that failed on its own replays.
+#[tokio::test]
+async fn a_steered_turn_replays_only_when_no_response_runs() {
+    let keys = [("sk-fake-a", true), ("sk-fake-b", true)];
+    let failed = json!({"type": "response.failed", "response": {"id": "resp_2", "status": "failed",
+        "error": {"code": "invalid_prompt", "message": "refused"}}})
+    .to_string();
+    for (shape, failure) in account_failures(now() + 7200) {
+        // Each create's reply after the first turn, and the last event of it.
+        for (creates, replay) in [
+            (vec![(vec![created("resp_2")], "response.created")], false),
+            // `resp_2` still runs when another create is rejected on its own.
+            (
+                vec![
+                    (vec![created("resp_2")], "response.created"),
+                    (vec![failed.replace("resp_2", "resp_x")], "response.failed"),
+                ],
+                false,
+            ),
+            // `resp_3` starts before `resp_2` ends and still runs.
+            (
+                vec![
+                    (vec![created("resp_2")], "response.created"),
+                    (vec![created("resp_3"), failed.clone()], "response.failed"),
+                ],
+                false,
+            ),
+            (vec![(vec![created("resp_2"), failed.clone()], "response.failed")], true),
+        ] {
+            let proxy = proxy_with(&keys, STEERING).await;
+            for (key, _) in keys {
+                proxy.mock.push(key, completed("resp_1"));
+                for (events, _) in &creates {
+                    proxy.mock.push(key, json!({"events": events}));
+                }
+                proxy.mock.push(key, json!({"events": [failure]}));
+            }
+            let mut socket = connect(&proxy, true).await;
+            for stop in ["response.completed"].into_iter().chain(creates.iter().map(|c| c.1)) {
+                socket.send(Message::text(CREATE)).await.unwrap();
+                read(&mut socket, stop).await;
+            }
+            socket.send(Message::text(CREATE)).await.unwrap();
+            let frames = read(&mut socket, "").await;
+            assert_eq!(replays(&frames), replay, "{shape} {creates:?}: {frames:?}");
+            assert_eq!(
+                error_frames(&frames).len(),
+                usize::from(!replay),
+                "{shape} {creates:?}: {frames:?}"
+            );
+        }
+    }
+}
+
+/// Another client's new create keeps the silent close.
+#[tokio::test]
+async fn another_clients_later_create_keeps_the_silent_close() {
+    let keys = [("sk-fake-a", true), ("sk-fake-b", true)];
+    for steering in [false, true] {
+        for (shape, failure) in account_failures(now() + 7200) {
+            let (_proxy, frames) = later_turn(&keys, "", false, (steering, false), &[failure]).await;
+            assert!(
+                matches!(frames[..], [Frame::Close(..)]),
+                "{steering} {shape}: {frames:?}"
+            );
+            assert!(!replays(&frames), "{steering} {shape}: {frames:?}");
+        }
+    }
 }
 
 /// The limit arrives after output streamed: the client keeps the output and then gets

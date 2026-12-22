@@ -2261,6 +2261,14 @@ impl CredentialStore {
         scheduler.cooling(credential, model, Instant::now()) || scheduler.tokens_rejected(credential)
     }
 
+    /// Whether a pick for `selection` would find a credential ready now.
+    pub(crate) fn any_ready(&self, selection: &Selection, policy: &Policy, admit: &Admit<'_>) -> bool {
+        let inner = self.read();
+        let scheduler = self.scheduler.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, candidates) = ready(&inner.creds, &scheduler, selection, policy, admit, Instant::now());
+        !candidates.is_empty()
+    }
+
     /// Records that `refused`, the credential as an upstream refused it with a 401, can no
     /// longer recover, when `error` (its refresh's) is invalid_grant and the store still
     /// holds it with the same tokens and a non-empty access token (Go

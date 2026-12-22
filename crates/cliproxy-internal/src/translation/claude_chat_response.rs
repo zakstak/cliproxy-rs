@@ -90,11 +90,12 @@ struct Tool {
 /// (anthropic-sdk-python `types/message.py`), so it ends like `max_tokens`: a
 /// successful `length` finish that keeps the content, tool calls and usage.
 /// `refusal` stays a successful `content_filter` finish; `pause_turn` has no Chat
-/// equivalent and finishes as `stop`.
+/// equivalent and finishes as `stop`. `schema_enforcement_failed` (structured output on
+/// models later than Claude 5.5) leaves the JSON cut short or absent, so it is no `stop`.
 fn finish_reason(reason: &[u8]) -> &'static str {
     match reason {
         b"tool_use" => "tool_calls",
-        b"max_tokens" | b"model_context_window_exceeded" => "length",
+        b"max_tokens" | b"model_context_window_exceeded" | b"schema_enforcement_failed" => "length",
         b"refusal" | b"sensitive" => "content_filter",
         _ => "stop",
     }
