@@ -299,6 +299,7 @@ fn is_thinking(v: &Value) -> bool {
                 ("dynamic_allowed", Value::is_boolean),
                 ("disable_type", Value::is_string),
                 ("levels", is_strings),
+                ("modes", is_strings),
             ],
         )
     })
