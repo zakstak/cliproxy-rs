@@ -1512,7 +1512,7 @@ impl Lease {
                 .scheduler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .dispatch();
+                .dispatch_to(&self.credential, &self.execution_model, self.picked, Instant::now());
         }
     }
 
@@ -2207,7 +2207,8 @@ impl CredentialStore {
             let generation = scheduler.reserve_probe(c, m, now);
             // The key admission gave the pick, which its probe reservation used: admitting
             // the credential again would resolve its models a second time per request.
-            (Arc::clone(c), m.clone(), lcp, generation, scheduler.dispatch())
+            let seq = scheduler.dispatch_to(c, m, generation, now);
+            (Arc::clone(c), m.clone(), lcp, generation, seq)
         };
         let (credential, execution_model, lcp, picked, seq) = credential;
         Ok(Lease {

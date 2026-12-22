@@ -1616,8 +1616,15 @@ impl Scheduler {
         self.record_dispatched(c, model, outcome, policy, picked, 0, now);
     }
 
+    /// Stamps one upstream dispatch of `c` for `model`, picked at generation `picked`.
+    pub fn dispatch_to(&mut self, c: &Credential, model: &str, picked: u32, now: Instant) -> u64 {
+        let key = self.result_key(c, canonical_model(model), picked);
+        self.note_ended(c, &key, now);
+        self.dispatch()
+    }
+
     /// Stamps one upstream dispatch (Go `nextExecutionSeq`).
-    pub fn dispatch(&mut self) -> u64 {
+    fn dispatch(&mut self) -> u64 {
         self.dispatched += 1;
         self.dispatched
     }
@@ -1678,24 +1685,30 @@ impl Scheduler {
         }
     }
 
-    /// Whether `c` was reset, or recovered for `model`, after dispatch `seq`. A cooldown
-    /// that ended is a recovery from every dispatch before its last failure was recorded;
-    /// noted here, before the result being recorded renews or drops the entry.
+    /// Whether `c` was reset, or recovered for `model`, after dispatch `seq`.
     fn recovered_since(&mut self, c: &Credential, model: &str, seq: u64, now: Instant) -> bool {
-        let mut late = false;
+        self.note_ended(c, model, now);
+        seq > 0
+            && [Some(model.to_owned()), None].into_iter().any(|scope| {
+                self.recovered
+                    .get(&(c.id.clone(), scope))
+                    .is_some_and(|mark| seq <= *mark)
+            })
+    }
+
+    /// The end of a cooldown is a recovery from every dispatch so far. Noted once, before
+    /// the first dispatch or result that finds it ended: a mark that reaches the entry's
+    /// last failure has been noted, and later dispatches are not fenced.
+    fn note_ended(&mut self, c: &Credential, model: &str, now: Instant) {
         for (key, scope) in [(model, Some(model.to_owned())), ("", None)] {
-            let ended = self
-                .cooldowns
-                .get(&(c.id.clone(), key.to_owned()))
-                .filter(|s| s.deadline <= now)
-                .map(|s| s.recorded);
-            if let Some(ended) = ended {
-                self.note_recovery(&c.id, scope.clone(), ended);
+            let Some(s) = self.cooldowns.get(&(c.id.clone(), key.to_owned())) else {
+                continue;
+            };
+            let noted = self.recovered.get(&(c.id.clone(), scope.clone())).copied();
+            if s.deadline <= now && noted.unwrap_or(0) < s.recorded {
+                self.note_recovery(&c.id, scope, self.dispatched);
             }
-            let mark = self.recovered.get(&(c.id.clone(), scope));
-            late |= seq > 0 && mark.is_some_and(|mark| seq <= *mark);
         }
-        late
     }
 
     /// Raises a recovery watermark to `seq`.
@@ -4765,6 +4778,37 @@ mod tests {
             assert!(!s.cooling(&c, "m", t), "{late:?}");
             s.record_dispatched(&c, "n", late, &p, 0, other, t);
             assert!(s.cooling(&c, "n", t), "{late:?}: says nothing about another model");
+        }
+    }
+
+    /// #313: a cooldown's end fences what was dispatched while it ran, and nothing
+    /// dispatched after it, whichever of those fails first.
+    #[test]
+    fn an_ended_cooldown_fences_only_the_dispatches_before_its_end() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy::default();
+        let (t, later) = (Instant::now(), Instant::now() + secs(2 * H));
+        for scope in [FailureScope::Model, FailureScope::Credential] {
+            let quota = hinted(scope, secs(H));
+            let start = || {
+                let mut s = Scheduler::default();
+                let first = s.dispatch_to(&c, "m", 0, t);
+                s.record_dispatched(&c, "m", &quota, &p, 0, first, t);
+                let during = s.dispatch_to(&c, "m", 0, t);
+                (s, during)
+            };
+            // Its end is first seen by the late result itself.
+            let (mut s, during) = start();
+            s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
+            assert!(!s.cooling(&c, "m", later), "{scope:?}");
+            // Its end is first seen by the first of two later dispatches.
+            let (mut s, during) = start();
+            let after = s.dispatch_to(&c, "m", 0, later);
+            s.dispatch_to(&c, "m", 0, later);
+            s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
+            assert!(!s.cooling(&c, "m", later), "{scope:?}");
+            s.record_dispatched(&c, "m", &quota, &p, 0, after, later);
+            assert!(s.cooling(&c, "m", later), "{scope:?}: dispatched after the end");
         }
     }
 

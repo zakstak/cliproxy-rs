@@ -182,6 +182,10 @@ pub fn is_credit_balance_too_low(status: u16, text: &str) -> bool {
 /// reading of one failure ([`sourced_request_fault`]) decides ahead of it where the
 /// failure is at hand.
 pub fn is_request_fault(status: u16, text: &str) -> bool {
+    // A 405 (Go c59cd6c1) is about the endpoint or method, whatever its body names.
+    if status == 405 {
+        return true;
+    }
     if status == 402 || status == 429 || is_credit_balance_too_low(status, text) {
         return false;
     }
@@ -216,7 +220,7 @@ pub fn is_request_fault(status: u16, text: &str) -> bool {
     {
         return true;
     }
-    matches!(status, 400 | 405 | 409 | 413 | 422)
+    matches!(status, 400 | 409 | 413 | 422)
 }
 
 fn model_support_message(text: &str) -> bool {
@@ -278,7 +282,10 @@ pub fn is_request_invalid(e: &ExecError) -> bool {
     }
     let status = go_status(e);
     let text = error_text(e);
-    if is_cloudflare(status, &text) || is_invalid_grant(status, &text) || is_model_support(status, &text) {
+    if is_cloudflare(status, &text)
+        || is_invalid_grant(status, &text)
+        || (status != 405 && is_model_support(status, &text))
+    {
         return false;
     }
     is_request_fault(status, &text)
@@ -787,7 +794,8 @@ mod tests {
         for (status, body, fault) in [
             (405, "Method Not Allowed", true),
             (405, "", true),
-            (405, r#"{"error":{"code":"model_not_found"}}"#, false),
+            (405, r#"{"error":{"code":"model_not_found"}}"#, true),
+            (405, "<title>Just a moment...</title> cloudflare", false),
             (403, "error code: 1010", true),
             (403, " error code: 1010\r\n", true),
             (403, "error code: 10100", false),
