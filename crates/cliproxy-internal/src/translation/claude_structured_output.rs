@@ -36,7 +36,7 @@ pub(crate) fn apply(out: &mut Vec<u8>, model: &str, format: &Res<'_>) {
             m.get("content")
                 .array()
                 .iter()
-                .any(|part| part.get("citations").exists())
+                .any(|part| part.get("citations").exists() || part.get("type").str() == "web_search_tool_result")
         });
     let Some(block) = body.get("system").array().len().checked_sub(1).filter(|_| fits) else {
         return;
@@ -405,6 +405,11 @@ mod tests {
         }
         for extra in [
             json!({"tools":[{"type":"web_search"}]}),
+            json!({"input":[
+                {"role":"user","content":"Hi"},
+                {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"q"},
+                    "results":[{"type":"web_search_result","url":"https://example.test","title":"T","encrypted_content":"e"}]},
+                {"role":"user","content":"Go on"}]}),
             json!({"input":[
                 {"role":"user","content":"Hi"},
                 {"role":"assistant","content":[{"type":"output_text","text":"Cited.","annotations":[
