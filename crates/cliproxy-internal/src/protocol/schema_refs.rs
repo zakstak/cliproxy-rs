@@ -228,6 +228,11 @@ fn resolve_schema_root(root: &GoValue, budget: &mut Budget) -> GoValue {
             }
         }
     }
+    if budget.root_is_cycle && matches!(root_map.get("$ref"), Some(GoValue::String(r)) if r == "#") {
+        // The root as a reference to itself adds nothing to its other keywords.
+        budget.cyclic = true;
+        out.remove("$ref");
+    }
     if let Some(GoValue::String(reference)) = root_map.get("$ref")
         && reference.starts_with("#/")
         && let Some(target) = resolve_pointer(root, reference)
@@ -369,6 +374,9 @@ fn resolve_ref_fallback(
     budget: &mut Budget,
 ) -> Map {
     let mut out = cyclic_ref_fallback(node, target, reference);
+    if let GoValue::Object(target_map) = target {
+        budget.note_scope(target_map);
+    }
     if let GoValue::Object(target_map) = target
         && let Some(GoValue::String(description)) = target_map.get("description")
         && !description.is_empty()

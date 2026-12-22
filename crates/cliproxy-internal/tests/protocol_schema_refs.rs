@@ -100,6 +100,10 @@ fn recursive_schemas_are_inlined_until_they_repeat() {
         }}))
     );
 
+    assert_eq!(
+        inline_cyclic(&json!({"type": "object", "$ref": "#"})),
+        Some(json!({"type": "object"}))
+    );
     // Client data that looks like keywords is kept and does not count.
     let example = json!([{"$id": "root", "next": {"$ref": "other"}}]);
     assert_eq!(
@@ -141,6 +145,15 @@ fn schemas_that_are_not_simple_local_cycles_are_left_alone() {
         schema[key] = value;
         assert_eq!(inline_cyclic(&schema), None, "{schema}");
     }
+    // A scope inside a definition too large to expand still counts.
+    let large = json!({"$id": "https://example.invalid/default", "enum": ["x".repeat(262_144)]});
+    assert_eq!(
+        inline_cyclic(&json!({
+            "properties": {"next": {"$ref": "#"}, "value": {"$ref": "#/components/schemas/default"}},
+            "components": {"schemas": {"default": large}}
+        })),
+        None
+    );
     // Shared and chained references, more than the inlining budget holds, and client data.
     let text = "x".repeat(100_000);
     for schema in [
