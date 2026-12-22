@@ -184,6 +184,9 @@ pub fn thinking_value(t: &ThinkingSupport) -> Value {
     if !t.levels.is_empty() {
         m.insert("levels".into(), t.levels.clone().into());
     }
+    if !t.modes.is_empty() {
+        m.insert("modes".into(), t.modes.clone().into());
+    }
     Value::Object(m)
 }
 
@@ -2132,7 +2135,7 @@ mod tests {
 
     /// #302: GPT-6.3 Astra from openai/codex 219674a394 models-manager/models.json
     /// (unchanged at f97d449bb661): paid plans and API keys, 272,000-token context, `low`
-    /// to `ultra` effort (the first-party `persistent` effort has no thinking level here),
+    /// to `max` effort and the `ultra` mode (the first-party `persistent` is not listed),
     /// native web search, configuration updates on logins, and text, image and audio
     /// input. learn.chatgpt.com/docs/pricing "Feature availability", read 2026-12-13.
     #[test]
@@ -2155,9 +2158,10 @@ mod tests {
             assert_eq!(info.max_completion_tokens, 0, "{plan}");
             assert_eq!(
                 info.thinking.as_ref().unwrap().levels,
-                ["low", "medium", "high", "xhigh", "max", "ultra"],
+                ["low", "medium", "high", "xhigh", "max"],
                 "{plan}"
             );
+            assert_eq!(info.thinking.as_ref().unwrap().modes, ["ultra"], "{plan}");
             assert_eq!(info.supported_input_modalities, ["text", "image", "audio"], "{plan}");
             assert_eq!(info.native_web_search, Some(true), "{plan}");
             assert!(info.support_configuration_update, "{plan}");
@@ -2193,9 +2197,10 @@ mod tests {
                 assert_eq!(info.max_completion_tokens, 0, "{plan}: {id}");
                 assert_eq!(
                     info.thinking.as_ref().unwrap().levels,
-                    ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    ["low", "medium", "high", "xhigh", "max"],
                     "{plan}: {id}"
                 );
+                assert_eq!(info.thinking.as_ref().unwrap().modes, ["ultra"], "{plan}: {id}");
                 assert_eq!(info.native_web_search, Some(true), "{plan}: {id}");
                 assert!(info.support_configuration_update, "{plan}: {id}");
             }
