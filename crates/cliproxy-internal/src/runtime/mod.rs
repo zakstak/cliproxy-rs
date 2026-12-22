@@ -5303,6 +5303,29 @@ pub(crate) mod tests {
         assert!(rt.store.select(selection).is_some(), "a later dispatch clears it");
     }
 
+    /// #313: a request dispatched before an operator's reset fails after it: the reset
+    /// stands. Its 401 still cools the credential, whose token it refused.
+    #[test]
+    fn a_failure_dispatched_before_a_reset_keeps_the_credential_selectable() {
+        let selection = Selection::new("claude", "m");
+        let store = CredentialStore::new(vec![cred("a.json", "claude", false)]);
+        let fail = |status| Outcome::Failure(ExecError::local(status, FailureScope::Model, "failed"));
+        let [late, retried, refused, newer] = [(); 4].map(|()| store.select(selection.clone()).unwrap());
+        newer.complete(fail(500));
+        assert!(store.select(selection.clone()).is_none(), "cooling");
+        assert_eq!(store.reset_cooldowns("a.json"), ["m"]);
+        late.complete(fail(500));
+        assert!(store.select(selection.clone()).is_some(), "the reset stands");
+        refused.complete(fail(401));
+        assert!(store.select(selection.clone()).is_none(), "the token was refused");
+        // A lease dispatched again after the reset is no longer late.
+        store.reset_cooldowns("a.json");
+        let mut retried = retried;
+        retried.redispatch();
+        retried.complete(fail(500));
+        assert!(store.select(selection).is_none(), "a later dispatch cools");
+    }
+
     /// A request picked before a bounded window opened succeeds after it (a stream that
     /// outlived the 429): its answer is older than the window, which stays, live or
     /// ended, until its own probe.

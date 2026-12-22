@@ -192,7 +192,9 @@ pub fn is_request_fault(status: u16, text: &str) -> bool {
     {
         return false;
     }
-    if is_claude_thread_not_found(status, text) {
+    // Cloudflare's 1010 (Go 6cbfa06e) rejects the client's signature, such as its
+    // `User-Agent`, whatever the credential.
+    if is_claude_thread_not_found(status, text) || (status == 403 && text.trim() == "error code: 1010") {
         return true;
     }
     if let Some(body) = &body {
@@ -214,7 +216,7 @@ pub fn is_request_fault(status: u16, text: &str) -> bool {
     {
         return true;
     }
-    matches!(status, 400 | 409 | 413 | 422)
+    matches!(status, 400 | 405 | 409 | 413 | 422)
 }
 
 fn model_support_message(text: &str) -> bool {
@@ -780,6 +782,30 @@ mod tests {
         )));
         assert!(!is_request_fault(500, &json));
         assert!(is_request_invalid(&upstream(422, "bad")));
+        // #313: a 405 is about the endpoint, and Cloudflare's plain-text 1010 about the
+        // client's signature. Any other 403 stays the credential's.
+        for (status, body, fault) in [
+            (405, "Method Not Allowed", true),
+            (405, "", true),
+            (405, r#"{"error":{"code":"model_not_found"}}"#, false),
+            (403, "error code: 1010", true),
+            (403, " error code: 1010\r\n", true),
+            (403, "error code: 10100", false),
+            (403, "error code: 1020", false),
+            (403, "blocked, error code: 1010", false),
+            (403, r#"{"error":"error code: 1010"}"#, false),
+            (403, r#""error code: 1010""#, false),
+            (
+                403,
+                "<title>Just a moment...</title> cloudflare error code: 1010",
+                false,
+            ),
+            (503, "error code: 1010", false),
+        ] {
+            let e = upstream(status, body);
+            assert_eq!(is_request_invalid(&e), fault, "{status} {body}");
+            assert_eq!(skips_cooldown(&e), fault, "{status} {body}");
+        }
         // Model-not-found is a capability mismatch, even on 400.
         assert!(!is_request_invalid(&upstream(
             400,
