@@ -100,6 +100,13 @@ fn recursive_schemas_are_inlined_until_they_repeat() {
         }}))
     );
 
+    // Client data that looks like keywords is kept and does not count.
+    let example = json!([{"$id": "root", "next": {"$ref": "other"}}]);
+    assert_eq!(
+        inline_cyclic(&json!({"properties": {"next": {"$ref": "#"}}, "examples": example})),
+        Some(json!({"properties": {"next": {"description": "See: #"}}, "examples": example}))
+    );
+
     for schema in [
         json!({"type": "object", "properties": {"next": {"$ref": "#"}}}),
         json!({"$ref": "#/$defs/a", "$defs": {"a": {"properties": {"a": {"$ref": "#/$defs/a"}}}}}),
