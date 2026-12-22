@@ -14,6 +14,55 @@ pub fn inline_local_refs(schema: &[u8]) -> Vec<u8> {
     on_ref_stack(schema, || inline_refs(schema.to_vec()))
 }
 
+/// [`inline_local_refs`] for a schema with a reference cycle, a reference to the root (`#`)
+/// included, without the definitions this leaves unused. `None` leaves the schema as it is:
+/// it has no cycle, or it uses `$id`, anchors, dynamic or non-local references, whose
+/// meaning depends on where they stand.
+pub fn inline_cyclic_refs(schema: &[u8]) -> Option<Vec<u8>> {
+    if !contains_seq(schema, br#""$ref""#) {
+        return None;
+    }
+    on_ref_stack(schema, || {
+        let root = GoValue::parse(schema)?;
+        if uses_scope(&root, false) {
+            return None;
+        }
+        let mut budget = Budget::new();
+        budget.root_is_cycle = true;
+        let mut out = resolve_schema_root(&root, &mut budget).marshal();
+        if !budget.cyclic {
+            return None;
+        }
+        // A reference that did not resolve may still need them.
+        if !contains_seq(&out, br#""$ref""#) {
+            gj::delete(&mut out, "$defs");
+            gj::delete(&mut out, "definitions");
+        }
+        Some(out)
+    })
+}
+
+/// Whether a schema uses `$id`, an anchor, or a dynamic or non-local reference. `names`: the
+/// keys of `value` name schemas and are no keywords (`schemas` is OpenAPI's `components`).
+fn uses_scope(value: &GoValue, names: bool) -> bool {
+    match value {
+        GoValue::Array(items) => items.iter().any(|item| uses_scope(item, false)),
+        GoValue::Object(node) => node.iter().any(|(key, item)| match (key.as_str(), item) {
+            _ if names => uses_scope(item, false),
+            ("$ref", GoValue::String(r)) => r != "#" && !r.starts_with("#/"),
+            (
+                "$id" | "$anchor" | "$dynamicAnchor" | "$recursiveAnchor" | "$dynamicRef" | "$recursiveRef",
+                GoValue::String(_) | GoValue::Bool(_),
+            ) => true,
+            (key, item) => {
+                let names = is_name_map_keyword(key) || key == "schemas";
+                !is_literal_value_keyword(key.as_bytes()) && uses_scope(item, names)
+            }
+        }),
+        _ => false,
+    }
+}
+
 /// Runs `f` on a scoped thread with Go's maximum goroutine stack (1 GiB, reserved, not
 /// committed) when `schema` holds a `"$ref"`. Inlining nests each expansion inside its
 /// reference, so a chain of definitions in a small input expands to thousands of levels
@@ -121,6 +170,10 @@ type Active = std::collections::HashSet<String>;
 struct Budget {
     left: usize,
     sizes: HashMap<String, usize>,
+    /// Whether `#` ends as a typed hint too, instead of staying a reference.
+    root_is_cycle: bool,
+    /// Whether a reference led back to itself.
+    cyclic: bool,
 }
 
 impl Budget {
@@ -128,6 +181,8 @@ impl Budget {
         Self {
             left: MAX_INLINED_SCHEMA_BYTES,
             sizes: HashMap::new(),
+            root_is_cycle: false,
+            cyclic: false,
         }
     }
 
@@ -181,6 +236,11 @@ fn resolve_schema_root(root: &GoValue, budget: &mut Budget) -> GoValue {
                 out.insert(key.clone(), resolved);
             }
         }
+    }
+    if budget.root_is_cycle && matches!(root_map.get("$ref"), Some(GoValue::String(r)) if r == "#") {
+        // The root as a reference to itself adds nothing to its other keywords.
+        budget.cyclic = true;
+        out.remove("$ref");
     }
     if let Some(GoValue::String(reference)) = root_map.get("$ref")
         && reference.starts_with("#/")
@@ -265,10 +325,18 @@ fn resolve_local_refs(root: &GoValue, value: &GoValue, active: &mut Active, budg
         ),
         GoValue::Object(node) => {
             if let Some(GoValue::String(reference)) = node.get("$ref")
+                && reference == "#"
+                && budget.root_is_cycle
+            {
+                budget.cyclic = true;
+                return GoValue::Object(resolve_ref_fallback(root, node, root, reference, active, budget));
+            }
+            if let Some(GoValue::String(reference)) = node.get("$ref")
                 && reference.starts_with("#/")
                 && let Some(target) = resolve_pointer(root, reference)
             {
                 if active.contains(reference) {
+                    budget.cyclic = true;
                     return GoValue::Object(resolve_ref_fallback(root, node, target, reference, active, budget));
                 }
                 // Each reference charges its stored target; nested references charge their own.

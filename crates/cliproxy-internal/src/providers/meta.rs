@@ -457,6 +457,7 @@ fn prepare(req: &ExecRequest, cfg: &Config, stream: bool) -> Result<Prepared, Ex
     normalize_codex_instructions(&mut body);
     body = sanitize_reasoning_encrypted_content(body);
     sanitize_web_search_tools(&mut body);
+    break_tool_schema_cycles(&mut body);
     body = crate::protocol::payload::normalize_codex_tool_integer_types(&body, &req.headers);
     // The payload rules are the last change to the body (868e137).
     body = payload_rules(cfg, req, &base_model, PROVIDER, body, &original_translated);
@@ -539,6 +540,41 @@ fn sanitize_web_search_tools(body: &mut Vec<u8>) {
     }
     for path in paths {
         gj::delete(body, &path);
+    }
+}
+
+/// Meta answers 400 to a request with a recursive tool schema, even in a tool that is never
+/// called (<https://dev.meta.ai/docs/structured-output>), so recursive schemas of top-level
+/// and namespaced functions are inlined until they repeat. Every other schema keeps its bytes.
+fn break_tool_schema_cycles(body: &mut Vec<u8>) {
+    let tools = gj::get(body, "tools");
+    if !tools.is_array() {
+        return;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut check = |tool: &gj::Res<'_>| {
+        if &*tool.get("type").bytes() == b"function"
+            && let Cow::Borrowed(raw) = tool.get("parameters").raw
+            && let Some(schema) = crate::protocol::schema_refs::inline_cyclic_refs(raw)
+        {
+            let start = raw.as_ptr() as usize - body.as_ptr() as usize;
+            out.extend_from_slice(&body[at..start]);
+            out.extend_from_slice(&schema);
+            at = start + raw.len();
+        }
+    };
+    for tool in tools.array() {
+        let nested = tool.get("tools");
+        if &*tool.get("type").bytes() == b"namespace" && nested.is_array() {
+            nested.array().iter().for_each(&mut check);
+        } else {
+            check(&tool);
+        }
+    }
+    if at > 0 {
+        out.extend_from_slice(&body[at..]);
+        *body = out;
     }
 }
 

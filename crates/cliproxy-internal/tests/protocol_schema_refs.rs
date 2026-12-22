@@ -73,3 +73,103 @@ fn a_definition_chain_expands_on_a_small_stack() {
     let expanded = inlined.windows(5).filter(|w| w == br#""a":{"#).count();
     assert!(expanded >= N, "{expanded} of {N} references expanded");
 }
+
+fn inline_cyclic(schema: &Value) -> Option<Value> {
+    gs::inline_cyclic_refs(&serde_json::to_vec(schema).unwrap()).map(|out| serde_json::from_slice(&out).unwrap())
+}
+
+#[test]
+fn recursive_schemas_are_inlined_until_they_repeat() {
+    let node = |children: Value| {
+        json!({"type": "object", "description": "A node.", "properties": {
+            "label": {"type": "string"},
+            "children": {"type": "array", "items": children}
+        }})
+    };
+    let mut definition = node(json!({"$ref": "#/$defs/node"}));
+    definition["properties"]["label"] = json!({"$ref": "#/$defs/label"});
+    let tree = json!({
+        "$defs": {"label": {"type": "string"}, "node": definition},
+        "type": "object",
+        "properties": {"tree": {"$ref": "#/$defs/node"}}
+    });
+    assert_eq!(
+        inline_cyclic(&tree),
+        Some(json!({"type": "object", "properties": {
+            "tree": node(json!({"type": "object", "description": "A node. (See: node)"}))
+        }}))
+    );
+
+    assert_eq!(
+        inline_cyclic(&json!({"type": "object", "$ref": "#"})),
+        Some(json!({"type": "object"}))
+    );
+    // Client data that looks like keywords is kept and does not count.
+    let example = json!([{"$id": "root", "next": {"$ref": "other"}}]);
+    assert_eq!(
+        inline_cyclic(&json!({"properties": {"next": {"$ref": "#"}}, "examples": example})),
+        Some(json!({"properties": {"next": {"description": "See: #"}}, "examples": example}))
+    );
+
+    for schema in [
+        json!({"type": "object", "properties": {"next": {"$ref": "#"}}}),
+        json!({"$ref": "#/$defs/a", "$defs": {"a": {"properties": {"a": {"$ref": "#/$defs/a"}}}}}),
+        json!({"properties": {"tree": {"items": {"$ref": "#/properties/tree"}}}}),
+        json!({"items": {"$ref": "#/definitions/a"}, "definitions": {
+            "a": {"anyOf": [{"type": "string"}, {"$ref": "#/definitions/b"}]},
+            "b": {"items": {"$ref": "#/definitions/a"}}
+        }}),
+        // Property names, not keywords.
+        json!({"properties": {"$id": {"type": "string"}, "next": {"$ref": "#"}}, "dependentRequired": {"$id": ["next"]}}),
+    ] {
+        let out = inline_cyclic(&schema).unwrap_or_else(|| panic!("no cycle found in {schema}"));
+        assert!(!out.to_string().contains("$ref"), "{schema} became {out}");
+    }
+}
+
+#[test]
+fn schemas_that_are_not_simple_local_cycles_are_left_alone() {
+    let cycle = json!({"items": {"$ref": "#"}});
+    assert!(inline_cyclic(&cycle).is_some());
+    for (key, value) in [
+        ("$id", json!("https://example.invalid/tree")),
+        ("$anchor", json!("tree")),
+        ("$dynamicAnchor", json!("tree")),
+        ("$recursiveAnchor", json!(true)),
+        ("not", json!({"$dynamicRef": "#tree"})),
+        ("not", json!({"$recursiveRef": "#"})),
+        ("not", json!({"$ref": "#tree"})),
+        ("not", json!({"$ref": "other.json#/$defs/tree"})),
+    ] {
+        let mut schema = cycle.clone();
+        schema[key] = value;
+        assert_eq!(inline_cyclic(&schema), None, "{schema}");
+    }
+    // A scope inside a definition too large to expand still counts.
+    let large = json!({"allOf": [{"$id": "https://example.invalid/default"}], "enum": ["x".repeat(262_144)]});
+    assert_eq!(
+        inline_cyclic(&json!({
+            "properties": {"next": {"$ref": "#"}, "value": {"$ref": "#/components/schemas/default"}},
+            "components": {"schemas": {"default": large}}
+        })),
+        None
+    );
+    // Shared and chained references, more than the inlining budget holds, and client data.
+    let text = "x".repeat(100_000);
+    for schema in [
+        json!({"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"type": "string"}}, "items": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}]}),
+        json!({"$defs": {"a": {"pattern": text}}, "anyOf": vec![json!({"$ref": "#/$defs/a"}); 5]}),
+        json!({"properties": {"x": {"default": {"$ref": "#"}}}}),
+    ] {
+        assert_eq!(inline_cyclic(&schema), None);
+    }
+}
+
+/// Definitions that all refer to each other have exponentially many reference paths.
+#[test]
+fn inlining_cross_references_stays_within_the_budget() {
+    let refs: Vec<_> = (0..30).map(|i| json!({"$ref": format!("#/$defs/d{i}")})).collect();
+    let defs: serde_json::Map<_, _> = (0..30).map(|i| (format!("d{i}"), json!({"anyOf": refs}))).collect();
+    let out = inline_cyclic(&json!({"$defs": defs, "items": {"$ref": "#/$defs/d0"}})).unwrap();
+    assert!(out.to_string().len() < 1 << 20);
+}
