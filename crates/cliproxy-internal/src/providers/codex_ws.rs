@@ -18,7 +18,7 @@
 //! Lifecycle: the reader task ends with the socket; [`Pool::close`] (downstream gone)
 //! aborts it and sends a close frame. No task outlives its session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -258,6 +258,9 @@ impl std::fmt::Display for InterruptError {
     }
 }
 
+/// Responses whose effort update a socket remembers ([`Upstream::efforts`]).
+const RETAINED_EFFORTS: usize = 64;
+
 pub(crate) struct Upstream {
     /// This socket among the session's sockets ([`Session::begin_socket`]): its loss is
     /// its own, never a later socket's.
@@ -274,6 +277,11 @@ pub(crate) struct Upstream {
     /// executor before the socket is published. Later requests on this socket repeat
     /// it ([`Upstream::later_metadata`]); no other socket's value can reach them.
     upgrade_model: std::sync::OnceLock<UpgradeModel>,
+    /// Response IDs of this socket that ran under an explicit `configuration_update`
+    /// effort, with that effort, oldest first. For usage records only.
+    // ponytail: a continuation of a response older than the last RETAINED_EFFORTS of
+    // these reports its request-level effort; raise the bound if clients branch that far.
+    efforts: Mutex<VecDeque<(String, String)>>,
     /// The largest message this socket's own upgrade said the upstream reads
     /// ([`peer_message_limit`]), set once by the Codex executor before the socket is
     /// published. A longer message is refused before it is written ([`Self::write_certain`]).
@@ -327,10 +335,47 @@ impl Upstream {
             reader: Mutex::default(),
             lease: Mutex::default(),
             upgrade_model: std::sync::OnceLock::new(),
+            efforts: Mutex::default(),
             peer_limit: std::sync::OnceLock::new(),
             #[cfg(test)]
             sink_waits: tokio::sync::watch::Sender::new(0),
         })
+    }
+
+    /// The explicit effort update `frame` runs under, empty without one: its own, else the
+    /// one the response it continues ran under, which `usage` then reports. OpenAI keeps
+    /// an update in effect for later responses until another overrides it
+    /// (<https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation>).
+    /// The frame itself never changes.
+    fn effort_update(&self, usage: &crate::execution::UsageSink, frame: &str) -> String {
+        if !usage.enabled() {
+            return String::new();
+        }
+        let own = crate::protocol::thinking::configuration_update_effort(frame.as_bytes());
+        if !own.is_empty() {
+            return own;
+        }
+        let parent = crate::protocol::rawjson::get(frame, "previous_response_id");
+        let parent = parent.str().trim();
+        let efforts = self.efforts.lock().expect("efforts");
+        let Some((_, effort)) = efforts.iter().find(|(id, _)| id == parent) else {
+            return String::new();
+        };
+        usage.reasoning_effort(effort);
+        effort.clone()
+    }
+
+    /// Response `id` ran under the effort update `effort` ([`Self::effort_update`]).
+    fn remember_effort(&self, id: &str, effort: &str) {
+        let mut efforts = self.efforts.lock().expect("efforts");
+        efforts.retain(|(known, _)| known != id);
+        if id.is_empty() || effort.is_empty() {
+            return;
+        }
+        if efforts.len() >= RETAINED_EFFORTS {
+            efforts.pop_front();
+        }
+        efforts.push_back((id.to_owned(), effort.to_owned()));
     }
 
     /// Metadata for a request served on this socket after the request that opened it:
@@ -1568,6 +1613,8 @@ struct Turn {
     observed: HeaderMap,
     /// The attempt's usage record.
     usage: crate::execution::UsageSink,
+    /// The effort update the turn's request runs under ([`Upstream::effort_update`]).
+    effort: String,
     /// The upstream model, for per-model quota snapshots.
     model: String,
     /// The attempt's wire capture (Go's `api.websocket.*` timeline events).
@@ -1688,6 +1735,9 @@ impl Turn {
                 .and_then(crate::providers::codex_event::Event::response_id),
             _ => None,
         };
+        if let Some(id) = &terminal_id {
+            self.conn.remember_effort(id, &self.effort);
+        }
         match reading {
             Reading::Passed { decoded } => passed(text, raw_len, decoded),
             Reading::Failure { mut error, body: None } => {
@@ -2602,6 +2652,8 @@ impl CodexExecutor {
         if let Some(handshake) = &handshake {
             wire.ws_handshake(101, handshake);
         }
+        // A fresh socket, dialed here or by the retry below, has no earlier response.
+        let effort = conn.effort_update(&req.usage, body);
         let started = Instant::now();
         let preserves = steering.is_none() && request::codex_client(&req);
         // The client's key is checked at the write itself, after every wait for the
@@ -2695,6 +2747,7 @@ impl CodexExecutor {
             credential: view.credential.id.clone(),
             observed,
             usage: req.usage.clone(),
+            effort,
             model: model.clone(),
             wire,
             ack_wait: self.ws.ack_wait,
@@ -2704,7 +2757,8 @@ impl CodexExecutor {
         // The outer error guard must follow the serving socket too: a reused socket
         // may carry the old key while this request's freshly prepared headers do not.
         *secrets = socket_secrets.clone();
-        if let Some((input, initial)) = steering {
+        if let Some((input, mut initial)) = steering {
+            initial.effort.clone_from(&turn.effort);
             // The socket now belongs to this connection; bootstrap buffering does not apply.
             let activity = exec_session.activity.clone();
             let stream =

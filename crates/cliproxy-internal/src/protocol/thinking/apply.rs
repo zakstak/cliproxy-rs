@@ -523,11 +523,16 @@ pub fn extract_thinking_config(body: &[u8], provider: &str) -> Config {
     }
 }
 
+/// The effort the request's own last `configuration_update` sets; empty without one.
+pub(crate) fn configuration_update_effort(body: &[u8]) -> String {
+    effort_from_config(&extract_configuration_update_config(body))
+}
+
 /// `ExtractReasoningEffort`: the source request's effort for usage reporting.
 pub fn extract_reasoning_effort(body: &[u8], provider: &str, model: &str) -> String {
     let provider = provider.trim().go_lower();
     if is_responses_format(&provider) {
-        let effort = effort_from_config(&extract_configuration_update_config(body));
+        let effort = configuration_update_effort(body);
         if !effort.is_empty() {
             return effort;
         }
