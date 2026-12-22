@@ -110,7 +110,8 @@ fn sonnet55(m: &str) -> bool {
     let m = canonical_model(m);
     m == "claude-sonnet-5-5" || m.starts_with("claude-sonnet-5-5-") || m.starts_with("claude-sonnet-5-5[")
 }
-fn sonnet5(m: &str) -> bool {
+/// Sonnet 5, which takes system turns but no mid-conversation tool changes.
+pub(crate) fn sonnet5(m: &str) -> bool {
     let m = canonical_model(m);
     let family = m.split('[').next().unwrap_or(&m);
     // Claude Code 2.1.353 sends mid-conversation-tool-changes for Sonnet 5.6.

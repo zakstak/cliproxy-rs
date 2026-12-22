@@ -164,8 +164,9 @@ pub struct RequestCtx<'a> {
     pub tool_search: bool,
     /// Responses -> Claude: text-only system and developer items after the conversation
     /// starts stay in place as `role: system` turns instead of joining the top-level
-    /// `system`, which keeps the prompt-cache prefix of earlier turns. The Claude
-    /// executor sets it only where such a turn reaches Claude as sent.
+    /// `system`, and so do later `additional_tools` instead of joining `tools`, which
+    /// keeps the prompt-cache prefix of earlier turns. The Claude executor sets it only
+    /// where such a turn reaches Claude as sent.
     pub system_turns: bool,
 }
 

@@ -188,6 +188,14 @@ fn plan(body: &[u8], secret: &str) -> (Vec<(Edit, Span)>, Reverse) {
     } else {
         Vec::new()
     };
+    // Then the tools defined in messages, so one added later never moves an alias.
+    let messages = gj::get(body, "messages");
+    let mut declared = tool_list.clone();
+    for part in messages.array().iter().flat_map(|m| m.get("content").array()) {
+        if part.get("type").str() == "tool_addition" && part.get("tool.type").str() == "tool_definition" {
+            declared.push(part.get("tool.definition"));
+        }
+    }
     let name_of = |tool: &gj::Res<'_>| tool.get("name").str().into_owned();
     let type_of = |tool: &gj::Res<'_>| tool.get("type").str().into_owned();
     // AugmentClaudeBuiltinToolRegistry, then every declared name.
@@ -196,7 +204,7 @@ fn plan(body: &[u8], secret: &str) -> (Vec<(Edit, Span)>, Reverse) {
         .map(str::to_owned)
         .collect();
     let mut protected = HashSet::new();
-    for tool in &tool_list {
+    for tool in &declared {
         let name = name_of(tool);
         if !name.is_empty() {
             reserved.insert(name.clone());
@@ -207,7 +215,7 @@ fn plan(body: &[u8], secret: &str) -> (Vec<(Edit, Span)>, Reverse) {
     }
     let mut forward: HashMap<String, String> = HashMap::new();
     let mut passthrough = Vec::new();
-    for tool in &tool_list {
+    for tool in &declared {
         let name = name_of(tool);
         if is_server_tool_type(&type_of(tool)) || name.is_empty() {
             continue;
@@ -276,7 +284,6 @@ fn plan(body: &[u8], secret: &str) -> (Vec<(Edit, Span)>, Reverse) {
         }
     }
     // 3. History references.
-    let messages = gj::get(body, "messages");
     if messages.exists() && messages.is_array() {
         for (m, msg) in messages.array().iter().enumerate() {
             let content = msg.get("content");

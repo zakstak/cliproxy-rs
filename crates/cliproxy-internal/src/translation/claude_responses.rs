@@ -42,7 +42,8 @@ fn compatible_claude_signature(raw: &[u8]) -> Option<Vec<u8>> {
 /// out as a `role: system` turn right after the next user message instead (Go 27762819):
 /// clients such as Codex add these on later turns, and joining them to the top-level
 /// system would change the cache prefix ahead of every earlier turn. An item no user
-/// message follows stays top-level.
+/// message follows stays top-level. The tools of an `additional_tools` item go the same
+/// way, as `tool_addition` definitions (Go 4f105a70).
 pub(crate) fn convert(
     ctx: &crate::translation::RequestCtx<'_>,
     input: &[u8],
@@ -117,7 +118,44 @@ pub(crate) fn convert(
     let mut emitted_uses: HashSet<Vec<u8>> = HashSet::new();
     let web_search_history = WebSearchHistory::scan(&items);
     let mut started = false;
+    // The number of `additional_tools` items read, and by that number, for each one sent
+    // as a system turn, its slot in `pending.system` and its descriptors.
+    let (mut source, mut late) = (0, HashMap::<usize, (usize, Vec<usize>)>::new());
+    let inline_tools = ctx.system_turns && !crate::providers::claude::betas::sonnet5(model);
+    let forced = matches!(&*root.get("tool_choice.type").bytes(), b"function" | b"custom");
     for (index, item) in items.iter().enumerate() {
+        if item.get("type").str() == "additional_tools" {
+            source += usize::from(item.get("tools").is_array());
+            let first = descriptors.partition_point(|d| d.priority < source);
+            // Anthropic wants a tool in `tools` before any defined in a message, and
+            // documents a forced `tool_choice` only for tools declared there.
+            if !(inline_tools && started && first > 0) || forced {
+                continue;
+            }
+            let (mut orders, mut blocks) = (vec![], vec![]);
+            // ponytail: other tool types stay top-level; place them too once a client
+            // adds one mid-conversation (dated types need their own betas).
+            for d in descriptors[first..].iter().take_while(|d| d.priority == source) {
+                if winners.get(&d.name) != Some(&d.order) || !matches!(&d.kind[..], b"function" | b"custom") {
+                    continue;
+                }
+                let Some(mut tool) = descriptor_to_claude(d, &names.claude_name(&d.name)) else {
+                    continue;
+                };
+                // The breakpoint goes on the block, where the four-marker limit counts it.
+                let block = br#"{"type":"tool_addition","tool":{"type":"tool_definition"}}"#.to_vec();
+                let mut block = common::attach_cache_control(block, &gj::parse(&tool));
+                gj::delete(&mut tool, "cache_control");
+                gj::set_raw(&mut block, "tool.definition", tool);
+                orders.push(d.order);
+                blocks.push(block);
+            }
+            if !blocks.is_empty() {
+                late.insert(source, (pending.system.len(), orders));
+                pending.system(blocks, true);
+            }
+            continue;
+        }
         if is_system_role(&item.get("role")) {
             let blocks = system_item_blocks(item);
             let in_place = ctx.system_turns
@@ -167,11 +205,7 @@ pub(crate) fn convert(
                 if !raw_id.is_empty() {
                     emitted_uses.insert(raw_id);
                 }
-                let mut name = item.get("name").bytes().into_owned();
-                let namespace = trim_space(&item.get("namespace").bytes()).to_vec();
-                if !namespace.is_empty() {
-                    name = qualify_namespace_name(&namespace, &name);
-                }
+                let name = names.call_identity(item, source);
                 let mut tool_use = br#"{"type":"tool_use","id":"","name":"","input":{}}"#.to_vec();
                 gj::set_str(&mut tool_use, "id", &id);
                 gj::set_str(&mut tool_use, "name", names.claude_name(&name));
@@ -190,6 +224,13 @@ pub(crate) fn convert(
                     }
                 }
                 pending.tool_use(tool_use);
+                // Its definition, still waiting for a user message, would come after the call.
+                if let Some(at) = winners.get(&name).map(|&order| descriptors[order].priority)
+                    && let Some((slot, _)) = late.get(&at)
+                    && !std::mem::take(&mut pending.system[*slot]).is_empty()
+                {
+                    late.remove(&at);
+                }
             }
             b"function_call_output" | b"custom_tool_call_output" => {
                 let raw_id = extract_call_id(item);
@@ -245,6 +286,10 @@ pub(crate) fn convert(
             _ => {}
         }
     }
+    pending.flush();
+    // Tools left without a turn are declared at the top level.
+    late.retain(|_, (slot, _)| std::mem::take(&mut pending.system[*slot]).is_empty());
+    let late: HashSet<usize> = late.into_values().flat_map(|(_, orders)| orders).collect();
     let (mut messages, top_level) = pending.finish();
     system.extend(top_level);
     // The structured-output instruction stays the last system block.
@@ -304,7 +349,9 @@ pub(crate) fn convert(
             included.insert(d.name.clone());
             included.insert(name);
         }
-        tools.push(tool);
+        if !late.contains(&d.order) {
+            tools.push(tool);
+        }
     }
     if native && !tools.iter().any(|t| gj::get(t, "name").str() == DEFERRED_ANCHOR_NAME) {
         let at = anchor_index.unwrap_or(tools.len());
@@ -529,8 +576,12 @@ impl Pending {
             self.messages.push(msg);
             if self.role == b"user" {
                 for at in self.queued.drain(..) {
+                    let blocks = std::mem::take(&mut self.system[at]);
+                    if blocks.is_empty() {
+                        continue;
+                    }
                     let mut turn = br#"{"role":"system","content":[]}"#.to_vec();
-                    gj::set_raw(&mut turn, "content", gj::join(&std::mem::take(&mut self.system[at])));
+                    gj::set_raw(&mut turn, "content", gj::join(&blocks));
                     self.messages.push(turn);
                 }
             }
@@ -1306,8 +1357,9 @@ pub(crate) struct Descriptor<'a> {
     pub namespace: Vec<u8>,
     pub kind: Vec<u8>,
     pub tool: Res<'a>,
-    /// 0 top-level tools, 1 additional_tools, [`DISCOVERED`] tool_search_output results.
-    pub priority: u8,
+    /// 0 top-level tools, n the nth additional_tools item, [`DISCOVERED`]
+    /// tool_search_output results.
+    pub priority: usize,
     pub direct: bool,
     pub order: usize,
     /// The Codex client tool_search declaration, which exists only with tool search on.
@@ -1316,25 +1368,27 @@ pub(crate) struct Descriptor<'a> {
 
 /// Tools a tool_search_output loaded rank after every declared tool, so they append to
 /// tools[] in discovery order.
-const DISCOVERED: u8 = 2;
+const DISCOVERED: usize = usize::MAX;
 
 /// responsesToolDescriptors: top-level tools, then additional_tools items, then (with
 /// tool search) the tools tool_search_output items loaded, with namespace children
 /// qualified. While the client tool_search declaration owns its name, declared
 /// `defer_loading` tools stay hidden until a tool_search_output loads them.
 pub(crate) fn tool_descriptors<'a>(root: &Res<'a>, tool_search: bool) -> Vec<Descriptor<'a>> {
-    let mut sources: Vec<(Res<'a>, u8)> = vec![];
+    let mut sources: Vec<(Res<'a>, usize)> = vec![];
     let tools = root.get("tools");
     if tools.is_array() {
         sources.push((tools, 0));
     }
     let input = root.get("input");
     if input.is_array() {
+        let mut additional = 0;
         input.each(|_, item| {
             if item.get("type").str() == "additional_tools" {
                 let tools = item.get("tools");
                 if tools.is_array() {
-                    sources.push((tools, 1));
+                    additional += 1;
+                    sources.push((tools, additional));
                 }
             }
             true
@@ -1383,14 +1437,14 @@ fn client_search_wins(descriptors: &[Descriptor<'_>]) -> bool {
 }
 
 /// appendResponsesToolDescriptors: the descriptors of one tools array.
-fn append_descriptors<'a>(out: &mut Vec<Descriptor<'a>>, tools: &Res<'a>, priority: u8, tool_search: bool) {
+fn append_descriptors<'a>(out: &mut Vec<Descriptor<'a>>, tools: &Res<'a>, priority: usize, tool_search: bool) {
     let add = |out: &mut Vec<Descriptor<'a>>,
                tool: Res<'a>,
                name: Vec<u8>,
                child: Vec<u8>,
                ns: Vec<u8>,
                kind: &[u8],
-               priority: u8,
+               priority: usize,
                direct: bool| {
         if name.is_empty() {
             return;
@@ -1505,7 +1559,8 @@ fn append_descriptors<'a>(out: &mut Vec<Descriptor<'a>>, tools: &Res<'a>, priori
 }
 
 /// responsesToolDescriptorPrecedes: top-level beats additional_tools beats discovered,
-/// direct beats namespaced, then first wins.
+/// direct beats namespaced, then first wins. An earlier additional_tools item beats a
+/// later one, so a tool added later never changes one already sent.
 fn precedes(d: &Descriptor<'_>, c: &Descriptor<'_>) -> bool {
     if d.priority != c.priority {
         d.priority < c.priority
@@ -1695,6 +1750,9 @@ fn descriptor_to_claude(d: &Descriptor<'_>, claude_name: &[u8]) -> Option<Vec<u8
 pub(crate) struct ToolNames {
     to_claude: HashMap<Vec<u8>, Vec<u8>>,
     from_claude: HashMap<Vec<u8>, Vec<u8>>,
+    /// Name, with or without its namespace -> the first declared tool that has it, its
+    /// [`Descriptor::priority`] and that of the second one, which makes it ambiguous.
+    bare: HashMap<Vec<u8>, (Vec<u8>, usize, Option<usize>)>,
 }
 
 fn valid_claude_name(name: &[u8]) -> bool {
@@ -1719,21 +1777,52 @@ impl ToolNames {
         let mut names = ToolNames {
             to_claude: HashMap::new(),
             from_claude: HashMap::new(),
+            bare: HashMap::new(),
         };
         let mut taken: HashSet<Vec<u8>> = HashSet::new();
-        let mut declared = vec![];
+        // One group per source, so a tool added later never renames an earlier one.
+        let mut declared: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+        // A search can load another tool with the same name later, so with one only
+        // returned calls resolve.
+        let searched = descriptors.iter().any(|d| d.client_search || d.priority == DISCOVERED);
         for d in descriptors {
             if winners.get(&d.name) != Some(&d.order) {
                 continue;
             }
+            let from = if searched { usize::MAX } else { d.priority };
+            for bare in [&d.name, &d.child_name].into_iter().take(if d.direct { 1 } else { 2 }) {
+                let first = names.bare.entry(bare.clone());
+                first
+                    .and_modify(|(_, _, until)| *until = until.or(Some(from)))
+                    .or_insert((d.name.clone(), from, None));
+            }
             match d.kind.as_slice() {
-                b"function" | b"custom" => declared.push(d.name.clone()),
+                b"function" | b"custom" => declared.entry(d.priority).or_default().push(d.name.clone()),
                 _ => names.assign(d.name.clone(), d.name.clone(), &mut taken),
             }
         }
-        names.allocate(&declared, &mut taken);
-        names.allocate(&history_tool_identities(root), &mut taken);
+        for group in declared.values() {
+            names.allocate(group, &mut taken);
+        }
+        names.allocate(&history_tool_identities(root, &names), &mut taken);
         names
+    }
+
+    /// The only tool declared up to `source` with this name (Go a2f21893).
+    fn resolve(&self, bare: &[u8], source: usize) -> Option<&Vec<u8>> {
+        let (name, from, until) = self.bare.get(bare)?;
+        (*from <= source && until.is_none_or(|until| source < until)).then_some(name)
+    }
+
+    /// The tool a history call names, among those declared before it: a tool added later
+    /// must not change it.
+    fn call_identity(&self, item: &Res<'_>, source: usize) -> Vec<u8> {
+        let name = item.get("name").bytes().into_owned();
+        let namespace = trim_space(&item.get("namespace").bytes()).to_vec();
+        if !namespace.is_empty() {
+            return qualify_namespace_name(&namespace, &name);
+        }
+        self.resolve(&name, source).cloned().unwrap_or(name)
     }
 
     pub(crate) fn claude_name(&self, identity: &[u8]) -> Vec<u8> {
@@ -1746,6 +1835,8 @@ impl ToolNames {
     pub(crate) fn identity(&self, claude_name: &[u8]) -> Vec<u8> {
         self.from_claude
             .get(claude_name)
+            .filter(|identity| *identity != claude_name)
+            .or_else(|| self.resolve(claude_name, usize::MAX))
             .cloned()
             .unwrap_or_else(|| claude_name.to_vec())
     }
@@ -1805,17 +1896,17 @@ impl ToolNames {
     }
 }
 
-fn history_tool_identities(root: &Res<'_>) -> Vec<Vec<u8>> {
+fn history_tool_identities(root: &Res<'_>, names: &ToolNames) -> Vec<Vec<u8>> {
     let mut ids = vec![];
     let input = root.get("input");
     if input.is_array() {
+        let mut source = 0;
         input.each(|_, item| {
+            if item.get("type").str() == "additional_tools" {
+                source += usize::from(item.get("tools").is_array());
+            }
             if matches!(&*item.get("type").bytes(), b"function_call" | b"custom_tool_call") {
-                let mut name = item.get("name").bytes().into_owned();
-                let namespace = trim_space(&item.get("namespace").bytes()).to_vec();
-                if !namespace.is_empty() {
-                    name = qualify_namespace_name(&namespace, &name);
-                }
+                let name = names.call_identity(&item, source);
                 if !name.is_empty() {
                     ids.push(name);
                 }
