@@ -1287,7 +1287,8 @@ struct TurnCtx {
     native_served: bool,
     /// An earlier turn of this connection completed on the serving upstream socket.
     later: bool,
-    /// The client received a response event of the turn in progress.
+    /// The client received part of the turn's response: a `response.*` event other than
+    /// `response.metadata`, which carries no response content.
     delivered: bool,
     tool_turn: Option<TurnCache>,
 }
@@ -2135,8 +2136,8 @@ impl Connection {
         // the connection's end.
         let duplex = self.duplex.load(Ordering::Acquire);
         let mut duplex_established = false;
-        // Responses a duplex stream started and has not ended.
-        let mut running = 0_usize;
+        // Responses a duplex stream started and has not ended, by ID.
+        let mut running = std::collections::HashSet::new();
         // The last payload sent was an upstream context-window `response.failed`, which
         // the executor follows with its own classified error (`preserved_failure`).
         let mut preserved_event = false;
@@ -2258,7 +2259,6 @@ impl Connection {
                 if kind == "response.created" {
                     duplex_established = duplex;
                     completed = false;
-                    running += 1;
                     turn.reset();
                 }
                 turn.collect(&payload);
@@ -2294,12 +2294,19 @@ impl Connection {
                 // `response.incomplete`; the connection stays open for the next request.
                 let ends = native_terminal.unwrap_or(completion || kind == "response.incomplete");
                 if duplex && (ends || kind == "response.failed") {
-                    // The connection's next turn runs in this same stream.
-                    running = running.saturating_sub(1);
+                    // The connection's next turn runs in this same stream. A failure that
+                    // rejects a create names no running response.
+                    running.remove(native_id.as_deref().unwrap_or_default());
                     ctx.later = true;
-                    ctx.delivered = running > 0;
-                } else if kind.starts_with("response.") && !kind.starts_with("response.steer.") {
+                    ctx.delivered = !running.is_empty();
+                } else if kind.starts_with("response.")
+                    && kind != "response.metadata"
+                    && !kind.starts_with("response.steer.")
+                {
                     ctx.delivered = true;
+                    if duplex && kind == "response.created" {
+                        running.insert(native_id.clone().unwrap_or_default());
+                    }
                 }
                 if ends {
                     // The executor also admits later frames after a first terminal

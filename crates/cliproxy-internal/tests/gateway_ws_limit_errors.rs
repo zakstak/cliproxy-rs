@@ -640,15 +640,19 @@ fn requests(proxy: &Proxy) -> (usize, usize) {
 /// #314: a later turn that reaches its account's limit before any of it was delivered
 /// closes with 1012 while another account can serve it, whether it continues a response
 /// or starts one, with and without response steering. The account already cools, so the
-/// client's replay on a new connection goes to the other account at once. The rate-limit
-/// notice ahead of the failure is no part of the turn.
+/// client's replay on a new connection goes to the other account at once. Metadata and
+/// rate-limit notices ahead of the failure carry no response content.
 #[tokio::test]
 async fn a_later_turn_at_its_limit_replays_on_another_account() {
     let keys = [("sk-fake-a", true), ("sk-fake-b", true)];
+    let metadata = json!({"type": "response.metadata", "headers": {"openai-model": MODEL}}).to_string();
     let notice = json!({"type": "codex.rate_limits", "plan_type": "plus"}).to_string();
     for turn in LATER_TURNS {
         for (shape, failure) in account_failures(now() + 7200) {
-            for events in [vec![failure.clone()], vec![notice.clone(), failure.clone()]] {
+            for events in [
+                vec![failure.clone()],
+                vec![metadata.clone(), notice.clone(), failure.clone()],
+            ] {
                 let name = format!("(steering, continuation)={turn:?} {shape} events={}", events.len());
                 let (proxy, frames) = later_turn(&keys, true, turn, &events).await;
                 assert!(
@@ -714,6 +718,14 @@ async fn a_steered_turn_replays_only_when_no_response_runs() {
         // Each create's reply after the first turn, and the last event of it.
         for (creates, replay) in [
             (vec![(vec![created("resp_2")], "response.created")], false),
+            // `resp_2` still runs when another create is rejected on its own.
+            (
+                vec![
+                    (vec![created("resp_2")], "response.created"),
+                    (vec![failed.replace("resp_2", "resp_x")], "response.failed"),
+                ],
+                false,
+            ),
             // `resp_3` starts before `resp_2` ends and still runs.
             (
                 vec![

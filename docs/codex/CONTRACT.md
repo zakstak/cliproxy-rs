@@ -832,8 +832,9 @@ and the continuation never moves to another socket or account.
 A connection's first turn fails over before anything is delivered. A later turn that its
 account's subscription limit rejects does not, whether it is a continuation or a new
 `response.create`, with or without `codex.response-steering` (#314). A Codex client's
-connection closes with 1012 when another account can serve the model and no `response.*`
-event of that turn reached the client. The account's cooldown is recorded before the
+connection closes with 1012 when another account can serve the model and no part of that
+turn's response reached the client: no `response.*` event but `response.metadata`, which,
+like a `codex.rate_limits` notice, carries no response content. The account's cooldown is recorded before the
 close, so the client's replay on a new connection goes to another account, and the proxy
 sends nothing twice. Otherwise the client gets the structured limit error. A response
 still running on a steering connection counts as delivered.
