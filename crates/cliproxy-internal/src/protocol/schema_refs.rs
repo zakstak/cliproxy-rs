@@ -20,11 +20,12 @@ pub fn inline_local_refs(schema: &[u8]) -> Vec<u8> {
 /// anchors, dynamic or non-local references, whose meaning depends on where they stand.
 /// Nothing is expanded, so references outside a cycle stay and the result stays small.
 ///
-/// ponytail: a schema or reference chain nested past [`gj::WALK_DEPTH_LIMIT`] is left as it
-/// is, and so is a cycle through a percent-encoded pointer, which `resolve_pointer` does not
-/// decode. Walk on a heap stack, and decode there, to lift these.
+/// ponytail: a schema with a percent-encoded pointer, or whose values or references nest
+/// past [`gj::WALK_DEPTH_LIMIT`], is left as it is. Decode the pointer, and walk on a heap
+/// stack, to lift these.
 pub fn break_ref_cycles(schema: &[u8]) -> Option<Vec<u8>> {
-    if !contains_seq(schema, br#""$ref""#) {
+    // `\u` may spell the keyword with an escape.
+    if !contains_seq(schema, br#""$ref""#) && !contains_seq(schema, br"\u") {
         return None;
     }
     let root = GoValue::parse(schema)?;
@@ -39,21 +40,93 @@ pub fn break_ref_cycles(schema: &[u8]) -> Option<Vec<u8>> {
             _ => {}
         }
     }
+    let mut parents = HashMap::new();
+    let mut starts = Vec::new();
+    let mut pending = vec![(&root, None)];
+    while let Some((value, parent)) = pending.pop() {
+        if let GoValue::Object(node) = value
+            && node.iter().any(|(key, item)| match (key.as_str(), item) {
+                ("$id" | "$anchor" | "$dynamicAnchor" | "$recursiveAnchor" | "$dynamicRef" | "$recursiveRef", _) => {
+                    true
+                }
+                ("$ref", GoValue::String(r)) => r != "#" && !r.starts_with("#/") || r.contains('%'),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        if parent.is_none() {
+            starts.push(value);
+        }
+        parents.insert(std::ptr::from_ref(value), parent);
+        pending.extend(subschemas(value).map(|(applied, item)| (item, applied.then_some(value))));
+    }
     let mut cycles = Cycles {
         root: &root,
+        parents,
         open: HashSet::new(),
         done: HashSet::new(),
         cuts: HashMap::new(),
     };
-    cycles.visit(&root, 0)?;
+    for start in starts {
+        cycles.visit(start, 0)?;
+    }
     (!cycles.cuts.is_empty()).then(|| cycles.cut(&root).marshal_no_html())
 }
 
-/// A depth-first walk over subschemas and the local references between them. Values are
-/// identified by their address in `root`, which does not change during the walk.
+/// The values directly below `value` that may be schemas, each with whether `value` applies
+/// it. A definition, or the value of an unknown keyword, only applies where it is referenced.
+fn subschemas(value: &GoValue) -> impl Iterator<Item = (bool, &GoValue)> {
+    let mut out = Vec::new();
+    match value {
+        GoValue::Array(items) => out.extend(items.iter().map(|item| (true, item))),
+        GoValue::Object(node) => {
+            for (key, item) in node {
+                let definitions = matches!(key.as_str(), "$defs" | "definitions");
+                match item {
+                    _ if is_literal_value_keyword(key.as_bytes()) || key == "dependentRequired" => {}
+                    GoValue::Object(names) if is_name_map_keyword(key) => {
+                        out.extend(names.values().map(|schema| (!definitions, schema)));
+                    }
+                    _ => out.push((is_applicator(key), item)),
+                }
+            }
+        }
+        _ => {}
+    }
+    out.into_iter()
+}
+
+/// The keywords that apply the schema, or the schemas, they hold directly.
+fn is_applicator(key: &str) -> bool {
+    matches!(
+        key,
+        "items"
+            | "prefixItems"
+            | "additionalItems"
+            | "unevaluatedItems"
+            | "contains"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "propertyNames"
+            | "contentSchema"
+            | "allOf"
+            | "anyOf"
+            | "oneOf"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+    )
+}
+
+/// A depth-first walk along applied subschemas and local references. Values are identified
+/// by their address in `root`, which does not change during the walk.
 struct Cycles<'a> {
     root: &'a GoValue,
-    /// The values being walked and every value that contains one of them: a reference to
+    /// Every schema, with the one that applies it.
+    parents: HashMap<*const GoValue, Option<&'a GoValue>>,
+    /// The schemas being walked and every schema that applies one of them: a reference to
     /// any of these leads back to itself.
     open: HashSet<*const GoValue>,
     done: HashSet<*const GoValue>,
@@ -62,7 +135,7 @@ struct Cycles<'a> {
 }
 
 impl<'a> Cycles<'a> {
-    /// `None` when the schema must be left as it is.
+    /// `None` when the walk nests too deep.
     fn visit(&mut self, value: &'a GoValue, depth: usize) -> Option<()> {
         let id = std::ptr::from_ref(value);
         if depth > gj::WALK_DEPTH_LIMIT {
@@ -72,47 +145,15 @@ impl<'a> Cycles<'a> {
             return Some(());
         }
         self.open.insert(id);
-        match value {
-            GoValue::Array(items) => {
-                for item in items {
-                    self.visit(item, depth + 1)?;
-                }
+        if let GoValue::Object(node) = value
+            && let Some(GoValue::String(reference)) = node.get("$ref")
+        {
+            self.follow(id, reference, depth)?;
+        }
+        for (applied, item) in subschemas(value) {
+            if applied {
+                self.visit(item, depth + 1)?;
             }
-            GoValue::Object(node) => {
-                if [
-                    "$id",
-                    "$anchor",
-                    "$dynamicAnchor",
-                    "$recursiveAnchor",
-                    "$dynamicRef",
-                    "$recursiveRef",
-                ]
-                .iter()
-                .any(|key| node.contains_key(*key))
-                {
-                    return None;
-                }
-                if let Some(GoValue::String(reference)) = node.get("$ref") {
-                    if reference != "#" && !reference.starts_with("#/") {
-                        return None;
-                    }
-                    self.follow(id, reference, depth)?;
-                }
-                for (key, item) in node {
-                    match item {
-                        _ if is_literal_value_keyword(key.as_bytes()) => {}
-                        GoValue::Object(names) if is_name_map_keyword(key) => {
-                            self.open.insert(item);
-                            for schema in names.values() {
-                                self.visit(schema, depth + 1)?;
-                            }
-                            self.open.remove(&std::ptr::from_ref(item));
-                        }
-                        _ => self.visit(item, depth + 1)?,
-                    }
-                }
-            }
-            _ => {}
         }
         self.open.remove(&id);
         self.done.insert(id);
@@ -120,18 +161,29 @@ impl<'a> Cycles<'a> {
     }
 
     fn follow(&mut self, from: *const GoValue, reference: &'a str, depth: usize) -> Option<()> {
-        let Some(mut containers) = pointer_path(self.root, reference) else {
-            return Some(());
+        let target = match reference {
+            "#" => Some(self.root),
+            _ => resolve_pointer(self.root, reference),
         };
-        let target = containers.pop()?;
+        let Some((target, parent)) = target.and_then(|t| Some((t, *self.parents.get(&std::ptr::from_ref(t))?))) else {
+            return Some(()); // Not a schema of this document.
+        };
         if self.open.contains(&std::ptr::from_ref(target)) {
             self.cuts.insert(from, (reference, target));
             return Some(());
         }
-        containers.retain(|value| self.open.insert(*value));
+        let mut opened = Vec::new();
+        let mut next = parent;
+        while let Some(value) = next {
+            let id = std::ptr::from_ref(value);
+            if self.open.insert(id) {
+                opened.push(id);
+            }
+            next = self.parents[&id];
+        }
         self.visit(target, depth + 1)?;
-        for value in containers {
-            self.open.remove(&std::ptr::from_ref(value));
+        for id in opened {
+            self.open.remove(&id);
         }
         Some(())
     }
@@ -505,14 +557,8 @@ fn resolve_schema_entry(
 }
 
 fn resolve_pointer<'a>(root: &'a GoValue, reference: &str) -> Option<&'a GoValue> {
-    pointer_path(root, reference)?.pop()
-}
-
-/// The target of `#` or a `#/` pointer, after every value that contains it, `root` first.
-fn pointer_path<'a>(root: &'a GoValue, reference: &str) -> Option<Vec<&'a GoValue>> {
     let mut current = root;
-    let mut path = vec![root];
-    for raw in reference.strip_prefix("#/").into_iter().flat_map(|p| p.split('/')) {
+    for raw in reference["#/".len()..].split('/') {
         let part = String::from_utf8(pointer_unescape(raw.as_bytes())).unwrap_or_default();
         current = match current {
             GoValue::Object(map) => map.get(&part)?,
@@ -522,9 +568,8 @@ fn pointer_path<'a>(root: &'a GoValue, reference: &str) -> Option<Vec<&'a GoValu
             }
             _ => return None,
         };
-        path.push(current);
     }
-    Some(path)
+    Some(current)
 }
 
 fn cyclic_ref_fallback(node: &Map, target: &GoValue, reference: &str) -> Map {

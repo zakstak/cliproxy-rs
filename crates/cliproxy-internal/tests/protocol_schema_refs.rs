@@ -131,6 +131,10 @@ fn every_kind_of_local_cycle_ends() {
             "a": {"anyOf": [{"type": "string"}, {"$ref": "#/definitions/b"}]},
             "b": {"$ref": "#/definitions/a", "properties": {"b": {"$ref": "#/definitions/b"}}}
         }}),
+        // Definitions kept under a keyword JSON Schema does not know.
+        json!({"components": {"schemas": {"a": {"items": {"$ref": "#/components/schemas/a"}}}}}),
+        // Names that are not keywords.
+        json!({"items": {"$ref": "#"}, "dependentRequired": {"$id": ["a"]}}),
         // A property may be named like a keyword.
         json!({"properties": {"default": {"items": {"$ref": "#"}}, "$id": {"type": "string"}, "$ref": {"$ref": "#"}}}),
     ] {
@@ -165,6 +169,11 @@ fn schemas_that_are_not_simple_local_cycles_are_left_alone() {
         // Client data, not a reference.
         json!({"properties": {"x": {"default": {"$ref": "#"}, "enum": [{"$ref": "#"}]}}}),
         json!({"$ref": "#/$defs/missing"}),
+        // A definition refers to the schema that holds it, which does not apply it.
+        json!({"type": "string", "minLength": 2, "$defs": {"alias": {"$ref": "#"}}}),
+        json!({"properties": {"x": {"type": "string", "$defs": {"alias": {"$ref": "#/properties/x"}}}, "y": {"$ref": "#/properties/x/$defs/alias"}}}),
+        // `%20` names the property ` `, so this is no cycle.
+        json!({"properties": {" ": {"type": "string"}, "%20": {"$ref": "#/properties/%20"}}}),
     ] {
         assert_eq!(break_cycles(&schema), None, "{schema}");
     }
