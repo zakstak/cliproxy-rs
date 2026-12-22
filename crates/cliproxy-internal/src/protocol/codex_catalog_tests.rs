@@ -21,7 +21,18 @@ fn model() -> Value {
 
 #[test]
 fn catalog_reports_available_models_and_version_supported_capabilities() {
-    let available = [json!({"id":"custom","display_name":"Operator model","description":"Operator description","max_context_length":16384,"thinking":{"levels":["low","medium","max","ultra"]}}), json!({"id":"gpt-image-2.5"}), json!({"id":""})]
+    // `ultra` is a mode; an operator's own levels may still list it. `persistent` is a
+    // mode this proxy does not list.
+    for thinking in [
+        json!({"levels":["low","medium","max"],"modes":["ultra","persistent"]}),
+        json!({"levels":["low","medium","max","ultra"]}),
+    ] {
+        catalog_lists_the_efforts_of(&thinking);
+    }
+}
+
+fn catalog_lists_the_efforts_of(thinking: &Value) {
+    let available = [json!({"id":"custom","display_name":"Operator model","description":"Operator description","max_context_length":16384,"thinking":thinking}), json!({"id":"gpt-image-2.5"}), json!({"id":""})]
         .map(|v| GoValue::from_json(&v).into_object().unwrap());
     for version in ["0.143.99", "0.144.0"] {
         let output = build_response(&available, &CatalogRegistry, None, None, None, true, version);
@@ -39,14 +50,31 @@ fn catalog_reports_available_models_and_version_supported_capabilities() {
             .iter()
             .map(|v| v["effort"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert!(efforts.contains(&"low") && efforts.contains(&"medium"));
-        assert_eq!(efforts.contains(&"max"), version == "0.144.0");
-        assert_eq!(efforts.contains(&"ultra"), version == "0.144.0");
+        let expected: &[&str] = if version == "0.144.0" {
+            &["low", "medium", "max", "ultra"]
+        } else {
+            &["low", "medium"]
+        };
+        assert_eq!(efforts, expected);
+        assert_eq!(custom["default_reasoning_level"], "medium");
         assert_eq!(
             models.iter().find(|m| m["slug"] == "gpt-image-2.5").unwrap()["visibility"],
             "hide"
         );
     }
+}
+
+/// A model several providers serve keeps the levels and modes they share.
+#[test]
+fn shared_models_keep_the_modes_every_provider_declares() {
+    let support = |modes: &[&str]| ThinkingSupport {
+        levels: vec!["low".into()],
+        modes: modes.iter().map(|m| (*m).to_owned()).collect(),
+        ..Default::default()
+    };
+    let shared = |a: &[&str], b: &[&str]| intersect_thinking(&support(a), &support(b)).modes;
+    assert_eq!(shared(&["ultra", "persistent"], &["ultra"]), ["ultra"]);
+    assert!(shared(&["ultra"], &[]).is_empty());
 }
 
 #[test]

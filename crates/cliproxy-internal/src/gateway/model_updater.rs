@@ -3,9 +3,10 @@
 //! the Devin provider, issue #49). Each reads its
 //! effective source ([`effective_sources`]) now and every three hours, validates what it
 //! read, and publishes it only while that source is still the configured one. A failed
-//! read or an invalid catalog keeps the last valid one. A config reload that changes a
-//! source switches the updater at once; a read still running for the old source is
-//! dropped.
+//! read or an invalid catalog keeps the last valid one and is tried again after 30
+//! seconds, then at doubling intervals up to 10 minutes (Go waits the three hours). A
+//! config reload that changes a source switches the updater at once; a read still
+//! running for the old source is dropped.
 //!
 //! A source is an absolute local path, an http(s) URL, empty for the router-for-me
 //! downloads, `embed` (the catalog built into the binary, published once) or `disabled`
@@ -55,6 +56,9 @@ const CODEX_URLS: [&str; 2] = [
 
 /// Go `ModelsRefreshInterval`.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 3600);
+/// The wait after a failed read, doubled after each further failure up to [`RETRY_MAX`].
+const RETRY_MIN: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 /// Go `maxCodexClientModelsSize`, the cap on every catalog read.
 const MAX_SIZE: usize = 8 << 20;
 // ponytail: Go's DefaultClient has no timeout, so a stalled source holds its updater
@@ -338,15 +342,19 @@ impl Updater {
         let this = self.clone();
         tokio::spawn(async move {
             let run = async {
-                this.refresh(&token, &source, &proxy, generation).await;
-                if source == EMBED {
-                    return;
-                }
-                let start = tokio::time::Instant::now() + REFRESH_INTERVAL;
-                let mut ticker = tokio::time::interval_at(start, REFRESH_INTERVAL);
+                let mut retry = RETRY_MIN;
                 loop {
-                    ticker.tick().await;
-                    this.refresh(&token, &source, &proxy, generation).await;
+                    let current = this.refresh(&token, &source, &proxy, generation).await;
+                    if source == EMBED {
+                        return;
+                    }
+                    if current {
+                        retry = RETRY_MIN;
+                        tokio::time::sleep(REFRESH_INTERVAL).await;
+                    } else {
+                        tokio::time::sleep(retry).await;
+                        retry = (retry * 2).min(RETRY_MAX);
+                    }
                 }
             };
             token.run_until_cancelled(run).await;
@@ -388,8 +396,9 @@ impl Updater {
         })
     }
 
-    /// Go `catalogUpdater.refresh`: publishes only while `generation` is current.
-    async fn refresh(&self, token: &CancellationToken, source: &str, proxy: &Proxy, generation: u64) {
+    /// Go `catalogUpdater.refresh`: publishes only while `generation` is current. False
+    /// when the read failed or its catalog was rejected.
+    async fn refresh(&self, token: &CancellationToken, source: &str, proxy: &Proxy, generation: u64) -> bool {
         let seq = self.begin();
         let read = match (self.fetch)(source.to_owned(), proxy.clone()).await {
             Ok(read) => read,
@@ -397,14 +406,16 @@ impl Updater {
                 if !token.is_cancelled() {
                     tracing::warn!("model catalog refresh failed; keeping last valid catalog");
                 }
-                return;
+                return false;
             }
         };
-        if let Ok(changed) = self.publish_if_current(token, generation, seq, &read.data)
+        let published = self.publish_if_current(token, generation, seq, &read.data);
+        if let Ok(changed) = &published
             && !changed.is_empty()
         {
             tracing::info!("model catalog updated, changes detected for providers: {changed:?}");
         }
+        !matches!(published, Err(Fence::Rejected))
     }
 
     /// Go `catalogUpdater.refreshOnDemandWithProxy`: one read of the current source,
@@ -1092,6 +1103,56 @@ mod tests {
         u.wake();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!((source(&u), reads.load(Ordering::SeqCst)), (DISABLED.to_owned(), 0));
+    }
+
+    /// A failed or rejected read is tried again after 30 seconds, then after twice as long
+    /// up to 10 minutes. The three-hour schedule runs from the read that succeeds, and a
+    /// later failure starts from 30 seconds again. A source change and shutdown stop the
+    /// retries (issue #317).
+    #[tokio::test(start_paused = true)]
+    async fn failed_reads_are_retried_until_one_succeeds() {
+        let script = [
+            "down", "down", "down", "down", "rejected", "down", "down", "ok", "down", "ok",
+        ];
+        let started = tokio::time::Instant::now();
+        let (tx, mut reads) = unbounded_channel();
+        let count = AtomicU64::new(0);
+        let fetch: Fetch = Arc::new(move |source, _| {
+            tx.send((source.clone(), started.elapsed().as_secs())).unwrap();
+            let outcome = match source.as_str() {
+                "scripted" => script[count.fetch_add(1, Ordering::SeqCst) as usize],
+                _ => "down",
+            };
+            Box::pin(async move {
+                match outcome {
+                    "down" => Err(Unavailable { source }),
+                    outcome => Ok(served(source, outcome.into())),
+                }
+            })
+        });
+        let publish: Publish = Box::new(|data| match data {
+            b"ok" => Ok(Vec::new()),
+            _ => Err("invalid".into()),
+        });
+        let u = Updater::new(fetch, publish);
+        let lifetime = Lifetime::new();
+        u.configure(&lifetime, "scripted", &Proxy::Inherit, false);
+        let mut at = 0;
+        for wait in [0, 30, 60, 120, 240, 480, 600, 600, 3 * 3600, 30] {
+            at += wait;
+            assert_eq!(reads.recv().await.unwrap(), ("scripted".to_owned(), at));
+        }
+
+        for source in ["down", "other"] {
+            u.configure(&lifetime, source, &Proxy::Inherit, false);
+            for wait in [0, 30] {
+                at += wait;
+                assert_eq!(reads.recv().await.unwrap(), (source.to_owned(), at));
+            }
+        }
+        lifetime.token.cancel();
+        tokio::time::sleep(REFRESH_INTERVAL * 2).await;
+        assert!(reads.try_recv().is_err(), "a read ran after shutdown");
     }
 
     /// K1 (#68): when catalog discovery is unavailable (every default source refuses

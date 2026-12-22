@@ -751,7 +751,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -787,7 +789,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -822,7 +826,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -1175,7 +1181,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -1211,7 +1219,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -1246,7 +1256,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -1599,7 +1611,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -1635,7 +1649,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },
@@ -1670,7 +1686,9 @@
           "medium",
           "high",
           "xhigh",
-          "max",
+          "max"
+        ],
+        "modes": [
           "ultra"
         ]
       },

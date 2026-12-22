@@ -66,17 +66,15 @@ fn open(steps: Vec<Step>) -> Option<Steps> {
     )
 }
 
-/// A Chat Completions client's stream over `held` then `rest`, reporting to the returned
-/// record.
-fn chat_stream(held: Vec<Step>, rest: Option<Steps>) -> (ExecStream, std::sync::Arc<Settled>) {
-    let settled = std::sync::Arc::new(Settled::default());
-    let body = Bytes::from_static(br#"{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}],"stream":true}"#);
-    let req = ExecRequest {
+/// A request of `format` for `model`, reporting to `settled`.
+fn request(format: Format, model: &str, body: &str, settled: &std::sync::Arc<Settled>) -> ExecRequest {
+    let body = Bytes::copy_from_slice(body.as_bytes());
+    ExecRequest {
         operation: Operation::Generate,
-        source_format: Format::OpenAI,
-        response_format: Format::OpenAI,
-        requested_model: "gpt-5.5".into(),
-        model: "gpt-5.5".into(),
+        source_format: format,
+        response_format: format,
+        requested_model: model.into(),
+        model: model.into(),
         original_body: body.clone(),
         body,
         stream: true,
@@ -94,7 +92,65 @@ fn chat_stream(held: Vec<Step>, rest: Option<Steps>) -> (ExecStream, std::sync::
             source: "authorization",
             provider: String::new(),
         },
+    }
+}
+
+/// `ultra` is a Codex client mode, so a translated request that asks for it is refused
+/// whichever way the serving model's thinking support is known: the built-in catalog, a
+/// refreshed one (`modes`), an operator's levels that still list it, a model without a
+/// definition, or a suffix that names no level. A real level is still sent.
+#[test]
+fn ultra_is_refused_and_never_sent_as_an_effort() {
+    let resolved = |thinking: serde_json::Value| {
+        let raw = serde_json::json!({"id":"gpt-6.2-sol","type":"openai","thinking":thinking});
+        Some(crate::execution::ResolvedModel {
+            info: crate::catalog::ModelInfo::from_raw(raw.as_object().unwrap().clone()).unwrap(),
+            source: crate::execution::ResolvedSource::ApiKey,
+        })
     };
+    let live = serde_json::json!({"levels":["low","max"],"modes":["ultra","persistent"]});
+    let legacy = serde_json::json!({"levels":["low","max","ultra"]});
+    let cases = [
+        ("gpt-6.2-sol", None),
+        ("gpt-6.2-sol", resolved(live)),
+        ("gpt-6.2-sol", resolved(legacy)),
+        ("unlisted-model", None),
+        ("gpt-6.2-sol(unknown)", None),
+    ];
+    for (model, resolved) in cases {
+        for (format, body) in [
+            (
+                Format::OpenAI,
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"EFFORT"}"#,
+            ),
+            (
+                Format::Claude,
+                r#"{"model":"m","max_tokens":9,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"EFFORT"}}"#,
+            ),
+        ] {
+            let send = |effort: &str| {
+                let mut req = request(format, model, &body.replace("EFFORT", effort), &Default::default());
+                req.resolved_model.clone_from(&resolved);
+                upstream_body(&req, "gpt-6.2-sol")
+            };
+            for effort in ["ultra", "Ultra"] {
+                let error = send(effort).expect_err("ultra is refused");
+                assert_eq!(error.status, 400, "{model} {format:?}");
+                let text = String::from_utf8_lossy(&error.body);
+                assert!(text.contains("ultra"), "{model} {format:?}: {text}");
+            }
+            let sent: serde_json::Value = serde_json::from_str(&send("max").unwrap()).unwrap();
+            assert_eq!(sent["reasoning"]["effort"], "max", "{model} {format:?}");
+        }
+    }
+}
+
+/// A Chat Completions client's stream over `held` then `rest`, reporting to the returned
+/// record.
+fn chat_stream(held: Vec<Step>, rest: Option<Steps>) -> (ExecStream, std::sync::Arc<Settled>) {
+    let settled = std::sync::Arc::new(Settled::default());
+    let body = r#"{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let req = request(Format::OpenAI, "gpt-5.5", body, &settled);
     let translated = r#"{"model":"gpt-5.5","stream":true,"input":[]}"#;
     (client_stream(&req, translated, held.into(), rest), settled)
 }
