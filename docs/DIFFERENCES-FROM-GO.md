@@ -375,10 +375,11 @@ Go, cliproxy-rs does this only when
 plainly allow the request: a listed model (Opus and Haiku 4.5+, Sonnet 4.6+, Fable,
 Mythos), a closed schema of supported keywords with every property required, and no web
 search, citations or assistant prefill. Any other request keeps the instruction, so a
-schema Claude would refuse still works. `json_object` keeps its instruction too. On
-Claude 5.6 models the output can stop with `schema_enforcement_failed`, which Chat
-reports as `finish_reason: "length"` and Responses as `response.incomplete` with
-`"max_output_tokens"`.
+schema Claude would refuse still works. `json_object` keeps its instruction too.
+Payload rules run afterwards and stay final: one that removes `output_config` now also
+removes the schema. On Claude 5.6 models the output can stop with
+`schema_enforcement_failed`, which Chat reports as `finish_reason: "length"` and
+Responses as `response.incomplete` with `"max_output_tokens"`.
 
 ## Tool outputs, documents and media in translation
 

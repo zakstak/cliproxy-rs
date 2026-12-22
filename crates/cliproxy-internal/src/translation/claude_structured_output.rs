@@ -8,9 +8,9 @@
 //! A request Anthropic might refuse keeps the instruction text it already has, so only
 //! what those pages allow outright is sent natively.
 
+use crate::catalog::claude_family_ids;
 use crate::protocol::json::{self as gj, Kind, Res};
-use crate::text::GoStr;
-use crate::translation::{claude_responses::rejects_assistant_prefill, common};
+use crate::translation::common;
 use serde_json::{Map, Value};
 
 /// Sends `format`'s schema as `output_config.format` in `out`, a finished Claude request
@@ -51,13 +51,33 @@ pub(crate) fn apply(out: &mut Vec<u8>, model: &str, format: &Res<'_>) {
     gj::set_raw(out, "output_config.format.schema", schema);
 }
 
-/// The models the page lists: Opus and Haiku 4.5+, Sonnet 4.6+, Fable and Mythos.
+/// The models the page lists, without snapshot dates. A name outside it, such as a
+/// gateway's own, keeps the instruction, so a new model is added here.
+const MODELS: [&str; 20] = [
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-mythos-preview",
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5",
+];
+
 fn supported(model: &str) -> bool {
-    let name = model.go_lower().replace('.', "-");
-    rejects_assistant_prefill(model)
-        || ["opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "haiku-4-5", "mythos"]
-            .iter()
-            .any(|family| name.contains(&format!("claude-{family}")))
+    MODELS.contains(&model) || claude_family_ids(model).iter().any(|id| MODELS.contains(id))
 }
 
 const TYPES: [&str; 7] = ["object", "array", "string", "integer", "number", "boolean", "null"];
@@ -133,11 +153,12 @@ impl Limits {
                     Value::Array(branches) if keyword == "anyOf" => {
                         !branches.is_empty() && branches.iter().all(|branch| self.schema(root, branch))
                     }
+                    // A plain definition name only: no path or escape to resolve.
                     Value::String(target) if keyword == "$ref" => ["$defs", "definitions"]
                         .iter()
                         .find_map(|group| {
-                            root.get(*group)?
-                                .get(target.strip_prefix("#/")?.strip_prefix(group)?.strip_prefix('/')?)
+                            let name = target.strip_prefix("#/")?.strip_prefix(group)?.strip_prefix('/')?;
+                            root.get(*group)?.get(name).filter(|_| !name.contains(['/', '~', '%']))
                         })
                         .is_some_and(|definition| self.schema(root, definition)),
                     _ => false,
@@ -260,7 +281,7 @@ mod tests {
         for (model, want) in [
             ("claude-sonnet-4-6", true),
             ("claude-opus-4-5-20251101", true),
-            ("claude-opus-4.8", true),
+            ("claude-opus-5-5[1m]", true),
             ("claude-haiku-4-5-20251001", true),
             ("claude-fable-5-2", true),
             ("claude-mythos-5-2", true),
@@ -269,6 +290,7 @@ mod tests {
             ("claude-opus-4-1-20250805", false),
             ("claude-sonnet-4-20250514", false),
             ("claude-3-7-sonnet-20250219", false),
+            ("claude-opus-4-5-custom", false),
             ("some-gateway-model", false),
         ] {
             assert_eq!(native(&chat(model, answer(), json!({}))), want, "chat {model}");
@@ -341,6 +363,11 @@ mod tests {
             (object(json!({"$ref":"http://example.test/s"})), false),
             (object(json!({"$ref":"#/$defs/missing"})), false),
             (refs("$defs", object(json!({"$ref":"#/$defs/node"}))), false),
+            (
+                json!({"type":"object","properties":{"x":{"$ref":"#/$defs/a~1b"}},"required":["x"],"additionalProperties":false,
+                    "$defs":{"a~1b":{"type":"string"},"a/b":{"$ref":"#/$defs/a~1b"}}}),
+                false,
+            ),
             (with("$defs", json!({"unused":{"not":{}}})), false),
             (object(json!({})), false),
             (object(json!(true)), false),

@@ -451,7 +451,7 @@ fn ends_with_paused_server_tool(message: &[u8]) -> bool {
 /// claudeModelRejectsAssistantPrefill: Fable, Opus, Sonnet and Haiku 5+ (Haiku since
 /// 911f49cb) and Sonnet 4.6+, after any
 /// provider namespace and `claude-` prefix. Eight-digit snapshot dates are not versions.
-pub(crate) fn rejects_assistant_prefill(model: &str) -> bool {
+fn rejects_assistant_prefill(model: &str) -> bool {
     let model = model.trim().go_lower();
     let model = model.rsplit('/').next().unwrap_or_default();
     let model = model.strip_prefix("claude-").unwrap_or(model).replace('.', "-");
