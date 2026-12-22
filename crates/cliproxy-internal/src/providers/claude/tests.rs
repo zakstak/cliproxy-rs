@@ -909,6 +909,123 @@ async fn caller_cache_ttls_survive_cloaking() {
     }
 }
 
+/// #312: cloaking puts an unscoped marker ahead of the caller's `scope: "global"` one,
+/// which Anthropic refuses: global is valid only while every earlier marker is global.
+/// Only `scope` goes; a layout that is already valid keeps it.
+#[tokio::test]
+async fn global_cache_scope_never_follows_a_narrower_marker() {
+    let cfg = Config::parse("").unwrap();
+    let oauth = harness_credential();
+    let mut key = harness_credential();
+    key.attributes.insert("api_key".into(), "local-api-key".into());
+    let global = serde_json::json!({"type":"ephemeral","ttl":"1h","scope":"global"});
+    let hour = serde_json::json!({"type":"ephemeral","ttl":"1h"});
+    for model in ["claude-sonnet-4-6", "claude-opus-5"] {
+        for (count, stream) in [(false, false), (false, true), (true, false)] {
+            let name = format!("{model} count={count} stream={stream}");
+            let body = |tool: Option<&Value>| {
+                let mut body = serde_json::json!({"model":model,"max_tokens":128,"stream":stream,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"system":[{"type":"text","text":"House rules","cache_control":global}],"messages":[{"role":"user","content":"Keep this prefix"}]});
+                if let Some(marker) = tool {
+                    body["tools"][0]["cache_control"] = marker.clone();
+                }
+                body.to_string()
+            };
+            for (credential, tool, want) in [
+                // Counting adds no identity block, so the caller's tool marker leads there.
+                (&oauth, Some(&hour), &hour),
+                (&oauth, None, if count { &global } else { &hour }),
+                // An API key is not cloaked: only the caller's own markers decide.
+                (&key, Some(&hour), &hour),
+                (&key, Some(&global), &global),
+                (&key, None, &global),
+            ] {
+                let prepared = prepare_native_contract(&body(tool), Default::default(), credential, &cfg, count)
+                    .await
+                    .unwrap();
+                let marks = breakpoints(&prepared.body);
+                let rules = marks.iter().find(|(text, _)| text.contains("House rules"));
+                assert_eq!(rules.map(|(_, cc)| cc), Some(want), "{name} {tool:?}: {marks:?}");
+            }
+        }
+    }
+
+    let valid = r#"{ "tools":[{"name":"t","cache_control":{"type":"ephemeral","scope":"global"}}], "system":[{"type":"text","text":"plain"},{"type":"text","text":"s","cache_control":{"scope": "global","type":"ephemeral"}}],"cache_control":{"type":"ephemeral","scope":"global"}}"#;
+    assert_eq!(cloak::normalize_scope(valid.to_owned()), valid);
+    // The top-level marker lands on the last block, after every other one.
+    let top = r#"{"cache_control":{"type":"ephemeral","scope":"global"},"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}]}"#;
+    assert_eq!(
+        cloak::normalize_scope(top.to_owned()),
+        top.replace(r#","scope":"global""#, "")
+    );
+}
+
+/// #312: Anthropic refuses zero-length text blocks. They leave a first-party request, and
+/// so does an assistant turn that held nothing else, before cloaking places the caller's
+/// system turn: Anthropic also refuses a system turn followed by a user turn.
+#[tokio::test]
+async fn zero_length_text_blocks_never_reach_anthropic() {
+    let cfg = Config::parse("").unwrap();
+    let oauth = harness_credential();
+    let mut key = harness_credential();
+    key.attributes.insert("api_key".into(), "local-api-key".into());
+    let mut custom = key.clone();
+    custom
+        .attributes
+        .insert("base_url".into(), "https://gateway.example.invalid".into());
+    let empty = serde_json::json!({"type":"text","text":""});
+    let body = |stream: bool| {
+        serde_json::json!({"model":"claude-opus-5","max_tokens":128,"stream":stream,"system":"House rules","messages":[
+            {"role":"user","content":[empty,{"type":"text","text":"Say hello."}]},
+            {"role":"assistant","content":[empty]},
+            {"role":"user","content":[{"type":"text","text":"Try again."},{"type":"text","text":"","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":[empty,{"type":"text","text":" "},{"type":"tool_use","id":"t1","name":"lookup","input":{"text":""}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
+        ]})
+        .to_string()
+    };
+    for (count, stream) in [(false, false), (false, true), (true, false)] {
+        for (credential, roles) in [
+            (&oauth, "user user system assistant user"),
+            (&key, "user user assistant user"),
+        ] {
+            let prepared = prepare_native_contract(&body(stream), Default::default(), credential, &cfg, count)
+                .await
+                .unwrap();
+            let sent: Value = serde_json::from_str(&prepared.body).unwrap();
+            let messages = sent["messages"].as_array().unwrap();
+            let sent_roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+            assert_eq!(sent_roles.join(" "), roles, "count={count} stream={stream}: {sent}");
+            let blocks: Vec<_> = messages.iter().flat_map(|m| m["content"].as_array().unwrap()).collect();
+            assert!(blocks.iter().all(|b| b["text"] != ""), "{sent}");
+            assert!(blocks.iter().any(|b| b["text"] == " "), "{sent}");
+            assert!(blocks.iter().any(|b| b["input"]["text"] == ""), "{sent}");
+        }
+    }
+    let prepared = prepare_native_contract(&body(false), Default::default(), &custom, &cfg, false)
+        .await
+        .unwrap();
+    assert_eq!(prepared.body.matches(r#""text":"""#).count(), 5, "{}", prepared.body);
+
+    // Only the dropped items and one separator each go; every other byte stays.
+    for (sent, want) in [
+        (
+            r#"{ "messages" : [ {"role":"assistant","content":[{"type":"text","text":""}]} , {"role":"user","content":[ {"text":"","type":"text"} , {"type":"text","text":""}, {"type":"text", "text":"q"} , {"type":"text","text":""} ]} , {"role":"assistant","content":[{"type":"text","text":""}]} ] }"#,
+            r#"{ "messages" : [ {"role":"user","content":[ {"type":"text", "text":"q"} ]} ] }"#,
+        ),
+        // A user turn of only empty text has no valid form: Anthropic's answer stays.
+        (
+            r#"{"messages":[{"role":"user","content":[{"type":"text","text":""}]}]}"#,
+            r#"{"messages":[{"role":"user","content":[{"type":"text","text":""}]}]}"#,
+        ),
+        (
+            r#"{"messages":[{"role":"user","content":""},{"role":"user","content":[]}]}"#,
+            r#"{"messages":[{"role":"user","content":""},{"role":"user","content":[]}]}"#,
+        ),
+    ] {
+        assert_eq!(drop_empty_text(sent.to_owned()), want);
+    }
+}
+
 /// #239: a Responses tool output's breakpoint reaches Claude on the tool_result block
 /// with the caller's `ttl`, and CPA's own breakpoints follow the caller's 5m choice.
 #[tokio::test]

@@ -1038,6 +1038,71 @@ fn sanitize_for_upstream(mut body: String, base_model: &str, preserve_empty_thin
     body
 }
 
+/// Anthropic refuses zero-length text blocks (Go ffbb016c), so they leave the messages,
+/// with any marker they carry (an empty block cannot be cached), and so does an assistant
+/// turn that held nothing else. Any other turn of only empty text stays as sent: without
+/// its blocks Anthropic refuses it too.
+///
+/// Runs before cloaking, which places system turns after the leading user turns: a turn
+/// dropped later could leave one between two user turns, which Anthropic refuses.
+fn drop_empty_text(body: String) -> String {
+    if !body.contains(r#""""#) || !rawjson::valid(&body) {
+        return body;
+    }
+    let Some(cuts) = empty_text_cuts(&body) else {
+        return body;
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    for cut in cuts {
+        out.push_str(&body[at..cut.start]);
+        at = cut.end;
+    }
+    out.push_str(&body[at..]);
+    out
+}
+
+/// The byte ranges [`drop_empty_text`] removes, in order. `None` leaves the body alone.
+fn empty_text_cuts(body: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    // Each dropped item goes with one separator: the one before it, or the one after it
+    // while no earlier item is kept.
+    let cut = |items: &[rawjson::Value], dropped: &[bool], cuts: &mut Vec<_>| {
+        let mut kept_end = None;
+        for (i, item) in items.iter().enumerate() {
+            let start = rawjson::offset(body, item)?;
+            let end = start + item.json().len();
+            if !dropped[i] {
+                kept_end = Some(end);
+            } else if let Some(previous) = kept_end {
+                cuts.push(previous..end);
+                kept_end = Some(end);
+            } else {
+                let next = items.get(i + 1).map_or(Some(end), |next| rawjson::offset(body, next))?;
+                cuts.push(start..next);
+            }
+        }
+        Some(())
+    };
+    let messages = rawjson::get(body, "messages").items();
+    let mut turns = Vec::with_capacity(messages.len());
+    let mut cuts = Vec::new();
+    for message in &messages {
+        let blocks = message.get("content").items();
+        let empty: Vec<bool> = blocks
+            .iter()
+            .map(|b| b.get("type").str() == "text" && b.get("text").json() == r#""""#)
+            .collect();
+        let all = !empty.is_empty() && empty.iter().all(|e| *e);
+        if !all {
+            cut(&blocks, &empty, &mut cuts)?;
+        }
+        turns.push(all && message.get("role").str() == "assistant");
+    }
+    cut(&messages, &turns, &mut cuts)?;
+    cuts.sort_by_key(|cut| cut.start);
+    Some(cuts)
+}
+
 /// `extractAndRemoveBetas`.
 fn extract_betas(body: String) -> (Vec<String>, String) {
     let v = rawjson::get(&body, "betas");
@@ -1284,6 +1349,9 @@ impl<'a> Ctx<'a> {
         let mut body = translated;
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
+        if self.first_party {
+            body = drop_empty_text(body);
+        }
         // A Claude client's own thinking, untouched by a model suffix or the summary
         // pipeline (both absent counts): forced tool use leaves it as sent. Values, not
         // bytes: the thinking pipeline may re-encode the caller's object unchanged.
@@ -1447,6 +1515,7 @@ impl<'a> Ctx<'a> {
         if !explicit {
             body = cloak::normalize_ttl(body);
         }
+        body = cloak::normalize_scope(body);
         // Execute only: ExecuteStream forwards the body's own `stream` field.
         let stream_field = rawjson::get(&body, "stream");
         if !req.stream && (!detection.helper_profile || stream_field.exists() || upstream_stream) {
@@ -1601,6 +1670,9 @@ impl<'a> Ctx<'a> {
         let mut body = utf8(translated).into_owned();
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
+        if self.first_party {
+            body = drop_empty_text(body);
+        }
         if self.rebuild_mid_system() {
             body = rebuild_mid_system(&body);
         }
@@ -1621,6 +1693,7 @@ impl<'a> Ctx<'a> {
         if !explicit {
             body = cloak::normalize_ttl(body);
         }
+        body = cloak::normalize_scope(body);
         let (mut extra_betas, stripped) = extract_betas(body);
         body = stripped;
         extra_betas.push(betas::TOKEN_COUNTING.into());
