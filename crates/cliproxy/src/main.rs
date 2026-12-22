@@ -511,19 +511,23 @@ fn shutdown_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
 }
 
 /// `-check-config`: what loading `path` and starting on it would refuse, without
-/// [`Config::load`]'s write of the hashed management key. Unknown settings are reported
-/// but are no error.
+/// [`Config::load`]'s write of the hashed management key. Unknown settings are reported,
+/// next to an error too, but are no error.
 fn check_config(path: &Path) -> anyhow::Result<()> {
-    let config = std::fs::read_to_string(path)
-        .map_err(anyhow::Error::from)
-        .and_then(|text| Config::parse(&text))
-        .with_context(|| format!("failed to load config {}", path.display()))?;
-    for key in config.unknown_keys() {
-        println!("unknown setting (no effect): {key}");
+    let context = || format!("failed to load config {}", path.display());
+    let text = std::fs::read_to_string(path).with_context(context)?;
+    if let Ok(document) = cliproxy_internal::config::ConfigDocument::parse(&text) {
+        for key in cliproxy_internal::config::unknown_keys(document.value()) {
+            println!("unknown setting (no effect): {key}");
+        }
     }
-    cliproxy_internal::config::validate_catalog_sources(config.document.get("models"))?;
+    let config = Config::parse(&text).with_context(context)?;
     cliproxy_internal::storage::HistorySettings::from_config(&config)?;
     cliproxy_internal::gateway::listener::tls_acceptor(&config)?;
+    // A missing directory is created at start; that is no error, and not done here.
+    if config.auth_dir.exists() {
+        ensure_auth_dir(&config.auth_dir)?;
+    }
     println!("{}: no errors", path.display());
     Ok(())
 }
@@ -613,8 +617,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = &working_dir {
         std::env::set_current_dir(dir).with_context(|| format!("change to working directory {dir:?}"))?;
     }
-    // Before anything that writes, starts threads or reads `.env`.
-    if argv_enables_bool_flag(&raw[1..], "check-config") {
+    // Before anything that writes, starts threads or reads `.env`: the full parse decides
+    // whether the flag is on, or refuses the command line.
+    let named = |arg: &String| arg.trim_start_matches('-').split('=').next() == Some("check-config");
+    if raw[1..].iter().any(named) {
         let mut cmd = Args::command();
         let flags = go_flags(&cmd, raw.clone()).unwrap_or_else(|e| flag_error(&mut cmd, &e));
         let args = Args::parse_from(flags);

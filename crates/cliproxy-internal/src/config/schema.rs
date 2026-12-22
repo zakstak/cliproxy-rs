@@ -259,8 +259,8 @@ fn walk_unknown(value: &mut Value, schema: &Schema, path: &str, out: &mut Vec<(S
 /// The settings in a canonical v8 document that the schema does not have, as v8 paths:
 /// names only, never values. A name that is the operator's own data is `*`: a map's key
 /// (a header, an OAuth channel), and an unknown key that is not worded like a setting or
-/// sits right under `api-keys`, which could be a client key written as a mapping key.
-pub(super) fn unknown_keys(value: &Value) -> std::collections::BTreeSet<String> {
+/// sits right under `access` or `api-keys`, where it could be a client key.
+pub fn unknown_keys(value: &Value) -> Vec<String> {
     fn worded(name: &str) -> bool {
         name.len() <= 64
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -283,7 +283,11 @@ pub(super) fn unknown_keys(value: &Value) -> std::collections::BTreeSet<String> 
                 Some(inner) if schema.get("map").is_some() => walk(value, inner, &format!("{path}{dot}*"), out),
                 Some(inner) => walk(value, inner, &format!("{path}{dot}{name}"), out),
                 None => {
-                    let name = if path != "api-keys" && worded(name) { name } else { "*" };
+                    let name = if !["access", "api-keys"].contains(&path) && worded(name) {
+                        name
+                    } else {
+                        "*"
+                    };
                     out.insert(format!("{path}{dot}{name}"));
                 }
             }
@@ -291,7 +295,7 @@ pub(super) fn unknown_keys(value: &Value) -> std::collections::BTreeSet<String> 
     }
     let mut out = Default::default();
     walk(value, &SCHEMA, "", &mut out);
-    out
+    out.into_iter().collect()
 }
 
 /// Go's saver writes the typed value of the written keys: a null on a non-pointer
@@ -573,10 +577,7 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_named_without_values_or_operator_data() {
-        let unknown = |text: &str| {
-            let cfg = crate::config::Config::parse(text).unwrap();
-            cfg.unknown_keys().into_iter().collect::<Vec<_>>()
-        };
+        let unknown = |text: &str| unknown_keys(&crate::config::Config::parse(text).unwrap().document);
         // Issue #319: Go v8.1 settings, a typo and nonsense.
         assert_eq!(
             unknown(
@@ -612,8 +613,11 @@ mod tests {
         );
         // A client key or other data written as a mapping key is located, not printed.
         assert_eq!(
-            unknown("api-keys: {my-own-passphrase: alice}\naccess: {sk-a1b2c3d4e5f6: alice, \"x\\ny\": 1}\n"),
-            ["access.*", "api-keys.*"]
+            unknown(
+                "api-keys: {my-own-passphrase: alice}\naccess: {another-passphrase: alice}\n\
+                 server: {sk-a1b2c3d4e5f6: alice, \"x\\ny\": 1}\n"
+            ),
+            ["access.*", "api-keys.*", "server.*"]
         );
         assert!(unknown("").is_empty());
     }

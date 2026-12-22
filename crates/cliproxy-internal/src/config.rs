@@ -25,8 +25,8 @@ mod timestamp;
 mod trusted;
 mod validate;
 pub use document::{ConfigDocument, archive_comments, credential_error, is_v8_layout, v8_group_error, v8_layout_error};
-pub use schema::validate as validate_config_fields;
 pub use schema::{coerce_typed_scalars, go_bool, go_int};
+pub use schema::{unknown_keys, validate as validate_config_fields};
 pub use timestamp::{AsJson, TAG as TIMESTAMP_TAG};
 
 /// `text` parsed as serde_yaml_ng does, except for plain scalars it reads otherwise
@@ -899,15 +899,9 @@ impl Config {
         Ok(cfg)
     }
 
-    /// The settings this config holds that cliproxy-rs does not know and ignores, as v8
-    /// paths without their values.
-    pub fn unknown_keys(&self) -> std::collections::BTreeSet<String> {
-        schema::unknown_keys(&self.document)
-    }
-
-    /// One log line naming every [`Config::unknown_keys`], if there are any.
+    /// One log line naming all [`unknown_keys`], if there are any.
     pub fn warn_unknown_keys(&self) {
-        let keys = Vec::from_iter(self.unknown_keys());
+        let keys = unknown_keys(&self.document);
         if !keys.is_empty() {
             tracing::warn!("config: unknown settings have no effect: {}", keys.join(", "));
         }

@@ -90,6 +90,9 @@ fn check_config_reports_unknown_settings_and_writes_nothing() {
         !text.contains("hidden-value") && !text.contains("plain-management-key"),
         "{text}"
     );
+    // Nor does a malformed flag value reach the log file.
+    let malformed = ["-check-config=typo", "--log-file", "process.log"];
+    assert!(!dir.command().args(malformed).status().unwrap().success());
     assert_eq!(dir.entries(), before, "nothing is created or changed");
 }
 
@@ -104,6 +107,9 @@ fn check_config_fails_on_what_the_server_refuses() {
         ("models: {catalog: relative.json}\n", "catalog"),
         ("storage: {backend: mongo}\n", "storage.backend"),
         ("tls: {enable: true}\n", "tls.cert"),
+        ("auth-dir: ./config.yaml\n", "not a directory"),
+        // Unknown settings are named next to the error.
+        ("server: {port: many}\ntotally-unknown: 1\n", "totally-unknown"),
     ] {
         let output = dir.check(config);
         let text = text(&output);
