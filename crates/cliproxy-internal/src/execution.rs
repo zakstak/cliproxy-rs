@@ -131,6 +131,11 @@ pub trait UsageObserver: Send + Sync {
     /// The translated payload sent upstream in `format` (Go
     /// `SetTranslatedReasoningEffort`: the record's `reasoning_effort`).
     fn request(&self, format: Format, payload: &[u8]);
+    /// The effort an earlier response's `configuration_update` keeps in effect: the
+    /// record's `reasoning_effort` instead of the one [`UsageObserver::request`] read.
+    fn reasoning_effort(&self, effort: &str) {
+        let _ = effort;
+    }
     /// The attempt runs on another built-in executor's code (Go's Vertex openapi route
     /// calls `OpenAICompatExecutor.executeWithCredentials`, whose reporter names its
     /// own `executor_type`, picking the token rule, and `model`).
@@ -392,6 +397,13 @@ impl UsageSink {
     pub fn request(&self, format: Format, payload: &[u8]) {
         if let Some(o) = &self.0 {
             o.request(format, payload);
+        }
+    }
+
+    /// [`UsageObserver::reasoning_effort`].
+    pub fn reasoning_effort(&self, effort: &str) {
+        if let Some(o) = &self.0 {
+            o.reasoning_effort(effort);
         }
     }
 

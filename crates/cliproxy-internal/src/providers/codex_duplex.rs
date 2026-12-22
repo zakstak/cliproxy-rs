@@ -162,6 +162,8 @@ pub(super) struct Prepared {
     /// tier) an automatic successor of its response takes. Reports nothing until the
     /// attempt is detached.
     usage: UsageSink,
+    /// The effort update the request runs under ([`Upstream::effort_update`]).
+    pub(super) effort: String,
     /// A later create's model-only `response.metadata` event, delivered right before
     /// the `response.created` that starts it ([`Upstream::later_metadata`]). The
     /// bootstrap create has none: the server delivers its metadata.
@@ -173,6 +175,7 @@ impl Prepared {
         Self {
             native,
             usage: UsageSink::default(),
+            effort: String::new(),
             announce: None,
         }
     }
@@ -183,6 +186,7 @@ impl Prepared {
         Self {
             native: self.native,
             usage: self.usage.clone(),
+            effort: self.effort.clone(),
             announce: None,
         }
     }
@@ -1279,12 +1283,14 @@ impl Duplex {
         if usage.enabled() {
             usage.request(Format::Codex, frame.as_bytes());
         }
+        let effort = self.turn.conn.effort_update(&usage, &frame);
         // The record's TTFT runs from this write to its first event with output (#178).
         usage.round_trip_started();
         let accounting = self.detached.then(|| Accounting::new(usage.clone()));
         let prepared = Prepared {
             native: self.initial.native,
             usage,
+            effort,
             announce,
         };
         self.renew_if_idle();
@@ -1544,6 +1550,9 @@ impl Duplex {
             // request started it: its TTFT runs from its `response.created` (#178).
             None => self.detached.then(|| {
                 self.current.usage = self.current.usage.successor(None);
+                if !self.current.effort.is_empty() {
+                    self.current.usage.reasoning_effort(&self.current.effort);
+                }
                 self.current.usage.round_trip_started();
                 Accounting::new(self.current.usage.clone())
             }),
@@ -1552,6 +1561,7 @@ impl Duplex {
             open.latest_start = false;
         }
         self.response_id = response_id.unwrap_or_default().to_owned();
+        self.turn.conn.remember_effort(&self.response_id, &self.current.effort);
         if let Some(accounting) = accounting {
             self.track(self.response_id.clone(), accounting);
         }

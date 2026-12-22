@@ -966,6 +966,41 @@ async fn writes_normalize_only_what_they_touch() {
     server.abort();
 }
 
+/// #319: a file with unknown settings still saves, and a v8 save keeps each one with its
+/// value, as a comment (Go's `commentUnknownV8Sections`).
+#[tokio::test]
+async fn a_save_keeps_unknown_settings() {
+    let f = Fixture::new("unknown-keys");
+    let text = f
+        .file()
+        .replacen("routing:\n", "routing:\n  cooldown: {status-code: 529}\n", 1)
+        + "totally-unknown: {nested: [1, two]}\n";
+    std::fs::write(f.dir.join("config.yaml"), &text).unwrap();
+    let (base, server) = f.server().await;
+    for retries in ["1", "2"] {
+        let r = wreq::Client::new()
+            .put(format!("{base}/v8/management/config/routing/retry/request-retry"))
+            .bearer_auth("fake-management-only")
+            .body(retries)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let file = f.file();
+        assert!(
+            file.contains(&format!("request-retry: {retries} # attempts\n")),
+            "{file}"
+        );
+        for kept in [
+            "# routing.cooldown.status-code: 529\n",
+            "# totally-unknown:\n#   nested:\n#     - 1\n#     - two\n",
+        ] {
+            assert!(file.contains(kept), "{kept}: {file}");
+        }
+    }
+    server.abort();
+}
+
 /// Go v8.0.35 `TestConfigV8ETagIfMatch`: reads carry the file's SHA-256 as a strong
 /// ETag, and a write whose `If-Match` names another version fails with 412.
 #[tokio::test]

@@ -902,6 +902,10 @@ async fn run_lifetimes(
                                 raw = latest.borrow_and_update().clone();
                             }
                         };
+                        // The first payload repeats the config the server started with.
+                        if cfg.document != rt.config().document {
+                            cfg.warn_unknown_keys();
+                        }
                         // Go `redisqueue.SetEnabled(... || cfg.Home.Enabled)`.
                         rt.usage_queue().configure(true, &cfg);
                         // Go registers the config's API keys before it applies the rest

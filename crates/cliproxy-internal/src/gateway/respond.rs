@@ -84,7 +84,8 @@ pub fn reserved_response_header(name: &str) -> bool {
 }
 
 /// Go `hopByHopHeaders`: RFC 7230 hop-by-hop headers, `Set-Cookie`, and the framing
-/// headers CPA sets itself.
+/// headers CPA sets itself. Also every header that carries a credential: one an upstream
+/// echoes never reaches the client.
 fn hop_by_hop(name: &str) -> bool {
     [
         "connection",
@@ -100,6 +101,7 @@ fn hop_by_hop(name: &str) -> bool {
         "content-encoding",
     ]
     .iter()
+    .chain(&crate::providers::codex_secret::AUTH_HEADERS)
     .any(|h| name.eq_ignore_ascii_case(h))
 }
 
@@ -717,6 +719,11 @@ mod tests {
             "set-cookie",
             "content-length",
             "content-encoding",
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
             "x-cpa-trace-id",
             "x-private-hop",
         ];
@@ -771,12 +778,14 @@ mod tests {
                 ("content-type", "text/html"),
                 ("x-cpa-trace-id", "upstream"),
                 ("content-length", "999"),
+                ("authorization", "Bearer upstream"),
                 ("x-b", "1"),
             ]),
         );
         assert_eq!(dst["content-type"], "application/json");
         assert_eq!(dst["x-cpa-trace-id"], "t");
         assert!(dst.get("content-length").is_none());
+        assert!(dst.get("authorization").is_none());
         assert_eq!(dst["x-b"], "1");
     }
 }

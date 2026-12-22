@@ -372,6 +372,7 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
                     if config_changed || next_config.document != previous_config.document {
                         crate::runtime::config_diff::log(&previous_config, &next_config);
                         tracing::info!("config successfully reloaded, triggering client reload");
+                        next_config.warn_unknown_keys();
                     }
                     previous_config = Arc::new(next_config);
                 }
