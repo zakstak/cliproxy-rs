@@ -376,7 +376,12 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
             h.set(name, fallback);
         }
     };
-    identity(&mut h, "Anthropic-Version", "2023-06-01");
+    // API version controls request semantics, independently of the Claude Code fingerprint.
+    if p.first_party {
+        ensure(&mut h, p.incoming, "Anthropic-Version", "2023-06-01");
+    } else {
+        identity(&mut h, "Anthropic-Version", "2023-06-01");
+    }
     identity(&mut h, "Anthropic-Dangerous-Direct-Browser-Access", "true");
     identity(&mut h, "X-App", "cli");
     identity(&mut h, "X-Stainless-Retry-Count", "0");
@@ -461,6 +466,11 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
     }
     custom_headers(&mut h, p);
     if p.first_party {
+        let base = if !p.confirmed && h.get("Anthropic-Version") == "2026-10-21" {
+            betas::without_legacy_56(base, &rawjson::string(p.body, "model"))
+        } else {
+            base
+        };
         h.set("Anthropic-Beta", base.as_str());
         transport(&mut h);
     } else if p.stream {
@@ -758,7 +768,9 @@ mod tests {
         let incoming: HeaderMap = [
             ("authorization", "Bearer fixture-client-key"),
             ("content-type", "application/json"),
-            ("anthropic-version", "2023-06-01"),
+            ("anthropic-version", "2026-10-21"),
+            ("anthropic-workspace-id", "wrkspc_client"),
+            ("anthropic-user-profile-id", "usr_client"),
             ("x-claude-code-session-id", "11111111-2222-4333-8444-555555555555"),
         ]
         .into_iter()
@@ -799,7 +811,9 @@ mod tests {
         assert_eq!(headers["authorization"], "Bearer sk-ant-oat01-FAKE");
         assert!(!headers.contains_key("x-api-key"));
         assert_eq!(headers["content-type"], "application/json");
-        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert_eq!(headers["anthropic-version"], "2026-10-21");
+        assert!(!headers.contains_key("anthropic-workspace-id"));
+        assert!(!headers.contains_key("anthropic-user-profile-id"));
         assert_eq!(
             headers["x-claude-code-session-id"],
             "dd01238e-cdb5-5572-8f27-a28d98fe9075"
@@ -818,6 +832,75 @@ mod tests {
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    #[test]
+    fn claude_56_respects_the_api_version_and_feature_headers() {
+        // Native API-key Claude Code 2.1.353 (sdk-cli) sent these to a loopback
+        // endpoint on 2026-12-21 with the full model IDs and tools disabled.
+        let cli_betas = concat!(
+            "claude-code-20250219,interleaved-thinking-2025-05-14,",
+            "context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,",
+            "thinking-token-count-2026-05-13,effort-2025-11-24"
+        );
+        let settings = Settings::default();
+        let attributes = Default::default();
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let body = format!(
+                r#"{{"model":"{model}","thinking":{{"type":"adaptive"}},"output_config":{{"effort":"medium"}}}}"#
+            );
+            for (version, confirmed) in [("2023-06-01", true), ("2026-10-21", false)] {
+                let mut incoming = HeaderMap::new();
+                incoming.insert("anthropic-version", http::HeaderValue::from_static(version));
+                incoming.insert("anthropic-beta", http::HeaderValue::from_static(cli_betas));
+                if !confirmed {
+                    incoming.append(
+                        "anthropic-beta",
+                        http::HeaderValue::from_static(
+                            "context-1m-2025-08-07,output-128k-2025-02-19,task-budgets-2026-03-13",
+                        ),
+                    );
+                }
+                let headers = build(&Plan {
+                    api_key: "fixture-credential",
+                    bearer: !confirmed,
+                    first_party: true,
+                    count_tokens: false,
+                    stream: true,
+                    extra_betas: &[],
+                    body: &body,
+                    incoming: &incoming,
+                    confirmed,
+                    helper: false,
+                    cli_fingerprint: true,
+                    use_oauth_betas: !confirmed,
+                    session_id: "00000000-0000-4000-8000-000000000353",
+                    settings: &settings,
+                    attributes: &attributes,
+                    cpa_session: "",
+                    device_profile: None,
+                    cached_session_id: "",
+                });
+                assert_eq!(headers.get("anthropic-version"), version);
+                let sent = headers.get("anthropic-beta");
+                if confirmed {
+                    assert_eq!(sent, cli_betas, "{model}");
+                } else {
+                    let sent = betas::requested(sent, &[]);
+                    for obsolete in [
+                        "interleaved-thinking-2025-05-14",
+                        "context-1m-2025-08-07",
+                        "output-128k-2025-02-19",
+                    ] {
+                        assert!(!sent.contains(obsolete), "{model}: {obsolete}");
+                    }
+                    assert!(sent.contains("task-budgets-2026-03-13"));
+                    assert!(sent.contains("mid-conversation-tool-changes-2026-07-01"));
+                    assert!(sent.contains(betas::OAUTH));
+                    assert_eq!(sent.contains(betas::EFFORT), model == "claude-sonnet-5-6");
+                }
+            }
+        }
+    }
 
     /// The upstream `User-Agent` and Stainless versions for a confirmed caller sending
     /// `user_agent` with its own SDK and runtime versions.

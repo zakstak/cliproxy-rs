@@ -334,14 +334,16 @@ fn claude_enabled(body: &[u8], budget: Option<i64>) -> Vec<u8> {
 }
 
 /// Claude models that answer 400 to `thinking: {"type": "disabled"}` because thinking
-/// is always on (Opus 5.5, Fable 5 and 5.1, Mythos) or is turned down with
-/// `between_tools` instead (Sonnet 5.5). Source: Anthropic's "Troubleshooting thinking"
-/// table, checked 2026-10-05. Go sends `disabled` to them and gets the 400.
+/// is always on (Opus 5.5 and 5.6, Sonnet 5.6, Fable 5 and later, Mythos) or is
+/// turned down with `between_tools` (Sonnet 5.5). Anthropic's 5.6 migration guides
+/// require adaptive thinking or an omitted thinking field.
 fn claude_rejects_disabled(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     [
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-mythos-5",
         "claude-mythos-preview",

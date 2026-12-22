@@ -315,6 +315,8 @@ fn thinking_off_on_claude_models_that_refuse_disabled() {
         ("claude-opus-5-5", "low"),
         ("claude-opus-5-5[1m]", "low"),
         ("claude-opus-5-5-20261001", "low"),
+        ("claude-opus-5-6", "low"),
+        ("claude-sonnet-5-6", "low"),
         ("claude-fable-5", "low"),
         ("claude-fable-5-1[1m]", "low"),
         ("claude-opus-5", ""),

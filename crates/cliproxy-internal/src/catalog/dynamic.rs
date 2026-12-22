@@ -2116,6 +2116,20 @@ mod tests {
         assert!(xai.iter().any(|m| m.id == "grok-imagine-video-1.5-lite"), "X4 (#87)");
     }
 
+    #[test]
+    fn claude_56_catalog_carries_the_documented_limits_and_effort() {
+        let catalog = crate::catalog::Catalog::parse(crate::catalog::MODELS_JSON).unwrap();
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let model = catalog.channel("claude").iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.raw["context_length"], 1_000_000);
+            assert_eq!(model.raw["max_completion_tokens"], 128_000);
+            let thinking = model.thinking.as_ref().unwrap();
+            assert!(!thinking.zero_allowed, "{id} requires adaptive thinking");
+            assert!(thinking.dynamic_allowed);
+            assert_eq!(thinking.levels, ["low", "medium", "high", "xhigh", "max"]);
+        }
+    }
+
     /// #302: GPT-6.3 Astra from openai/codex 219674a394 models-manager/models.json
     /// (unchanged at f97d449bb661): paid plans and API keys, 272,000-token context, `low`
     /// to `ultra` effort (the first-party `persistent` effort has no thinking level here),

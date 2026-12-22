@@ -14,7 +14,9 @@ pub(crate) const TOKEN_COUNTING: &str = "token-counting-2024-11-01";
 pub(crate) const FAST_MODE: &str = "fast-mode-2026-02-01";
 pub(crate) const OAUTH: &str = "oauth-2025-04-20";
 pub(crate) const CLAUDE_CODE: &str = "claude-code-20250219";
+const SONNET_56: &str = "claude-sonnet-5-6";
 const CONTEXT_1M: &str = "context-1m-2025-08-07";
+const INTERLEAVED_THINKING: &str = "interleaved-thinking-2025-05-14";
 const MID_CONV_SYSTEM: &str = "mid-conversation-system-2026-04-07";
 const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
 const PER_TURN_TIMING: &str = "timing-2026-09-09";
@@ -44,7 +46,7 @@ const PROMPT_CACHING_SCOPE: &str = "prompt-caching-scope-2026-01-05";
 /// gated by account data the capture could not reach, and earlier real-account
 /// measurements put it here.
 const CONSTANT: [&str; 4] = [
-    "interleaved-thinking-2025-05-14",
+    INTERLEAVED_THINKING,
     REDACT_THINKING,
     "context-management-2025-06-27",
     PROMPT_CACHING_SCOPE,
@@ -110,7 +112,11 @@ fn sonnet55(m: &str) -> bool {
 }
 fn sonnet5(m: &str) -> bool {
     let m = canonical_model(m);
-    !sonnet55(&m) && (m == "claude-sonnet-5" || m.starts_with("claude-sonnet-5-") || m.starts_with("claude-sonnet-5["))
+    let family = m.split('[').next().unwrap_or(&m);
+    // Claude Code 2.1.353 sends mid-conversation-tool-changes for Sonnet 5.6.
+    family != SONNET_56
+        && !sonnet55(&m)
+        && (m == "claude-sonnet-5" || m.starts_with("claude-sonnet-5-") || m.starts_with("claude-sonnet-5["))
 }
 fn fable52(m: &str) -> bool {
     let m = canonical_model(m);
@@ -388,6 +394,30 @@ pub(crate) fn without(betas: &str, remove: &str) -> String {
         .split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty() && *p != remove)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Anthropic's Opus and Sonnet 5.6 migration guides retire these opt-ins for
+/// the new models. Keep request-specific features such as task budgets.
+pub(crate) fn without_legacy_56(betas: String, model: &str) -> String {
+    let model = canonical_model(model);
+    let family = model.split('[').next().unwrap_or(&model);
+    let opus = family == "claude-opus-5-6";
+    if !opus && family != SONNET_56 {
+        return betas;
+    }
+    betas
+        .split(',')
+        .map(str::trim)
+        .filter(|beta| {
+            !beta.is_empty()
+                && !matches!(
+                    *beta,
+                    CONTEXT_1M | INTERLEAVED_THINKING | "output-128k-2025-02-19" | "token-efficient-tools-2025-02-19"
+                )
+                && !(opus && *beta == EFFORT)
+        })
         .collect::<Vec<_>>()
         .join(",")
 }

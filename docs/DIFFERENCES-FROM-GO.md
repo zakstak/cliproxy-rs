@@ -33,6 +33,25 @@ and the checks leave health, model discovery and Realtime call controls availabl
 Set the admission thresholds with headroom for already admitted work and keep
 the service's disk and memory limits in place.
 
+## Claude Opus 5.6 and Sonnet 5.6
+
+The embedded Claude catalog includes [Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview)
+and [Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/overview).
+Both have a 1M-token context, a 128K output limit, and adaptive thinking with
+effort from `low` to `max`. Fable 5.2 and Haiku 5.5 are already in the catalog.
+
+The proxy honors a caller's explicit `anthropic-version` on first-party routes,
+including when it builds a Claude Code profile. Headerless requests still use
+`2023-06-01`. A local capture of Claude Code 2.1.353 for both 5.6 models used
+that version. The proxy preserves those native CLI headers. When assembling a
+first-party profile for `2026-10-21`, it omits the older 1M context,
+128K output, token-efficient tools, and interleaved thinking opt-ins for these
+models and the effort opt-in for Opus 5.6. Caller-selected feature betas such as
+task budgets are preserved.
+[API version migration](https://platform.claude.com/docs/en/api/migration-2026-10-21)
+· [Opus migration](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide)
+· [Sonnet migration](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide)
+
 ## GPT-6.2 model catalogs
 
 The embedded catalogs include `gpt-6.2-sol` and `gpt-6.2-astra` for Codex API
