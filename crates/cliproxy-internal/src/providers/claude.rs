@@ -1521,7 +1521,6 @@ impl<'a> Ctx<'a> {
         if !explicit {
             body = cloak::normalize_ttl(body);
         }
-        body = cloak::normalize_scope(body);
         // Execute only: ExecuteStream forwards the body's own `stream` field.
         let stream_field = rawjson::get(&body, "stream");
         if !req.stream && (!detection.helper_profile || stream_field.exists() || upstream_stream) {
@@ -1569,6 +1568,7 @@ impl<'a> Ctx<'a> {
         if self.compaction_summary {
             body = compaction::finalize(body);
         }
+        body = cloak::normalize_scope(body);
         // 868e137: the payload rules match the fully prepared body and apply once. Only
         // header extraction, signing and read-only checks follow.
         let (edited, touched) = crate::protocol::payload::apply_tracked(
