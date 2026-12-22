@@ -4273,10 +4273,17 @@ async fn mid_session_tools_join_the_top_level_where_inline_definitions_are_not_t
         if let Some(url) = base_url {
             credential.attributes.insert("base_url".into(), url.into());
         }
-        let [_, body, _] = growing_tools(model);
+        let [_, mut body, _] = growing_tools(model);
+        let mid = serde_json::json!({"type": "message", "role": "developer", "content": "mid"});
+        body["input"].as_array_mut().unwrap().insert(5, mid);
         let (turns, sent) = prepare_responses(&credential, &cfg, &body).await;
         // Sonnet 5 still takes the system turns of #183.
         assert_eq!(turns, name == "sonnet 5", "{name}");
+        if turns {
+            let last = cached_prefix(&sent.body).1.pop().unwrap();
+            let mid = serde_json::json!([{"type": "text", "text": "mid"}]);
+            assert_eq!(last, serde_json::json!({"role": "system", "content": mid}), "{name}");
+        }
         assert_eq!(
             rawjson::get(&sent.body, "tools").array().len(),
             2,

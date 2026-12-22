@@ -429,23 +429,11 @@ fn a_declared_name_wins_over_a_namespace_child_with_that_name() {
     }
 }
 
-/// A tool that a search found counts too: a call of the direct `send` it loaded, replayed
-/// without a namespace as the client got it, is not `mail.send`.
+/// With tool search, a later search can load another tool with the same name, so a bare
+/// history call keeps its name on every turn: here the direct `send` that was found, which
+/// the client replays without a namespace, is not `mail.send`.
 #[test]
-fn a_discovered_tool_makes_a_bare_name_ambiguous() {
-    let body = request(
-        json!([
-            {"type": "tool_search", "execution": "client"},
-            {"type": "namespace", "name": "mail", "tools": [tool("send")]},
-        ]),
-        json!([
-            user("one"),
-            {"type": "tool_search_call", "call_id": "search_1", "execution": "client", "arguments": {"query": "send"}},
-            {"type": "tool_search_output", "call_id": "search_1", "execution": "client", "tools": [tool("send")]},
-            {"type": "function_call", "call_id": "call_1", "name": "send", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
-        ]),
-    );
+fn a_bare_history_call_keeps_its_name_with_tool_search() {
     let ctx = RequestCtx {
         registry: None,
         model: "claude-opus-4-8",
@@ -453,8 +441,29 @@ fn a_discovered_tool_makes_a_bare_name_ambiguous() {
         tool_search: true,
         system_turns: true,
     };
-    let raw = serde_json::to_vec(&body).unwrap();
-    let out = translate_request(Format::OpenAIResponse, Format::Claude, &ctx, &raw).unwrap();
-    let out: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(out["messages"][3]["content"][0]["name"], "send", "{out}");
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "send", "arguments": "{}"});
+    let output = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "ok"});
+    let mut input = vec![user("one"), call("call_1"), output("call_1")];
+    let mut sent = vec![];
+    for _ in 0..2 {
+        let body = request(
+            json!([
+                {"type": "tool_search", "execution": "client"},
+                {"type": "namespace", "name": "mail", "tools": [tool("send")]},
+            ]),
+            json!(input),
+        );
+        let raw = serde_json::to_vec(&body).unwrap();
+        let out = translate_request(Format::OpenAIResponse, Format::Claude, &ctx, &raw).unwrap();
+        sent.push(serde_json::from_slice::<Value>(&out).unwrap()["messages"].clone());
+        input.extend([
+            json!({"type": "tool_search_call", "call_id": "search_1", "execution": "client", "arguments": {"query": "send"}}),
+            json!({"type": "tool_search_output", "call_id": "search_1", "execution": "client", "tools": [tool("send")]}),
+            call("call_2"),
+            output("call_2"),
+        ]);
+    }
+    assert_eq!(sent[0][1]["content"][0]["name"], "send", "{sent:?}");
+    assert_eq!(sent[0].as_array().unwrap()[..], sent[1].as_array().unwrap()[..3]);
+    assert_eq!(sent[1][5]["content"][0]["name"], "send", "{sent:?}");
 }

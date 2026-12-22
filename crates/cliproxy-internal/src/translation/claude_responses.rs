@@ -225,10 +225,11 @@ pub(crate) fn convert(
                 }
                 pending.tool_use(tool_use);
                 // Its definition, still waiting for a user message, would come after the call.
-                if let Some((slot, _)) = winners.get(&name).and_then(|&o| late.get(&descriptors[o].priority))
-                    && let Ok(at) = pending.queued.binary_search(slot)
+                if let Some(at) = winners.get(&name).map(|&order| descriptors[order].priority)
+                    && let Some((slot, _)) = late.get(&at)
+                    && !std::mem::take(&mut pending.system[*slot]).is_empty()
                 {
-                    pending.queued.remove(at);
+                    late.remove(&at);
                 }
             }
             b"function_call_output" | b"custom_tool_call_output" => {
@@ -575,8 +576,12 @@ impl Pending {
             self.messages.push(msg);
             if self.role == b"user" {
                 for at in self.queued.drain(..) {
+                    let blocks = std::mem::take(&mut self.system[at]);
+                    if blocks.is_empty() {
+                        continue;
+                    }
                     let mut turn = br#"{"role":"system","content":[]}"#.to_vec();
-                    gj::set_raw(&mut turn, "content", gj::join(&std::mem::take(&mut self.system[at])));
+                    gj::set_raw(&mut turn, "content", gj::join(&blocks));
                     self.messages.push(turn);
                 }
             }
@@ -1745,9 +1750,9 @@ fn descriptor_to_claude(d: &Descriptor<'_>, claude_name: &[u8]) -> Option<Vec<u8
 pub(crate) struct ToolNames {
     to_claude: HashMap<Vec<u8>, Vec<u8>>,
     from_claude: HashMap<Vec<u8>, Vec<u8>>,
-    /// Name, with or without its namespace -> the declared tools that have it, as
-    /// ([`Descriptor::priority`], qualified name).
-    bare: HashMap<Vec<u8>, Vec<(usize, Vec<u8>)>>,
+    /// Name, with or without its namespace -> the first declared tool that has it, its
+    /// [`Descriptor::priority`] and that of the second one, which makes it ambiguous.
+    bare: HashMap<Vec<u8>, (Vec<u8>, usize, Option<usize>)>,
 }
 
 fn valid_claude_name(name: &[u8]) -> bool {
@@ -1777,13 +1782,19 @@ impl ToolNames {
         let mut taken: HashSet<Vec<u8>> = HashSet::new();
         // One group per source, so a tool added later never renames an earlier one.
         let mut declared: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+        // A search can load another tool with the same name later, so with one only
+        // returned calls resolve.
+        let searched = descriptors.iter().any(|d| d.client_search || d.priority == DISCOVERED);
         for d in descriptors {
             if winners.get(&d.name) != Some(&d.order) {
                 continue;
             }
+            let from = if searched { usize::MAX } else { d.priority };
             for bare in [&d.name, &d.child_name].into_iter().take(if d.direct { 1 } else { 2 }) {
-                let tools = names.bare.entry(bare.clone()).or_default();
-                tools.push((d.priority, d.name.clone()));
+                let first = names.bare.entry(bare.clone());
+                first
+                    .and_modify(|(_, _, until)| *until = until.or(Some(from)))
+                    .or_insert((d.name.clone(), from, None));
             }
             match d.kind.as_slice() {
                 b"function" | b"custom" => declared.entry(d.priority).or_default().push(d.name.clone()),
@@ -1798,13 +1809,9 @@ impl ToolNames {
     }
 
     /// The only tool declared up to `source` with this name (Go a2f21893).
-    // ponytail: discovered tools share one priority, so they count at every position;
-    // number them per tool_search_output if a later search must not touch earlier calls.
     fn resolve(&self, bare: &[u8], source: usize) -> Option<&Vec<u8>> {
-        let tools = self.bare.get(bare)?.iter();
-        let mut declared = tools.filter(|(at, _)| *at <= source || *at == DISCOVERED);
-        let (_, name) = declared.next()?;
-        declared.next().is_none().then_some(name)
+        let (name, from, until) = self.bare.get(bare)?;
+        (*from <= source && until.is_none_or(|until| source < until)).then_some(name)
     }
 
     /// The tool a history call names, among those declared before it: a tool added later
