@@ -2187,6 +2187,53 @@ async fn payload_rules_decide_prompt_cache_retention_after_the_client() {
     }
 }
 
+/// #318: Meta refuses a request with a recursive tool schema. The cycle is cut in top-level
+/// and namespaced tools before the payload rules run; other schemas keep their bytes.
+#[tokio::test]
+async fn recursive_tool_schemas_are_cut_before_payload_rules() {
+    let cfg = Config::parse(
+        "payload:\n  override:\n    - models: [{name: \"muse-*\", protocol: meta}]\n      params: {tools.0.parameters.properties.tree.items.description: ruled}\n",
+    )
+    .unwrap();
+    let tree = r##"{"type":"object","properties":{"tree":{"type":"array","items":{"$ref":"#/properties/tree"}}}}"##;
+    let plain = r##"{ "type":"object", "properties":{"b":{"$ref":"#/$defs/s"},"a":{"$ref":"#/$defs/s"}}, "$defs":{"s":{"type":"string"}} }"##;
+    let tool = |name: &str, schema: &str| {
+        format!(r#"{{"type":"function","name":"{name}","description":"d","strict":false,"parameters":{schema}}}"#)
+    };
+    let body = format!(
+        r#"{{"model":"muse-spark-1.3","input":"hello","tools":[{},{},{{"type":"namespace","name":"mcp__n","description":"n","tools":[{},{}]}},{}]}}"#,
+        tool("t0", tree),
+        tool("t1", plain),
+        tool("n0", plain),
+        tool("n1", tree),
+        tool("t3", tree),
+    );
+    for stream in [false, true] {
+        let sent = sent_body(Format::OpenAIResponse, &body, stream, &cfg).await;
+        let schema = |path: &str| {
+            let raw = gj::get(&sent, &format!("{path}.parameters")).raw().to_vec();
+            String::from_utf8(raw).unwrap()
+        };
+        let cut = |description: &str| {
+            json!({"type": "object", "properties": {"tree": {
+                "type": "array",
+                "items": {"type": "array", "description": description}
+            }}})
+        };
+        for (path, description) in [
+            ("tools.0", "ruled"),
+            ("tools.2.tools.1", "See: tree"),
+            ("tools.3", "See: tree"),
+        ] {
+            let got: Value = serde_json::from_str(&schema(path)).unwrap();
+            assert_eq!(got, cut(description), "{path}");
+        }
+        for path in ["tools.1", "tools.2.tools.0"] {
+            assert_eq!(schema(path), plain, "{path}");
+        }
+    }
+}
+
 /// U1 (#99): a Muse stream marks TTFT at the first event with output (here the completed
 /// message item), after the first packet and `response.created` were only frames.
 #[tokio::test]

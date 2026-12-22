@@ -1,5 +1,6 @@
 //! Local `$ref` inlining for tool schemas (Go `InlineLocalRefs`,
-//! internal/util/gemini_schema.go), used by the xAI request builder.
+//! internal/util/gemini_schema.go), used by the xAI request builder, and
+//! [`break_ref_cycles`], which edits only recursive schemas, for Meta.
 //!
 //! The schema is decoded into Go's `any` model, its references are resolved, and it is
 //! marshalled again, as Go does. Go's Gemini and Antigravity schema cleaners, which share
@@ -7,11 +8,148 @@
 //! request document.
 
 use crate::protocol::json::{self as gj, GoValue};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// InlineLocalRefs.
 pub fn inline_local_refs(schema: &[u8]) -> Vec<u8> {
     on_ref_stack(schema, || inline_refs(schema.to_vec()))
+}
+
+/// `schema` with each local `$ref` that closes a cycle replaced by the typed hint inlining
+/// ends cycles with. `None` leaves the schema as it is: it has no cycle, or it uses `$id`,
+/// anchors, dynamic or non-local references, whose meaning depends on where they stand.
+/// Nothing is expanded, so references outside a cycle stay and the result stays small.
+///
+/// ponytail: a schema or reference chain nested past [`gj::WALK_DEPTH_LIMIT`] is left as it
+/// is, and so is a cycle through a percent-encoded pointer, which `resolve_pointer` does not
+/// decode. Walk on a heap stack, and decode there, to lift these.
+pub fn break_ref_cycles(schema: &[u8]) -> Option<Vec<u8>> {
+    if !contains_seq(schema, br#""$ref""#) {
+        return None;
+    }
+    let root = GoValue::parse(schema)?;
+    let mut levels = vec![(&root, 0)];
+    while let Some((value, depth)) = levels.pop() {
+        if depth > gj::WALK_DEPTH_LIMIT {
+            return None;
+        }
+        match value {
+            GoValue::Array(items) => levels.extend(items.iter().map(|v| (v, depth + 1))),
+            GoValue::Object(map) => levels.extend(map.values().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    let mut cycles = Cycles {
+        root: &root,
+        open: HashSet::new(),
+        done: HashSet::new(),
+        cuts: HashMap::new(),
+    };
+    cycles.visit(&root, 0)?;
+    (!cycles.cuts.is_empty()).then(|| cycles.cut(&root).marshal_no_html())
+}
+
+/// A depth-first walk over subschemas and the local references between them. Values are
+/// identified by their address in `root`, which does not change during the walk.
+struct Cycles<'a> {
+    root: &'a GoValue,
+    /// The values being walked and every value that contains one of them: a reference to
+    /// any of these leads back to itself.
+    open: HashSet<*const GoValue>,
+    done: HashSet<*const GoValue>,
+    /// The objects whose `$ref` closes a cycle, with its target.
+    cuts: HashMap<*const GoValue, (&'a str, &'a GoValue)>,
+}
+
+impl<'a> Cycles<'a> {
+    /// `None` when the schema must be left as it is.
+    fn visit(&mut self, value: &'a GoValue, depth: usize) -> Option<()> {
+        let id = std::ptr::from_ref(value);
+        if depth > gj::WALK_DEPTH_LIMIT {
+            return None;
+        }
+        if self.done.contains(&id) {
+            return Some(());
+        }
+        self.open.insert(id);
+        match value {
+            GoValue::Array(items) => {
+                for item in items {
+                    self.visit(item, depth + 1)?;
+                }
+            }
+            GoValue::Object(node) => {
+                if [
+                    "$id",
+                    "$anchor",
+                    "$dynamicAnchor",
+                    "$recursiveAnchor",
+                    "$dynamicRef",
+                    "$recursiveRef",
+                ]
+                .iter()
+                .any(|key| node.contains_key(*key))
+                {
+                    return None;
+                }
+                if let Some(GoValue::String(reference)) = node.get("$ref") {
+                    if reference != "#" && !reference.starts_with("#/") {
+                        return None;
+                    }
+                    self.follow(id, reference, depth)?;
+                }
+                for (key, item) in node {
+                    match item {
+                        _ if is_literal_value_keyword(key.as_bytes()) => {}
+                        GoValue::Object(names) if is_name_map_keyword(key) => {
+                            self.open.insert(item);
+                            for schema in names.values() {
+                                self.visit(schema, depth + 1)?;
+                            }
+                            self.open.remove(&std::ptr::from_ref(item));
+                        }
+                        _ => self.visit(item, depth + 1)?,
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.open.remove(&id);
+        self.done.insert(id);
+        Some(())
+    }
+
+    fn follow(&mut self, from: *const GoValue, reference: &'a str, depth: usize) -> Option<()> {
+        let Some(mut containers) = pointer_path(self.root, reference) else {
+            return Some(());
+        };
+        let target = containers.pop()?;
+        if self.open.contains(&std::ptr::from_ref(target)) {
+            self.cuts.insert(from, (reference, target));
+            return Some(());
+        }
+        containers.retain(|value| self.open.insert(*value));
+        self.visit(target, depth + 1)?;
+        for value in containers {
+            self.open.remove(&std::ptr::from_ref(value));
+        }
+        Some(())
+    }
+
+    /// A copy of `value` with the cuts made.
+    fn cut(&self, value: &GoValue) -> GoValue {
+        match value {
+            GoValue::Array(items) => GoValue::Array(items.iter().map(|item| self.cut(item)).collect()),
+            GoValue::Object(node) => {
+                let node = node.iter().map(|(key, item)| (key.clone(), self.cut(item))).collect();
+                GoValue::Object(match self.cuts.get(&std::ptr::from_ref(value)) {
+                    Some((reference, target)) => cyclic_ref_fallback(&node, target, reference),
+                    None => node,
+                })
+            }
+            other => other.clone(),
+        }
+    }
 }
 
 /// Runs `f` on a scoped thread with Go's maximum goroutine stack (1 GiB, reserved, not
@@ -111,9 +249,10 @@ fn decode_first(text: &[u8]) -> Option<GoValue> {
 /// this budget degrade to a typed hint like cycles do.
 const MAX_INLINED_SCHEMA_BYTES: usize = 256 * 1024;
 /// maxFallbackDescriptionBytes: the longest target description a degraded reference copies.
+/// Its type is held to the same length, so many references cannot multiply a large target.
 const MAX_FALLBACK_DESCRIPTION_BYTES: usize = 512;
 
-type Active = std::collections::HashSet<String>;
+type Active = HashSet<String>;
 
 /// The inlining budget of one call, and each reference's target size. Targets never
 /// change within a call, so a reference used many times is sized once (Go sizes it on
@@ -366,8 +505,14 @@ fn resolve_schema_entry(
 }
 
 fn resolve_pointer<'a>(root: &'a GoValue, reference: &str) -> Option<&'a GoValue> {
+    pointer_path(root, reference)?.pop()
+}
+
+/// The target of `#` or a `#/` pointer, after every value that contains it, `root` first.
+fn pointer_path<'a>(root: &'a GoValue, reference: &str) -> Option<Vec<&'a GoValue>> {
     let mut current = root;
-    for raw in reference["#/".len()..].split('/') {
+    let mut path = vec![root];
+    for raw in reference.strip_prefix("#/").into_iter().flat_map(|p| p.split('/')) {
         let part = String::from_utf8(pointer_unescape(raw.as_bytes())).unwrap_or_default();
         current = match current {
             GoValue::Object(map) => map.get(&part)?,
@@ -377,8 +522,9 @@ fn resolve_pointer<'a>(root: &'a GoValue, reference: &str) -> Option<&'a GoValue
             }
             _ => return None,
         };
+        path.push(current);
     }
-    Some(current)
+    Some(path)
 }
 
 fn cyclic_ref_fallback(node: &Map, target: &GoValue, reference: &str) -> Map {
@@ -386,10 +532,15 @@ fn cyclic_ref_fallback(node: &Map, target: &GoValue, reference: &str) -> Map {
     if let GoValue::Object(target) = target {
         for key in ["type", "nullable", "description"] {
             if let Some(v) = target.get(key) {
-                if key == "description" && matches!(v, GoValue::String(d) if d.len() > MAX_FALLBACK_DESCRIPTION_BYTES) {
-                    continue;
+                let short = |v: &GoValue| matches!(v, GoValue::String(s) if s.len() <= MAX_FALLBACK_DESCRIPTION_BYTES);
+                if match v {
+                    GoValue::Bool(_) => true,
+                    // A type list names each of the seven JSON types at most once.
+                    GoValue::Array(types) => types.len() <= 7 && types.iter().all(short),
+                    other => short(other),
+                } {
+                    out.insert(key.into(), v.clone());
                 }
-                out.insert(key.into(), v.clone());
             }
         }
     }
