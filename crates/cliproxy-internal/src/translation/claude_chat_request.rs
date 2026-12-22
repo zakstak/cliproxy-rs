@@ -7,6 +7,7 @@ use crate::translation::{
     Error, Registered, RequestCtx, claude_chat_response,
     claude_property_keys::PropertyKeys,
     claude_schema::{self, ToolSchema},
+    claude_structured_output,
     common::{self, UserTurnDrops, trim_space},
     media::{ClaudeDocument, claude_document},
     thinking,
@@ -266,6 +267,7 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
             );
         }
     }
+    claude_structured_output::apply(&mut out, model, &root.get("response_format"));
     Ok(thinking::apply_translated_summary_to_claude(
         ctx.registry,
         &out,
