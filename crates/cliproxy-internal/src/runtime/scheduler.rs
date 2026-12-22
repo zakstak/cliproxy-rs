@@ -1348,7 +1348,7 @@ impl Scheduler {
             return;
         }
         let success = match outcome {
-            Outcome::Success => true,
+            Outcome::Success | Outcome::Counted => true,
             // Under `never`, a failure keeps the session on its credential.
             Outcome::Failure(_) if policy.session_affinity_rebind.never(&selection.model) => return,
             Outcome::Failure(error) if policy.error_action(c, error).cooldown => false,
@@ -1726,7 +1726,7 @@ impl Scheduler {
             }
         }
         let error = match outcome {
-            Outcome::Success => {
+            Outcome::Success | Outcome::Counted => {
                 // Active credential quota survives success on an in-flight sibling.
                 let global = (c.id.clone(), String::new());
                 if self.cooldowns.get(&global).is_some_and(|s| s.quota && s.deadline > now) {
@@ -1743,7 +1743,9 @@ impl Scheduler {
                 {
                     return;
                 }
-                self.note_recovery(&c.id, Some(model.to_owned()), seq);
+                if matches!(outcome, Outcome::Success) {
+                    self.note_recovery(&c.id, Some(model.to_owned()), seq);
+                }
                 // A request that started before a bounded window opened leaves it for the
                 // window's own probe.
                 if let Some(ended) = self

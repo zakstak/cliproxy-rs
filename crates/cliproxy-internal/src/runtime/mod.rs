@@ -1415,6 +1415,9 @@ pub fn standalone_admission<'a>(
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Success,
+    /// A token count succeeded: a success that says nothing about the model's quota (a
+    /// count often sends nothing upstream), so no late failure is measured against it.
+    Counted,
     Failure(ExecError),
     /// A failure that must not change availability (compact request faults, a
     /// missing count_tokens endpoint).
@@ -2530,13 +2533,16 @@ impl CredentialStore {
 
     fn record_model(&self, lease: &Lease, model: &str, outcome: &Outcome) {
         let slot = match outcome {
-            Outcome::Success => 0,
+            Outcome::Success | Outcome::Counted => 0,
             Outcome::Failure(_) | Outcome::Neutral(_) => 1,
             Outcome::Cancelled => 2,
         };
         self.stats[slot].fetch_add(1, Ordering::Relaxed);
         if !matches!(outcome, Outcome::Cancelled) {
-            self.note_activity(&lease.credential.id, matches!(outcome, Outcome::Success));
+            self.note_activity(
+                &lease.credential.id,
+                matches!(outcome, Outcome::Success | Outcome::Counted),
+            );
         }
         let inner = self.read();
         // Outcomes from credentials deleted/re-created during an attempt must not
