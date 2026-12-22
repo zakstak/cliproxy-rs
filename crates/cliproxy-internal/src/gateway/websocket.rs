@@ -1878,7 +1878,19 @@ impl Connection {
     /// close, which would only send the whole transcript back to exhausted accounts. The
     /// turn itself never moves to another credential.
     fn limit_is_final(&self, failure: &Failure, pinned: &str, model: &str) -> bool {
-        self.codex_client && failure.limit.is_some() && self.available(model).iter().all(|c| c.id == pinned)
+        if !self.codex_client || failure.limit.is_none() {
+            return false;
+        }
+        let registry = self.rt.registry();
+        let aliases = crate::runtime::registry::global_aliases(&self.rt.config());
+        let selection = crate::runtime::Selection {
+            providers: self.providers(model).0,
+            model: resolve_auto(&self.rt, &registry, model),
+            exclude: vec![pinned.to_owned()],
+            ..Default::default()
+        };
+        let admit = crate::runtime::admission(&registry, &aliases, &selection, &self.rt.executors);
+        !self.rt.store().any_ready(&selection, &self.rt.policy(), &admit)
     }
 
     /// `responsesWebsocketAuthAvailableForModel`: enabled and not cooling for the model.
