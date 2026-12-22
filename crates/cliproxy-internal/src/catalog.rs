@@ -42,6 +42,9 @@ pub struct ThinkingSupport {
     pub disable_type: String,
     /// Discrete effort levels; empty means budget-based thinking.
     pub levels: Vec<String>,
+    /// Client work modes (`ultra`), which Codex clients list beside the levels. They are
+    /// never sent upstream as an effort (Go CLIProxyAPI `d059100f`, after v8.0.35).
+    pub modes: Vec<String>,
 }
 
 /// One model definition. Typed fields cover what routing and translation read; `raw` keeps
@@ -170,13 +173,14 @@ const MODEL: [(&str, Kind, bool); 22] = [
     ("support_configuration_update", Flag, true),
 ];
 /// `ThinkingSupport`'s JSON fields.
-const THINKING: [(&str, Kind, bool); 6] = [
+const THINKING: [(&str, Kind, bool); 7] = [
     ("min", Int, true),
     ("max", Int, true),
     ("zero_allowed", Flag, true),
     ("dynamic_allowed", Flag, true),
     ("disable_type", Text, true),
     ("levels", List, true),
+    ("modes", List, true),
 ];
 
 /// `raw` for typed deserialisation, with `-0` as 0 in its integer fields and `thinking`'s:

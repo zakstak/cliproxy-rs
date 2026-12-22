@@ -442,7 +442,7 @@ async fn sign_in_with_chatgpt_takes_the_native_route() {
         &credential(Kind::Siwc, "http://127.0.0.1:1"),
         &chat
     ));
-    let body = r#"{"model":"gpt-test","stream":false,"store":true,"temperature":0.5,"max_output_tokens":9,"prompt_cache_retention":"24h","instructions":" ","input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"type":"message","role":"user","content":"hi"}]}"#;
+    let body = r#"{"model":"gpt-test","stream":false,"store":true,"temperature":0.5,"max_output_tokens":9,"prompt_cache_retention":"24h","instructions":" ","reasoning":{"effort":"ultra"},"input":[{"type":"configuration_update","reasoning":{"effort":"ultra"}},{"type":"message","role":"user","content":"hi"}]}"#;
     let mock = Mock::start().await;
     mock.script(
         "/responses",
