@@ -259,7 +259,7 @@ fn walk_unknown(value: &mut Value, schema: &Schema, path: &str, out: &mut Vec<(S
 /// The settings in a canonical v8 document that the schema does not have, as v8 paths:
 /// names only, never values. A name that is the operator's own data is `*`: a map's key
 /// (a header, an OAuth channel), and an unknown key that is not worded like a setting or
-/// sits right under `access` or `api-keys`, where it could be a client key.
+/// sits right under `api-keys`, where it could be a client key.
 pub fn unknown_keys(value: &Value) -> Vec<String> {
     fn worded(name: &str) -> bool {
         name.len() <= 64
@@ -286,11 +286,7 @@ pub fn unknown_keys(value: &Value) -> Vec<String> {
                 Some(inner) if schema.get("map").is_some() => walk(value, inner, &format!("{path}{dot}*"), out),
                 Some(inner) => walk(value, inner, &format!("{path}{dot}{name}"), out),
                 None => {
-                    let name = if !["access", "api-keys"].contains(&path) && worded(name) {
-                        name
-                    } else {
-                        "*"
-                    };
+                    let name = if path != "api-keys" && worded(name) { name } else { "*" };
                     out.insert(format!("{path}{dot}{name}"));
                 }
             }
@@ -617,10 +613,10 @@ mod tests {
         // A client key or other data written as a mapping key is located, not printed.
         assert_eq!(
             unknown(
-                "api-keys: {my-own-passphrase: alice}\naccess: {another-passphrase: alice}\n\
+                "api-keys: {my-own-passphrase: alice}\naccess: {allow-open-acess: true}\n\
                  server: {sk-a1b2c3d4e5f6: alice, \"x\\ny\": 1}\n"
             ),
-            ["access.*", "api-keys.*", "server.*"]
+            ["access.allow-open-acess", "api-keys.*", "server.*"]
         );
         // A mapping in place of the key list: the load refuses it, and nothing is named.
         let misplaced = "access: {api-keys: {my-own-passphrase: alice}}\nserver: {host: {my-own-passphrase: 1}}\n";
