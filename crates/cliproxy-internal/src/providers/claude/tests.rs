@@ -976,7 +976,7 @@ async fn zero_length_text_blocks_never_reach_anthropic() {
     let body = |stream: bool| {
         serde_json::json!({"model":"claude-opus-5","max_tokens":128,"stream":stream,"system":"House rules","messages":[
             {"role":"user","content":[empty,{"type":"text","text":"Say hello."}]},
-            {"role":"assistant","content":[empty]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":""},empty]},
             {"role":"user","content":[{"type":"text","text":"Try again."},{"type":"text","text":"","cache_control":{"type":"ephemeral"}}]},
             {"role":"assistant","content":[empty,{"type":"text","text":" "},{"type":"tool_use","id":"t1","name":"lookup","input":{"text":""}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
@@ -1000,6 +1000,22 @@ async fn zero_length_text_blocks_never_reach_anthropic() {
             assert!(blocks.iter().any(|b| b["text"] == " "), "{sent}");
             assert!(blocks.iter().any(|b| b["input"]["text"] == ""), "{sent}");
         }
+    }
+    // Cloaking gives a first user turn of only empty text other content, so the text goes.
+    for (model, count) in [
+        ("claude-sonnet-4-6", false),
+        ("claude-sonnet-4-6", true),
+        ("claude-opus-5", false),
+    ] {
+        let body = serde_json::json!({"model":model,"max_tokens":128,"system":"House rules","messages":[{"role":"user","content":[empty]},{"role":"assistant","content":"Hello."},{"role":"user","content":"Go on."}]});
+        let prepared = prepare_native_contract(&body.to_string(), Default::default(), &oauth, &cfg, count)
+            .await
+            .unwrap();
+        assert!(
+            !prepared.body.contains(r#""text":"""#),
+            "{model} {count}: {}",
+            prepared.body
+        );
     }
     let prepared = prepare_native_contract(&body(false), Default::default(), &custom, &cfg, false)
         .await

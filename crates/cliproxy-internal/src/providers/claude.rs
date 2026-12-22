@@ -1043,8 +1043,9 @@ fn sanitize_for_upstream(mut body: String, base_model: &str, preserve_empty_thin
 /// turn that held nothing else. Any other turn of only empty text stays as sent: without
 /// its blocks Anthropic refuses it too.
 ///
-/// Runs before cloaking, which places system turns after the leading user turns: a turn
-/// dropped later could leave one between two user turns, which Anthropic refuses.
+/// Runs with [`sanitize_for_upstream`] before cloaking, which places system turns after
+/// the leading user turns: a turn dropped later could leave one between two user turns,
+/// which Anthropic refuses.
 fn drop_empty_text(body: String) -> String {
     if !body.contains(r#""""#) || !rawjson::valid(&body) {
         return body;
@@ -1349,6 +1350,7 @@ impl<'a> Ctx<'a> {
         let mut body = translated;
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
+        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
         if self.first_party {
             body = drop_empty_text(body);
         }
@@ -1403,6 +1405,10 @@ impl<'a> Ctx<'a> {
                     explicit,
                 },
             );
+            // The first user turn now holds more than the empty text it may have had.
+            if self.first_party {
+                body = drop_empty_text(body);
+            }
             // Cross-model refusal fallback is opt-in (Go v8.0.67 fa11a573): without
             // `upstream.claude.server-side-fallback` the request keeps the caller's
             // `fallbacks`, or none. A caller's value, even `[]` or `"default"`, is kept.
@@ -1543,7 +1549,6 @@ impl<'a> Ctx<'a> {
                 reverse = Arc::new(aliases);
             }
         }
-        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
         if self.cli_profile {
             body = self.apply_identity(&body, &session_id)?;
         }
@@ -1670,6 +1675,7 @@ impl<'a> Ctx<'a> {
         let mut body = utf8(translated).into_owned();
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
+        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
         if self.first_party {
             body = drop_empty_text(body);
         }
@@ -1683,6 +1689,10 @@ impl<'a> Ctx<'a> {
                 return Err(ExecError::local(400, FailureScope::Request, message));
             }
             body = cloak::relocate_system_for_count(&body, strict, explicit);
+            // The first user turn now holds more than the empty text it may have had.
+            if self.first_party {
+                body = drop_empty_text(body);
+            }
             if !words.is_empty()
                 && let Some(m) = cloak::SensitiveWords::new(&words)
             {
@@ -1693,7 +1703,6 @@ impl<'a> Ctx<'a> {
         if !explicit {
             body = cloak::normalize_ttl(body);
         }
-        body = cloak::normalize_scope(body);
         let (mut extra_betas, stripped) = extract_betas(body);
         body = stripped;
         extra_betas.push(betas::TOKEN_COUNTING.into());
@@ -1703,7 +1712,6 @@ impl<'a> Ctx<'a> {
                 .unwrap_or(alias::DEFAULT_SECRET);
             body = alias::remap(&body, secret).0;
         }
-        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
         body = cloak::strip_prompt_cache_options(body);
         if self.first_party || self.cli_profile {
             for field in ["metadata", "context_management", "diagnostics"] {
@@ -1713,6 +1721,7 @@ impl<'a> Ctx<'a> {
         if self.cli_profile {
             body = strip_attribution_system(&body);
         }
+        body = cloak::normalize_scope(body);
         validate_mid_system(&body, confirmed, self.first_party)?;
         body = cloak::strip_prompt_cache_options(self.count_rules(req, body, baseline));
         let (headers, order) = self
