@@ -356,3 +356,50 @@ fn a_bare_name_means_the_only_namespace_child_that_has_it() {
         }
     }
 }
+
+/// Claude can call a tool only after its definition. One called before a user message
+/// could carry the definition is declared at the top level, on that turn and later ones.
+#[test]
+fn a_tool_called_before_its_turn_stays_top_level() {
+    let mut input = vec![
+        user("one"),
+        assistant("two"),
+        added(json!([tool("beta")])),
+        json!({"type": "function_call", "call_id": "call_1", "name": "beta", "arguments": "{}"}),
+        json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"}),
+    ];
+    for _ in 0..2 {
+        let out = translate(true, &request(json!([tool("alpha")]), json!(input)));
+        assert_eq!(names(&out["tools"]), ["alpha", "beta"], "{out}");
+        assert_eq!(defined(&out), Vec::<Vec<&str>>::new(), "{out}");
+        input.extend([assistant("three"), user("four")]);
+    }
+}
+
+/// A tool added later never changes what an earlier bare call was sent as, whether it
+/// makes the name ambiguous or is the first to declare it. A new call sees every tool.
+#[test]
+fn a_later_tool_never_renames_an_earlier_call() {
+    let namespace = |name: &str| json!({"type": "namespace", "name": name, "tools": [tool("send")]});
+    let call = json!({"type": "function_call", "call_id": "call_1", "name": "send", "arguments": "{}"});
+    let output = json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"});
+    for (first, later, sent, returned) in [
+        (namespace("mail"), namespace("chat"), "mail__send", None),
+        (namespace("mail"), tool("send"), "mail__send", None),
+        (tool("alpha"), namespace("chat"), "send", Some("chat")),
+    ] {
+        let body = |input: Value| request(json!([first]), input);
+        let before = translate(true, &body(json!([user("one"), call, output])));
+        let body = body(json!([user("one"), call, output, added(json!([later]))]));
+        let after = translate(true, &body);
+        assert_eq!(before["messages"][1]["content"][0]["name"], sent, "{before}");
+        assert_eq!(
+            before["messages"],
+            json!(after["messages"].as_array().unwrap()[..3]),
+            "{after}"
+        );
+        for item in returned_calls(&body, "send") {
+            assert_eq!(item["namespace"].as_str(), returned, "{item}");
+        }
+    }
+}

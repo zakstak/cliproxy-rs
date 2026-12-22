@@ -120,13 +120,14 @@ pub(crate) fn convert(
     // The number of `additional_tools` items read, and per item sent as a system turn its
     // slot in `pending.system` and its descriptors.
     let (mut source, mut late) = (0, Vec::<(usize, Vec<usize>)>::new());
+    let forced = matches!(&*root.get("tool_choice.type").bytes(), b"function" | b"custom");
     for (index, item) in items.iter().enumerate() {
         if item.get("type").str() == "additional_tools" {
             source += usize::from(item.get("tools").is_array());
             let first = descriptors.partition_point(|d| d.priority < source);
             // Anthropic wants a tool in `tools` before any defined in a message, and
             // documents a forced `tool_choice` only for tools declared there.
-            if !(ctx.system_turns && started && first > 0) || root.get("tool_choice").is_object() {
+            if !(ctx.system_turns && started && first > 0) || forced {
                 continue;
             }
             let (mut orders, mut blocks) = (vec![], vec![]);
@@ -202,7 +203,7 @@ pub(crate) fn convert(
                 if !raw_id.is_empty() {
                     emitted_uses.insert(raw_id);
                 }
-                let name = names.call_identity(item);
+                let name = names.call_identity(item, source);
                 let mut tool_use = br#"{"type":"tool_use","id":"","name":"","input":{}}"#.to_vec();
                 gj::set_str(&mut tool_use, "id", &id);
                 gj::set_str(&mut tool_use, "name", names.claude_name(&name));
@@ -221,6 +222,8 @@ pub(crate) fn convert(
                     }
                 }
                 pending.tool_use(tool_use);
+                // A tool still waiting for a user message would be defined after this call.
+                pending.queued.retain(|slot| late.iter().all(|(s, _)| s != slot));
             }
             b"function_call_output" | b"custom_tool_call_output" => {
                 let raw_id = extract_call_id(item);
@@ -277,7 +280,7 @@ pub(crate) fn convert(
         }
     }
     pending.flush();
-    // Tools no user message follows are declared at the top level.
+    // Tools left without a turn are declared at the top level.
     late.retain(|(slot, _)| std::mem::take(&mut pending.system[*slot]).is_empty());
     let late: HashSet<usize> = late.into_iter().flat_map(|(_, orders)| orders).collect();
     let (mut messages, top_level) = pending.finish();
@@ -1735,9 +1738,9 @@ fn descriptor_to_claude(d: &Descriptor<'_>, claude_name: &[u8]) -> Option<Vec<u8
 pub(crate) struct ToolNames {
     to_claude: HashMap<Vec<u8>, Vec<u8>>,
     from_claude: HashMap<Vec<u8>, Vec<u8>>,
-    /// Namespace child name -> qualified name, `None` when several children have it
-    /// (Go a2f21893).
-    bare: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Name without namespace -> the declared tools that have it, as
+    /// ([`Descriptor::priority`], qualified name).
+    bare: HashMap<Vec<u8>, Vec<(usize, Vec<u8>)>>,
 }
 
 fn valid_claude_name(name: &[u8]) -> bool {
@@ -1771,10 +1774,12 @@ impl ToolNames {
             if winners.get(&d.name) != Some(&d.order) {
                 continue;
             }
-            if !d.direct && !winners.contains_key(&d.child_name) {
-                let bare = names.bare.entry(d.child_name.clone());
-                bare.and_modify(|name| *name = None).or_insert(Some(d.name.clone()));
-            }
+            let bare = if d.direct { &d.name } else { &d.child_name };
+            names
+                .bare
+                .entry(bare.clone())
+                .or_default()
+                .push((d.priority, d.name.clone()));
             match d.kind.as_slice() {
                 b"function" | b"custom" => declared.entry(d.priority).or_default().push(d.name.clone()),
                 _ => names.assign(d.name.clone(), d.name.clone(), &mut taken),
@@ -1787,15 +1792,22 @@ impl ToolNames {
         names
     }
 
-    /// The tool a history call names: by its `namespace`, else as the only namespace
-    /// child with its bare name.
-    fn call_identity(&self, item: &Res<'_>) -> Vec<u8> {
+    /// The only tool declared up to `source` with this bare name (Go a2f21893).
+    fn resolve(&self, bare: &[u8], source: usize) -> Option<&Vec<u8>> {
+        let mut declared = self.bare.get(bare)?.iter().take_while(|(at, _)| *at <= source);
+        let (_, name) = declared.next()?;
+        declared.next().is_none().then_some(name)
+    }
+
+    /// The tool a history call names, among those declared before it: a tool added later
+    /// must not change it.
+    fn call_identity(&self, item: &Res<'_>, source: usize) -> Vec<u8> {
         let name = item.get("name").bytes().into_owned();
         let namespace = trim_space(&item.get("namespace").bytes()).to_vec();
         if !namespace.is_empty() {
             return qualify_namespace_name(&namespace, &name);
         }
-        self.bare.get(&name).cloned().flatten().unwrap_or(name)
+        self.resolve(&name, source).cloned().unwrap_or(name)
     }
 
     pub(crate) fn claude_name(&self, identity: &[u8]) -> Vec<u8> {
@@ -1808,7 +1820,8 @@ impl ToolNames {
     pub(crate) fn identity(&self, claude_name: &[u8]) -> Vec<u8> {
         self.from_claude
             .get(claude_name)
-            .or_else(|| self.bare.get(claude_name)?.as_ref())
+            .filter(|identity| *identity != claude_name)
+            .or_else(|| self.resolve(claude_name, usize::MAX))
             .cloned()
             .unwrap_or_else(|| claude_name.to_vec())
     }
@@ -1872,9 +1885,13 @@ fn history_tool_identities(root: &Res<'_>, names: &ToolNames) -> Vec<Vec<u8>> {
     let mut ids = vec![];
     let input = root.get("input");
     if input.is_array() {
+        let mut source = 0;
         input.each(|_, item| {
+            if item.get("type").str() == "additional_tools" {
+                source += usize::from(item.get("tools").is_array());
+            }
             if matches!(&*item.get("type").bytes(), b"function_call" | b"custom_tool_call") {
-                let name = names.call_identity(&item);
+                let name = names.call_identity(&item, source);
                 if !name.is_empty() {
                     ids.push(name);
                 }
