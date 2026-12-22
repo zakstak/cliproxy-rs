@@ -206,7 +206,7 @@ While a history store is open, every upstream attempt is tracked as if `observab
 
 | Setting | What it does |
 |---|---|
-| `catalog`, `codex-catalog` | Where the model catalog (`models.json`) and the Codex client catalog come from: an absolute local path or an `http`/`https` URL. Empty keeps the default. Any other value, such as a relative path, `~/models.json` or a `file://` URL, refuses the config, as in CLIProxyAPI v8.0.35. Each catalog is read at start (the default Codex client catalog when it is first needed) and every three hours. A URL, and the default, is downloaded through `proxy-url`; if `proxy-url` is not a usable proxy URL, the download fails and the last valid catalog stays. See [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md). |
+| `catalog`, `codex-catalog` | Where the model catalog (`models.json`) and the Codex client catalog come from: an absolute local path or an `http`/`https` URL. Empty keeps the default. Any other value, such as a relative path, `~/models.json` or a `file://` URL, refuses the config, as in CLIProxyAPI v8.0.35. Each catalog is read at start (the default Codex client catalog when it is first needed) and every three hours. A failed read is tried again after 30 seconds, then at doubling intervals up to 10 minutes. A URL, and the default, is downloaded through `proxy-url`; if `proxy-url` is not a usable proxy URL, the download fails and the last valid catalog stays. See [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md). |
 
 To read both catalogs now instead of waiting for the next three-hourly read, send `POST /v8/management/models/refresh` (or `POST /v8/management/routing/model-definitions/refresh`) with the management key:
 

@@ -553,6 +553,7 @@ fn intersect_thinking(a: &ThinkingSupport, b: &ThinkingSupport) -> ThinkingSuppo
         // Go leaves DisableType out of the intersection.
         disable_type: String::new(),
         levels: intersect(&a.levels, &b.levels),
+        modes: intersect(&a.modes, &b.modes),
     }
 }
 
@@ -825,12 +826,12 @@ fn reasoning_description(level: &str) -> &str {
     }
 }
 
-/// `applyCodexClientThinkingMetadata`: the levels the client may pick, medium by
-/// default when offered.
+/// `applyCodexClientThinkingMetadata`: the levels and modes the client may pick, medium
+/// by default when offered.
 fn apply_thinking(entry: &mut Map, thinking: &ThinkingSupport, version: &str) {
     let mut levels = Vec::new();
     let (mut default, mut first) = (String::new(), String::new());
-    for raw in &thinking.levels {
+    for raw in thinking.levels.iter().chain(&thinking.modes) {
         let level = normalize_level(raw, version);
         if level.is_empty() {
             continue;

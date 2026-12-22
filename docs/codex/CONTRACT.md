@@ -1509,6 +1509,9 @@ Request fields and controls:
   `tool_choice` type (or `tool` without a name), an unknown `thinking` type, an
   `output_config` member other than `effort` and `format`, or an `output_config.effort`
   without a `thinking` type (#80; a `null` or blank effort counts as absent);
+- `ultra` as the effort that would be sent (#317): it is a client mode, which the first-party client
+  replaces before it sends (`protocol/src/openai_models/reasoning_effort.rs`), and the
+  multi-agent work it selects has no Responses field;
 - Chat `stop`, `n` above 1, a non-zero penalty, `seed`, `logit_bias`, `logprobs`,
   `store: true` (the encrypted-reasoning round trip needs `store: false`), audio or
   other non-text modalities, a message `name` or `refusal`, or a `response_format`
