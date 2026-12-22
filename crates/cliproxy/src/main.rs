@@ -39,6 +39,9 @@ struct Args {
     /// Configure File Path
     #[arg(long, default_value = "")]
     config: String,
+    /// Check the config file, report errors and unknown settings, and exit without starting or writing anything
+    #[arg(long)]
+    check_config: bool,
     /// Write process logs to this file (10 MiB rotation), without a shell wrapper.
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -266,7 +269,8 @@ fn go_parse_bool(v: &str) -> Option<bool> {
 /// Go `argvEnablesBoolFlag`: a pre-parse scan (stops at the first non-flag) used to
 /// keep stdout clean for `--discover-json`.
 fn argv_enables_bool_flag(args: &[String], name: &str) -> bool {
-    const BOOL_FLAGS: [&str; 16] = [
+    const BOOL_FLAGS: [&str; 17] = [
+        "check-config",
         "codex-login",
         "codex-device-login",
         "claude-login",
@@ -506,6 +510,24 @@ fn shutdown_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
     rx
 }
 
+/// `-check-config`: what loading `path` and starting on it would refuse, without
+/// [`Config::load`]'s write of the hashed management key. Unknown settings are reported
+/// but are no error.
+fn check_config(path: &Path) -> anyhow::Result<()> {
+    let config = std::fs::read_to_string(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| Config::parse(&text))
+        .with_context(|| format!("failed to load config {}", path.display()))?;
+    for key in config.unknown_keys() {
+        println!("unknown setting (no effect): {key}");
+    }
+    cliproxy_internal::config::validate_catalog_sources(config.document.get("models"))?;
+    cliproxy_internal::storage::HistorySettings::from_config(&config)?;
+    cliproxy_internal::gateway::listener::tls_acceptor(&config)?;
+    println!("{}: no errors", path.display());
+    Ok(())
+}
+
 /// Go `LoadConfigOptional`: in cloud deploy mode a missing, empty or undecodable file
 /// is an empty config (the server then stands by).
 fn load_config(path: &Path, optional: bool) -> anyhow::Result<Config> {
@@ -590,6 +612,20 @@ fn main() -> anyhow::Result<()> {
     let working_dir = prescan_value(&raw[1..], "working-dir");
     if let Some(dir) = &working_dir {
         std::env::set_current_dir(dir).with_context(|| format!("change to working directory {dir:?}"))?;
+    }
+    // Before anything that writes, starts threads or reads `.env`.
+    if argv_enables_bool_flag(&raw[1..], "check-config") {
+        let mut cmd = Args::command();
+        let flags = go_flags(&cmd, raw.clone()).unwrap_or_else(|e| flag_error(&mut cmd, &e));
+        let args = Args::parse_from(flags);
+        if args.check_config {
+            let path = if args.config.is_empty() {
+                "config.yaml"
+            } else {
+                &args.config
+            };
+            return check_config(Path::new(path));
+        }
     }
     // Next, relative to that directory, so every line from here on reaches the file:
     // sizing the runtime can warn.
@@ -809,6 +845,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // Go ConfigureLogOutput and SetLogLevel, before any login command.
     cliproxy_internal::gateway::logging::configure(&config);
     tracing::info!("{}", banner());
+    config.warn_unknown_keys();
     let ran = command(&args, &config).await;
     if !matches!(ran, Ok(Ran::Nothing)) {
         return ran.map(|_| ());

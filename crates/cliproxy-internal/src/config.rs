@@ -899,6 +899,20 @@ impl Config {
         Ok(cfg)
     }
 
+    /// The settings this config holds that cliproxy-rs does not know and ignores, as v8
+    /// paths without their values.
+    pub fn unknown_keys(&self) -> std::collections::BTreeSet<String> {
+        schema::unknown_keys(&self.document)
+    }
+
+    /// One log line naming every [`Config::unknown_keys`], if there are any.
+    pub fn warn_unknown_keys(&self) {
+        let keys = Vec::from_iter(self.unknown_keys());
+        if !keys.is_empty() {
+            tracing::warn!("config: unknown settings have no effect: {}", keys.join(", "));
+        }
+    }
+
     /// `access.allow-open-access` (a cliproxy-rs addition, off by default): with no client
     /// keys, serve every client that reaches the port and grant CORS to any origin, as Go
     /// does. Without it a keyless proxy serves local clients only

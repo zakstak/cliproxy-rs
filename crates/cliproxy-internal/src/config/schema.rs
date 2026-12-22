@@ -256,6 +256,44 @@ fn walk_unknown(value: &mut Value, schema: &Schema, path: &str, out: &mut Vec<(S
     }
 }
 
+/// The settings in a canonical v8 document that the schema does not have, as v8 paths:
+/// names only, never values. A name that is the operator's own data is `*`: a map's key
+/// (a header, an OAuth channel), and an unknown key that is not worded like a setting or
+/// sits right under `api-keys`, which could be a client key written as a mapping key.
+pub(super) fn unknown_keys(value: &Value) -> std::collections::BTreeSet<String> {
+    fn worded(name: &str) -> bool {
+        name.len() <= 64
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && name.bytes().filter(u8::is_ascii_digit).count() <= 4
+    }
+    fn walk(value: &Value, schema: &Schema, path: &str, out: &mut std::collections::BTreeSet<String>) {
+        let schema = schema.get("optional").unwrap_or(schema);
+        if let (Some(items), Some(inner)) = (value.as_sequence(), schema.get("list")) {
+            for (i, item) in items.iter().enumerate() {
+                walk(item, inner, &format!("{path}[{i}]"), out);
+            }
+        }
+        let Some(map) = value.as_mapping().filter(|_| schema.is_object()) else {
+            return;
+        };
+        let dot = if path.is_empty() { "" } else { "." };
+        for (key, value) in map {
+            let name = key.as_str().unwrap_or("*");
+            match child(schema, key) {
+                Some(inner) if schema.get("map").is_some() => walk(value, inner, &format!("{path}{dot}*"), out),
+                Some(inner) => walk(value, inner, &format!("{path}{dot}{name}"), out),
+                None => {
+                    let name = if path != "api-keys" && worded(name) { name } else { "*" };
+                    out.insert(format!("{path}{dot}{name}"));
+                }
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(value, &SCHEMA, "", &mut out);
+    out
+}
+
 /// Go's saver writes the typed value of the written keys: a null on a non-pointer
 /// scalar keeps the value Go pre-set before decoding (see [`null_default`]) and a
 /// number or bool in a string field becomes a string. `path` is one path the request
@@ -531,5 +569,52 @@ mod tests {
         let mut migrated = on.clone();
         assert!(archive_unknown(&mut migrated).is_empty());
         assert_eq!(migrated, on);
+    }
+
+    #[test]
+    fn unknown_keys_are_named_without_values_or_operator_data() {
+        let unknown = |text: &str| {
+            let cfg = crate::config::Config::parse(text).unwrap();
+            cfg.unknown_keys().into_iter().collect::<Vec<_>>()
+        };
+        // Issue #319: Go v8.1 settings, a typo and nonsense.
+        assert_eq!(
+            unknown(
+                "config-version: 8\nrouting: {sesion-affinity: true, cooldown: {status-code: 529}}\n\
+                 requests: {payload: {replace: []}}\nclient: {codex: {extra-user-agents: [x]}}\n\
+                 upstream: {claude: {cloak: {caller-system-as-reminder: true}}}\n\
+                 server: {port: 1, response-compression: true, server-id: hidden-value}\n\
+                 totally-unknown: {nested: hidden-value}\n"
+            ),
+            [
+                "client.codex.extra-user-agents",
+                "requests.payload.replace",
+                "routing.cooldown.status-code",
+                "routing.sesion-affinity",
+                "server.response-compression",
+                "server.server-id",
+                "totally-unknown",
+                "upstream.claude.cloak",
+            ]
+        );
+        // The older layout, by v8 path, and entries of lists and maps.
+        assert_eq!(
+            unknown(
+                "remote-management: {alow-remote: true}\n\
+                 codex-api-key: [{api-key: k, wieght: 2, headers: {X-Any: v}, base-url: 'https://h.example'}]\n\
+                 oauth-model-alias: {codex: [{name: a, alias: b, frok: true}]}\n"
+            ),
+            [
+                "api-keys.codex[0].keys[0].wieght",
+                "management.alow-remote",
+                "oauth.model-alias.*[0].frok",
+            ]
+        );
+        // A client key or other data written as a mapping key is located, not printed.
+        assert_eq!(
+            unknown("api-keys: {my-own-passphrase: alice}\naccess: {sk-a1b2c3d4e5f6: alice, \"x\\ny\": 1}\n"),
+            ["access.*", "api-keys.*"]
+        );
+        assert!(unknown("").is_empty());
     }
 }
