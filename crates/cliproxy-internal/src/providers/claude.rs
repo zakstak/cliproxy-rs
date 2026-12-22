@@ -1350,9 +1350,8 @@ impl<'a> Ctx<'a> {
         let mut body = translated;
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
-        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
         if self.first_party {
-            body = drop_empty_text(body);
+            body = drop_empty_text(sanitize_for_upstream(body, &self.base_model, self.is_compat));
         }
         // A Claude client's own thinking, untouched by a model suffix or the summary
         // pipeline (both absent counts): forced tool use leaves it as sent. Values, not
@@ -1548,6 +1547,9 @@ impl<'a> Ctx<'a> {
                 reverse = Arc::new(aliases);
             }
         }
+        if !self.first_party {
+            body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
+        }
         if self.cli_profile {
             body = self.apply_identity(&body, &session_id)?;
         }
@@ -1675,10 +1677,8 @@ impl<'a> Ctx<'a> {
         let mut body = utf8(translated).into_owned();
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
-        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
-        if self.first_party {
-            body = drop_empty_text(body);
-        }
+        // Only Anthropic's own origin is counted upstream.
+        body = drop_empty_text(sanitize_for_upstream(body, &self.base_model, self.is_compat));
         if self.rebuild_mid_system() {
             body = rebuild_mid_system(&body);
         }
@@ -1690,9 +1690,7 @@ impl<'a> Ctx<'a> {
             }
             body = cloak::relocate_system_for_count(&body, strict, explicit);
             // The first user turn now holds more than the empty text it may have had.
-            if self.first_party {
-                body = drop_empty_text(body);
-            }
+            body = drop_empty_text(body);
             if !words.is_empty()
                 && let Some(m) = cloak::SensitiveWords::new(&words)
             {
