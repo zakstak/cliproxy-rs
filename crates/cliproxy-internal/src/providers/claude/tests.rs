@@ -3884,8 +3884,8 @@ async fn proxy_written_thinking_gives_way_to_forced_tools_on_claude_clients() {
 }
 
 /// One Responses request through the full Messages preparation, on `cfg`: whether it
-/// kept mid-session system items in place, and the body sent.
-async fn prepare_responses(credential: &Credential, cfg: &Config, body: &Value) -> (bool, String) {
+/// kept mid-session items in place, and the request sent.
+async fn prepare_responses(credential: &Credential, cfg: &Config, body: &Value) -> (bool, Prepared) {
     let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
     let body = body.to_string();
     let case = serde_json::json!({"request_body": body, "request_headers": [], "path": "/v1/responses"});
@@ -3916,7 +3916,7 @@ async fn prepare_responses(credential: &Credential, cfg: &Config, body: &Value) 
     )
     .unwrap();
     let prepared = ctx.prepare_messages(&req, &translated, &original, false).await.unwrap();
-    (system_turns, prepared.body)
+    (system_turns, prepared)
 }
 
 /// What the prompt cache keys on, without what moves between turns by design: cache
@@ -3972,8 +3972,8 @@ async fn mid_session_developer_item_keeps_the_cached_prefix() {
         serde_json::json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "mid"}]}),
         serde_json::json!({"type": "message", "role": "user", "content": "five"}),
     ]);
-    let (system1, messages1) = cached_prefix(&prepare_responses(&credential, &cfg, &first).await.1);
-    let (_, sent) = prepare_responses(&credential, &cfg, &second).await;
+    let (system1, messages1) = cached_prefix(&prepare_responses(&credential, &cfg, &first).await.1.body);
+    let sent = prepare_responses(&credential, &cfg, &second).await.1.body;
     let (system2, messages2) = cached_prefix(&sent);
     assert_eq!(system1, system2, "{sent}");
     assert_eq!(messages1[..], messages2[..messages1.len()], "{sent}");
@@ -4022,7 +4022,7 @@ async fn mid_session_items_stay_top_level_unless_the_cloaked_wire_sends_them() {
         ]});
         let (system_turns, sent) = prepare_responses(&credential, &cfg, &body).await;
         assert_eq!(system_turns, kept, "{name}");
-        let sent: Value = serde_json::from_str(&sent).unwrap();
+        let sent: Value = serde_json::from_str(&sent.body).unwrap();
         let last = sent["messages"].as_array().unwrap().last().unwrap();
         if kept {
             assert_eq!(last["role"], "system", "{name}: {sent}");
@@ -4036,6 +4036,128 @@ async fn mid_session_items_stay_top_level_unless_the_cloaked_wire_sends_them() {
     let case = serde_json::json!({"request_body": r#"{"model":"claude-opus-4-8","messages":[]}"#, "request_headers": [], "path": "/v1/messages"});
     let req = request(&case);
     assert!(!Ctx::new(&executor, &credential, &req, &cfg).system_turns(&req, false));
+}
+
+/// A Responses conversation that gains tool `beta` in an `additional_tools` item: the
+/// request before it, the one that adds it, and the one after its first call.
+fn growing_tools(model: &str) -> [Value; 3] {
+    let tool = |name: &str| serde_json::json!({"type": "function", "name": name, "parameters": {"type": "object"}});
+    let mut turn = serde_json::json!({"model": model, "tools": [tool("alpha")], "tool_choice": "auto", "input": [
+        {"type": "message", "role": "user", "content": "one"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "two"}]},
+        {"type": "message", "role": "user", "content": "three"},
+    ]});
+    let mut turns = vec![turn.clone()];
+    for items in [
+        serde_json::json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "four"}]},
+            {"type": "additional_tools", "role": "developer", "tools": [
+                {"type": "namespace", "name": "mail", "tools": [tool("beta")]},
+            ]},
+            {"type": "message", "role": "user", "content": "five"},
+        ]),
+        serde_json::json!([
+            {"type": "function_call", "call_id": "call_1", "namespace": "mail", "name": "beta", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        ]),
+    ] {
+        turn["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend(items.as_array().unwrap().clone());
+        turns.push(turn.clone());
+    }
+    turns.try_into().unwrap()
+}
+
+/// #315: a tool a Responses client adds partway through a conversation is defined where
+/// it was added, so `tools`, `system` and the earlier messages stay as they were sent.
+/// Its alias is the same on every later turn and maps back to the client's name.
+#[tokio::test]
+async fn mid_session_tools_keep_the_cached_prefix_and_restore_their_names() {
+    let credential = harness_credential();
+    let cfg = Config::parse("").unwrap();
+    let mut sent = vec![];
+    for body in growing_tools("claude-opus-5-6") {
+        sent.push(prepare_responses(&credential, &cfg, &body).await.1);
+    }
+    let tools = |p: &Prepared| rawjson::get(&p.body, "tools").json().to_owned();
+    for pair in sent.windows(2) {
+        assert_eq!(tools(&pair[0]), tools(&pair[1]));
+        let (before, after) = (cached_prefix(&pair[0].body), cached_prefix(&pair[1].body));
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1[..], after.1[..before.1.len()]);
+    }
+    let beta = |p: &Prepared| {
+        p.reverse
+            .iter()
+            .find(|(_, name)| *name == "mail__beta")
+            .unwrap()
+            .0
+            .clone()
+    };
+    let alias = beta(&sent[1]);
+    assert_eq!(alias, beta(&sent[2]));
+    assert!(!sent[0].reverse.values().any(|name| name == "mail__beta"));
+    let last = &cached_prefix(&sent[1].body).1;
+    assert_eq!(
+        last.last().unwrap(),
+        &serde_json::json!({"role": "system", "content": [{"type": "tool_addition", "tool": {
+            "type": "tool_definition",
+            "definition": {"name": alias, "description": "", "input_schema": {"type": "object", "properties": {}}},
+        }}]})
+    );
+    let betas = |p: &Prepared| {
+        p.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("anthropic-beta") && v.contains("inline-tools-2026-09-15"))
+    };
+    assert_eq!(sent.iter().map(betas).collect::<Vec<_>>(), [false, true, true]);
+    let block = format!(r#"{{"type":"tool_use","id":"t","name":"{alias}","input":{{}}}}"#);
+    let buffered = alias::restore_response(&format!(r#"{{"content":[{block}]}}"#), &sent[1].reverse).unwrap();
+    assert_eq!(rawjson::string(&buffered, "content.0.name"), "mail__beta");
+    let event = format!(r#"{{"type":"content_block_start","index":0,"content_block":{block}}}"#);
+    let event = alias::restore_event_payload(&event, &sent[1].reverse).unwrap().unwrap();
+    assert_eq!(rawjson::string(&event, "content_block.name"), "mail__beta");
+}
+
+/// #315: Anthropic takes inline definitions on its own API, on every model that takes
+/// system turns except Sonnet 5, and with a beta the count_tokens list does not send.
+/// Everywhere else the added tool joins `tools`, as before.
+#[tokio::test]
+async fn mid_session_tools_join_the_top_level_where_inline_definitions_are_not_taken() {
+    let cfg = Config::parse("").unwrap();
+    for (name, base_url, model) in [
+        ("sonnet 5", None, "claude-sonnet-5"),
+        ("legacy", None, "claude-sonnet-4-6"),
+        (
+            "other origin",
+            Some("https://gateway.example.invalid"),
+            "claude-opus-5-6",
+        ),
+    ] {
+        let mut credential = harness_credential();
+        if let Some(url) = base_url {
+            credential.attributes.insert("base_url".into(), url.into());
+        }
+        let [_, body, _] = growing_tools(model);
+        let (turns, sent) = prepare_responses(&credential, &cfg, &body).await;
+        assert!(!turns, "{name}");
+        assert_eq!(
+            rawjson::get(&sent.body, "tools").array().len(),
+            2,
+            "{name}: {}",
+            sent.body
+        );
+        assert!(!sent.body.contains("tool_addition"), "{name}: {}", sent.body);
+    }
+    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let credential = harness_credential();
+    let body = growing_tools("claude-opus-5-6")[1].to_string();
+    let mut req = request(&serde_json::json!({"request_body": body, "request_headers": [], "path": "/v1/responses"}));
+    (req.source_format, req.model) = (Format::OpenAIResponse, "claude-opus-5-6".into());
+    let ctx = Ctx::new(&executor, &credential, &req, &cfg);
+    assert!(ctx.system_turns(&req, false) && !ctx.system_turns(&req, true));
 }
 
 /// A top-level `cache_control` (automatic caching) takes one of the four breakpoint

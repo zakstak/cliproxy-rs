@@ -4,9 +4,14 @@
 //! with other content, and items no user message follows stay in the top-level `system`,
 //! in source order, with the structured-output instruction last. Without the flag every
 //! item is top-level, as before.
+//!
+//! #315: with the flag, the tools of an `additional_tools` item go the
+//! same way as `tool_addition` definitions, per Anthropic's "Define tools in a message".
+//! A history call or a returned call without its namespace names the only declared
+//! namespace child with that name.
 
 use cliproxy_internal::format::Format;
-use cliproxy_internal::translation::{RequestCtx, translate_request};
+use cliproxy_internal::translation::{RequestCtx, ResponseCtx, pair, translate_request};
 use serde_json::{Value, json};
 
 fn translate(system_turns: bool, body: &Value) -> Value {
@@ -143,4 +148,211 @@ fn only_items_after_the_conversation_starts_move() {
         ]),
         "{out}"
     );
+}
+
+fn tool(name: &str) -> Value {
+    json!({"type": "function", "name": name, "parameters": {"type": "object"}})
+}
+
+fn added(tools: Value) -> Value {
+    json!({"type": "additional_tools", "role": "developer", "tools": tools})
+}
+
+fn user(text: &str) -> Value {
+    json!({"type": "message", "role": "user", "content": text})
+}
+
+fn assistant(text: &str) -> Value {
+    json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+}
+
+fn names(tools: &Value) -> Vec<&str> {
+    let tools = tools.as_array().map(Vec::as_slice).unwrap_or_default();
+    tools.iter().map(|t| t["name"].as_str().unwrap()).collect()
+}
+
+/// The names each system turn defines, in order.
+fn defined(out: &Value) -> Vec<Vec<&str>> {
+    let turns = out["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "system");
+    turns
+        .map(|m| {
+            let blocks = m["content"].as_array().unwrap().iter();
+            blocks
+                .map(|b| b["tool"]["definition"]["name"].as_str().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+fn request(tools: Value, input: Value) -> Value {
+    json!({"model": "claude-opus-4-8", "tools": tools, "input": input})
+}
+
+#[test]
+fn tools_added_after_the_conversation_starts_are_defined_in_place() {
+    let mut marked = tool("beta");
+    marked["cache_control"] = json!({"type": "ephemeral"});
+    let search = json!({"type": "web_search"});
+    let body = request(
+        json!([tool("alpha")]),
+        json!([
+            added(json!([tool("leading")])),
+            user("one"),
+            assistant("two"),
+            // `alpha` is declared already; a hosted tool stays in `tools`.
+            added(json!([tool("alpha"), marked, search])),
+            user("three"),
+            assistant("four"),
+            // No user message follows.
+            added(json!([tool("trailing")])),
+        ]),
+    );
+    let out = translate(true, &body);
+    assert_eq!(
+        names(&out["tools"]),
+        ["alpha", "leading", "web_search", "trailing"],
+        "{out}"
+    );
+    assert_eq!(
+        out["messages"][3],
+        json!({"role": "system", "content": [{
+            "type": "tool_addition",
+            "tool": {"type": "tool_definition", "definition": {
+                "name": "beta", "description": "", "input_schema": {"type": "object", "properties": {}},
+            }},
+            "cache_control": {"type": "ephemeral"},
+        }]}),
+        "{out}"
+    );
+    assert_eq!(out["messages"].as_array().unwrap().len(), 5, "{out}");
+    assert!(out.get("system").is_none(), "{out}");
+    let out = translate(false, &body);
+    assert_eq!(
+        names(&out["tools"]),
+        ["alpha", "leading", "beta", "web_search", "trailing"],
+        "{out}"
+    );
+    assert_eq!(out["messages"].as_array().unwrap().len(), 4, "{out}");
+}
+
+/// Anthropic wants a tool in `tools` before any defined in a message, and documents a
+/// forced `tool_choice` only for the tools declared there.
+#[test]
+fn a_first_or_forced_tool_stays_top_level() {
+    let input = json!([
+        user("one"),
+        added(json!([tool("beta")])),
+        assistant("two"),
+        user("three"),
+        added(json!([{"type": "namespace", "name": "mail", "tools": [tool("send")]}])),
+        assistant("four")
+    ]);
+    let mut body = request(json!([]), input);
+    let out = translate(true, &body);
+    assert_eq!(names(&out["tools"]), ["beta"], "{out}");
+    assert_eq!(defined(&out), [["mail__send"]], "{out}");
+    for choice in [
+        json!({"type": "function", "name": "send"}),
+        json!({"type": "function", "namespace": "mail", "name": "send"}),
+    ] {
+        body["tool_choice"] = choice;
+        let out = translate(true, &body);
+        assert_eq!(names(&out["tools"]), ["beta", "mail__send"], "{out}");
+        assert_eq!(out["tool_choice"]["name"], "mail__send", "{out}");
+        assert_eq!(defined(&out), Vec::<Vec<&str>>::new(), "{out}");
+    }
+}
+
+/// A later tool whose name collides once made Claude-safe takes the suffix; the names
+/// already sent stay.
+#[test]
+fn a_later_tool_never_renames_an_earlier_one() {
+    let first = translate(true, &request(json!([tool("a.b")]), json!([user("one")])));
+    let input = json!([user("one"), added(json!([tool("a b"), tool("a_b")]))]);
+    let second = translate(true, &request(json!([tool("a.b")]), input));
+    assert_eq!(names(&first["tools"]), ["a_b"], "{first}");
+    assert_eq!(first["tools"], second["tools"], "{second}");
+    let later = &defined(&second)[0];
+    assert!(
+        later.len() == 2 && later.iter().all(|n| n.starts_with("a_b_")),
+        "{second}"
+    );
+}
+
+/// The call Claude makes to `name`, as a Responses client gets it: buffered, then
+/// streamed.
+fn returned_calls(body: &Value, name: &str) -> [Value; 2] {
+    let request = serde_json::to_vec(body).unwrap();
+    let ctx = ResponseCtx {
+        model: "claude-opus-4-8",
+        original_request: &request,
+        translated_request: &request,
+        tool_search: false,
+    };
+    let pair = pair(Format::OpenAIResponse, Format::Claude).unwrap();
+    let events = [
+        json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": name, "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}}),
+        json!({"type": "message_stop"}),
+    ];
+    let sse: Vec<Vec<u8>> = events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()).into_bytes())
+        .collect();
+    let mut stream = (pair.stream)(&ctx);
+    let mut out = vec![];
+    for event in &sse {
+        out.extend(stream.event(event).unwrap());
+    }
+    out.extend(stream.finish().unwrap());
+    let out = String::from_utf8(out.concat()).unwrap();
+    let done = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|d| serde_json::from_str::<Value>(d).unwrap())
+        .find(|e| e["type"] == "response.output_item.done")
+        .unwrap();
+    let buffered: Value = serde_json::from_slice(&(pair.non_stream)(&ctx, &sse.concat()).unwrap()).unwrap();
+    [buffered["output"][0].clone(), done["item"].clone()]
+}
+
+#[test]
+fn a_bare_name_means_the_only_namespace_child_that_has_it() {
+    let namespace = |name: &str| json!({"type": "namespace", "name": name, "tools": [tool("send")]});
+    for (name, tools, declared) in [
+        ("one namespace", json!([namespace("mail")]), Some("mail__send")),
+        ("two namespaces", json!([namespace("mail"), namespace("chat")]), None),
+        ("a direct tool", json!([namespace("mail"), tool("send")]), None),
+    ] {
+        let body = request(
+            json!([tool("alpha")]),
+            json!([
+                user("one"),
+                added(tools),
+                {"type": "function_call", "call_id": "call_1", "name": "send", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            ]),
+        );
+        let out = translate(true, &body);
+        let call = &out["messages"][2]["content"][0];
+        assert_eq!(call["name"], declared.unwrap_or("send"), "{name}: {out}");
+        for item in returned_calls(&body, "send") {
+            assert_eq!(item["name"], "send", "{name}: {item}");
+            assert_eq!(item["namespace"].as_str(), declared.map(|_| "mail"), "{name}: {item}");
+        }
+        for item in returned_calls(&body, "mail__send") {
+            assert_eq!(
+                (&item["name"], &item["namespace"]),
+                (&json!("send"), &json!("mail")),
+                "{name}: {item}"
+            );
+        }
+    }
 }
