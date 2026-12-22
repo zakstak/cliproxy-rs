@@ -115,6 +115,7 @@ pub(crate) fn count(body: &[u8], origin: Origin) -> Result<Bytes, ExecError> {
     } else {
         fields(&mut segments, choice, &["type", "name"]);
     }
+    compact(&mut segments, root["output_config"]["format"].get("schema"));
     let encoder = crate::providers::tokenizer::encoder(crate::providers::tokenizer::Encoding::O200kBase)
         .map_err(|_| ExecError::local(500, FailureScope::Request, "cannot initialize O200kBase tokenizer"))?;
     let count = encoder.encode_ordinary(&segments.join("\n")).len();
@@ -271,6 +272,15 @@ mod tests {
             let error = count(body.as_bytes(), Origin::Anthropic).unwrap_err();
             assert_eq!((error.status, error.scope), (400, FailureScope::Request));
         }
+    }
+
+    #[test]
+    fn the_output_schema_is_counted() {
+        let body = br#"{"messages":[{"role":"user","content":"Hi"}],"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type": "object"}}}}"#;
+        assert_eq!(
+            count(body, Origin::Custom).unwrap(),
+            expected(&["user", "Hi", r#"{"type":"object"}"#])
+        );
     }
 
     /// O200kBase tokens of hand-written segments in the documented order (system,

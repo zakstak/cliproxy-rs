@@ -11,6 +11,7 @@ use crate::translation::{
     claude_chat_request::{apply_effort, text_part},
     claude_property_keys::PropertyKeys,
     claude_schema::{self, ToolSchema},
+    claude_structured_output,
     common::{self, trim_space},
     media::{ClaudeDocument, claude_document},
 };
@@ -353,6 +354,7 @@ pub(crate) fn convert(
         }
         _ => {}
     }
+    claude_structured_output::apply(&mut out, model, &format);
     let out = thinking::apply_translated_summary_to_claude(ctx.registry, &out, &raw, "openai-response", model);
     drops.result().map(|()| out)
 }
@@ -449,7 +451,7 @@ fn ends_with_paused_server_tool(message: &[u8]) -> bool {
 /// claudeModelRejectsAssistantPrefill: Fable, Opus, Sonnet and Haiku 5+ (Haiku since
 /// 911f49cb) and Sonnet 4.6+, after any
 /// provider namespace and `claude-` prefix. Eight-digit snapshot dates are not versions.
-fn rejects_assistant_prefill(model: &str) -> bool {
+pub(crate) fn rejects_assistant_prefill(model: &str) -> bool {
     let model = model.trim().go_lower();
     let model = model.rsplit('/').next().unwrap_or_default();
     let model = model.strip_prefix("claude-").unwrap_or(model).replace('.', "-");

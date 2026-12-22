@@ -364,6 +364,22 @@ preserves the caller's instruction to disable tool use and follows Anthropic's
 [Messages API tool choice](https://platform.claude.com/docs/en/api/messages/create).
 Chat Completions requests already use this mapping.
 
+## Structured output on Claude
+
+A Chat Completions `response_format` or Responses `text.format` of type `json_schema`
+now reaches Claude as native `output_config.format` instead of a system-prompt
+instruction holding the schema ([#316](https://github.com/zakstak/cliproxy-rs/issues/316),
+like Go `43806c86`). The system prompt keeps the format's name and description. Unlike
+Go, cliproxy-rs does this only when
+[Anthropic's rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)
+plainly allow the request: a listed model (Opus and Haiku 4.5+, Sonnet 4.6+, Fable,
+Mythos), a closed schema of supported keywords with every property required, and no web
+search, citations or assistant prefill. Any other request keeps the instruction, so a
+schema Claude would refuse still works. `json_object` keeps its instruction too. On
+Claude 5.6 models the output can stop with `schema_enforcement_failed`, which Chat
+reports as `finish_reason: "length"` and Responses as `response.incomplete` with
+`"max_output_tokens"`.
+
 ## Tool outputs, documents and media in translation
 
 Translated requests keep tool output text, documents and media as the client sent

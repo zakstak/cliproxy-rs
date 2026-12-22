@@ -9,8 +9,10 @@ use cliproxy_internal::format::Format;
 use cliproxy_internal::translation::{RequestCtx, ResponseCtx, pair, translate_request};
 use serde_json::{Value, json};
 
-/// Every `StopReason` literal Anthropic documents.
-const STOP_REASONS: [&str; 7] = [
+/// Every `StopReason` literal Anthropic documents, and the one structured output adds on
+/// models later than Claude 5.5
+/// (<https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches>).
+const STOP_REASONS: [&str; 8] = [
     "end_turn",
     "max_tokens",
     "stop_sequence",
@@ -18,6 +20,7 @@ const STOP_REASONS: [&str; 7] = [
     "pause_turn",
     "refusal",
     "model_context_window_exceeded",
+    "schema_enforcement_failed",
 ];
 
 fn ctx<'a>(request: &'a [u8]) -> ResponseCtx<'a> {
@@ -91,7 +94,7 @@ fn non_stream(client: Format, request: &[u8], events: &[Value]) -> Value {
 fn chat_finish(reason: &str) -> &'static str {
     match reason {
         "tool_use" => "tool_calls",
-        "max_tokens" | "model_context_window_exceeded" => "length",
+        "max_tokens" | "model_context_window_exceeded" | "schema_enforcement_failed" => "length",
         "refusal" => "content_filter",
         _ => "stop",
     }
@@ -173,7 +176,7 @@ fn chat_truncated_tool_call_keeps_length() {
 /// (status, incomplete_details, end_turn) of a Responses answer for each stop reason.
 fn responses_ending(reason: &str) -> (&'static str, Value, Value) {
     match reason {
-        "max_tokens" | "model_context_window_exceeded" => {
+        "max_tokens" | "model_context_window_exceeded" | "schema_enforcement_failed" => {
             ("incomplete", json!({"reason":"max_output_tokens"}), Value::Null)
         }
         "refusal" => ("incomplete", json!({"reason":"content_filter"}), Value::Null),
