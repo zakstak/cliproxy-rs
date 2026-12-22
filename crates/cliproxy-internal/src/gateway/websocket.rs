@@ -94,6 +94,8 @@ pub fn routes() -> Router<Arc<Runtime>> {
 const CLOSE_REASON_MAX: usize = 123;
 /// Close code 1012 (service restart): the client must replay over HTTP.
 const CLOSE_SERVICE_RESTART: u16 = 1012;
+/// Most unfinished responses a steering connection tracks for its replay decision.
+const MAX_RUNNING: usize = 16;
 /// The reason of the 1012 close that ends a connection for a shutdown.
 const CLOSE_SHUTDOWN_REASON: &str = "server shutting down";
 /// Close code 1009 (message too big).
@@ -1890,7 +1892,10 @@ impl Connection {
             ..Default::default()
         };
         let admit = crate::runtime::admission(&registry, &aliases, &selection, &self.rt.executors);
-        !self.rt.store().any_ready(&selection, &self.rt.policy(), &admit)
+        let policy = self.rt.policy();
+        // `session-affinity-rebind-on: never` refuses the conversation on another account.
+        policy.session_affinity_rebind.never(&selection.model)
+            || !self.rt.store().any_ready(&selection, &policy, &admit)
     }
 
     /// `responsesWebsocketAuthAvailableForModel`: enabled and not cooling for the model.
@@ -2148,7 +2153,8 @@ impl Connection {
         // the connection's end.
         let duplex = self.duplex.load(Ordering::Acquire);
         let mut duplex_established = false;
-        // Responses a duplex stream started and has not ended, by ID.
+        // Responses a duplex stream started and has not ended, by ID. Once it is full,
+        // nothing leaves it, so a limit is no longer replayed.
         let mut running = std::collections::HashSet::new();
         // The last payload sent was an upstream context-window `response.failed`, which
         // the executor follows with its own classified error (`preserved_failure`).
@@ -2308,7 +2314,9 @@ impl Connection {
                 if duplex && (ends || kind == "response.failed") {
                     // The connection's next turn runs in this same stream. A failure that
                     // rejects a create names no running response.
-                    running.remove(native_id.as_deref().unwrap_or_default());
+                    if running.len() < MAX_RUNNING {
+                        running.remove(native_id.as_deref().unwrap_or_default());
+                    }
                     ctx.later = true;
                     ctx.delivered = !running.is_empty();
                 } else if kind.starts_with("response.")
@@ -2316,7 +2324,7 @@ impl Connection {
                     && !kind.starts_with("response.steer.")
                 {
                     ctx.delivered = true;
-                    if duplex && kind == "response.created" {
+                    if duplex && kind == "response.created" && running.len() < MAX_RUNNING {
                         running.insert(native_id.clone().unwrap_or_default());
                     }
                 }

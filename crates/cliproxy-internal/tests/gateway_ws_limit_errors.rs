@@ -235,9 +235,6 @@ async fn proxy_with(keys: &[(&str, bool)], extra: &str) -> Proxy {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let mut yaml = format!("host: \"\"\nauth-dir: '{}'\n{extra}codex-api-key:\n", dir.display());
-    if keys.iter().any(|(key, _)| *key == DRAINED) {
-        yaml.insert_str(0, "routing:\n  strategy: weighted-round-robin\n");
-    }
     for (key, ws) in keys {
         yaml.push_str(&format!("  - api-key: {key}\n    base-url: http://{upstream_addr}\n"));
         if *key == DRAINED {
@@ -611,14 +608,17 @@ async fn pinned_continuation_at_its_limit() {
 /// The turn after a completed one, by (response steering, continuation).
 const LATER_TURNS: [(bool, bool); 4] = [(false, true), (true, true), (false, false), (true, false)];
 
-/// Completes a first turn on one of `keys` and sends a second that gets `events`.
+/// Completes a first turn on one of `keys`, under `routing`, and sends a second that gets
+/// `events`.
 async fn later_turn(
     keys: &[(&str, bool)],
+    routing: &str,
     codex_client: bool,
     (steering, continuation): (bool, bool),
     events: &[String],
 ) -> (Proxy, Vec<Frame>) {
-    let proxy = proxy_with(keys, if steering { STEERING } else { "" }).await;
+    let config = format!("{routing}{}", if steering { STEERING } else { "" });
+    let proxy = proxy_with(keys, &config).await;
     for (key, _) in keys {
         proxy.mock.push(key, completed("resp_1"));
         proxy.mock.push(key, json!({"events": events}));
@@ -663,7 +663,7 @@ async fn a_later_turn_at_its_limit_replays_on_another_account() {
                 vec![metadata.clone(), notice.clone(), failure.clone()],
             ] {
                 let name = format!("(steering, continuation)={turn:?} {shape} events={}", events.len());
-                let (proxy, frames) = later_turn(&keys, true, turn, &events).await;
+                let (proxy, frames) = later_turn(&keys, "", true, turn, &events).await;
                 assert!(
                     replays(&frames) && error_frames(&frames).is_empty(),
                     "{name}: {frames:?}"
@@ -685,13 +685,21 @@ async fn a_later_turn_at_its_limit_replays_on_another_account() {
 }
 
 /// With no other account to replay on, the client gets the structured limit. An account
-/// the routing strategy leaves out is none.
+/// the routing strategy leaves out is none, nor is any when a conversation never moves.
 #[tokio::test]
 async fn a_later_turn_at_the_last_accounts_limit_delivers_it() {
     for turn in LATER_TURNS {
         for (shape, failure) in account_failures(now() + 7200) {
-            for keys in [&[("sk-fake-a", true)][..], &[("sk-fake-a", true), (DRAINED, true)]] {
-                let (_proxy, frames) = later_turn(keys, true, turn, std::slice::from_ref(&failure)).await;
+            for (other, routing) in [
+                (None, ""),
+                (Some(DRAINED), "routing:\n  strategy: weighted-round-robin\n"),
+                (
+                    Some("sk-fake-b"),
+                    "routing:\n  session-affinity: true\n  session-affinity-rebind-on: never\n",
+                ),
+            ] {
+                let keys: Vec<_> = ["sk-fake-a"].into_iter().chain(other).map(|key| (key, true)).collect();
+                let (_proxy, frames) = later_turn(&keys, routing, true, turn, std::slice::from_ref(&failure)).await;
                 let errors = error_frames(&frames);
                 assert_eq!(errors.len(), 1, "{turn:?} {shape} {keys:?}: {frames:?}");
                 assert_codex_usage_limit(errors[0], Some("plus"), None);
@@ -713,7 +721,7 @@ async fn a_later_turn_is_never_replayed_after_output() {
     for turn in LATER_TURNS {
         for (shape, failure) in account_failures(now() + 7200) {
             let events = [created("resp_2"), delta.clone(), failure];
-            let (_proxy, frames) = later_turn(&keys, true, turn, &events).await;
+            let (_proxy, frames) = later_turn(&keys, "", true, turn, &events).await;
             assert_eq!(error_frames(&frames).len(), 1, "{turn:?} {shape}: {frames:?}");
             assert!(closed(&frames) && !replays(&frames), "{turn:?} {shape}: {frames:?}");
         }
@@ -782,7 +790,7 @@ async fn another_clients_later_create_keeps_the_silent_close() {
     let keys = [("sk-fake-a", true), ("sk-fake-b", true)];
     for steering in [false, true] {
         for (shape, failure) in account_failures(now() + 7200) {
-            let (_proxy, frames) = later_turn(&keys, false, (steering, false), &[failure]).await;
+            let (_proxy, frames) = later_turn(&keys, "", false, (steering, false), &[failure]).await;
             assert!(
                 matches!(frames[..], [Frame::Close(..)]),
                 "{steering} {shape}: {frames:?}"
