@@ -700,6 +700,8 @@ pub(crate) struct Cooldown {
     /// `cooldownRecordedSeq`): a success from a dispatch at or before it predates the
     /// failure and leaves a live cooldown alone. Zero after a restart, as in Go.
     pub recorded: u64,
+    /// The deadline whose end [`Scheduler::note_ended`] has noted.
+    pub ended: Option<Instant>,
     /// The rejected Anthropic unified quota headers of the Claude 429 that set this
     /// quota cooldown's deadline (Go v8.0.67 `cooldownSignals`, cb70eacf), shown on local
     /// cooldown 429s and saved with the cooldown; empty for every other cause, and
@@ -880,6 +882,11 @@ pub(crate) struct Scheduler {
     /// Upstream dispatches so far (Go `Manager.executionSeq`): each dispatch takes the
     /// next value ([`Self::dispatch`]); a recorded failure stamps the current one.
     dispatched: u64,
+    /// The newest dispatch each credential's last reset or recovery answers, by model;
+    /// `None` is the whole credential (a reset, or an ended credential-wide cooldown). A
+    /// failure dispatched at or before it cools nothing ([`Self::recovered_since`]).
+    /// Dropped with the credential.
+    recovered: HashMap<(String, Option<String>), u64>,
     /// Credentials whose refresh after an upstream 401 failed with `invalid_grant`
     /// while the refused tokens were still current, as they were then (Go
     /// `hasUnauthorizedAuthFailure` from `refreshAuthForRequestAtEpoch`). Neither
@@ -1343,7 +1350,7 @@ impl Scheduler {
             return;
         }
         let success = match outcome {
-            Outcome::Success => true,
+            Outcome::Success | Outcome::Counted => true,
             // Under `never`, a failure keeps the session on its credential.
             Outcome::Failure(_) if policy.session_affinity_rebind.never(&selection.model) => return,
             Outcome::Failure(error) if policy.error_action(c, error).cooldown => false,
@@ -1611,8 +1618,15 @@ impl Scheduler {
         self.record_dispatched(c, model, outcome, policy, picked, 0, now);
     }
 
+    /// Stamps one upstream dispatch of `c` for `model`, picked at generation `picked`.
+    pub fn dispatch_to(&mut self, c: &Credential, model: &str, picked: u32, now: Instant) -> u64 {
+        let key = self.result_key(c, canonical_model(model), picked);
+        self.note_ended(c, &key, now);
+        self.dispatch()
+    }
+
     /// Stamps one upstream dispatch (Go `nextExecutionSeq`).
-    pub fn dispatch(&mut self) -> u64 {
+    fn dispatch(&mut self) -> u64 {
         self.dispatched += 1;
         self.dispatched
     }
@@ -1621,7 +1635,8 @@ impl Scheduler {
     /// lease was picked at ([`Self::reserve_probe`]): a bounded window or probe
     /// reservation newer than that is not answered by it. `seq` is its dispatch stamp
     /// ([`Self::dispatch`], 0 when unknown): a success leaves alone a live cooldown that
-    /// a failure recorded after the dispatch (Go 35af74f9).
+    /// a failure recorded after the dispatch (Go 35af74f9), and a failure cools nothing
+    /// that was reset or recovered after the dispatch (Go 811425bc).
     #[allow(clippy::too_many_arguments)]
     pub fn record_dispatched(
         &mut self,
@@ -1635,6 +1650,23 @@ impl Scheduler {
     ) {
         let key = self.result_key(c, canonical_model(model), picked);
         let model = key.as_ref();
+        let late = self.recovered_since(c, model, seq, now);
+        let outcome = match outcome {
+            // The caller has checked the credential's revision, so a refused token is the
+            // one in use: no reset or recovery answers that. Any other late failure is
+            // like a cancelled attempt: it ends only its own probe.
+            Outcome::Failure(error)
+                if late
+                    && !crate::runtime::classify::names_unauthorized(error)
+                    && !crate::runtime::classify::is_invalid_grant(
+                        crate::runtime::classify::go_status(error),
+                        &crate::runtime::classify::error_text(error),
+                    ) =>
+            {
+                &Outcome::Cancelled
+            }
+            outcome => outcome,
+        };
         self.apply(c, model, outcome, policy, picked, seq, now);
         // Go stamps the failing state with the dispatch watermark; a credential-wide 429
         // also stamps the credential and every sibling state. A credential-level failure
@@ -1652,6 +1684,40 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    /// Whether `c` was reset, or recovered for `model`, after dispatch `seq`.
+    fn recovered_since(&mut self, c: &Credential, model: &str, seq: u64, now: Instant) -> bool {
+        self.note_ended(c, model, now);
+        seq > 0
+            && [Some(model.to_owned()), None].into_iter().any(|scope| {
+                self.recovered
+                    .get(&(c.id.clone(), scope))
+                    .is_some_and(|mark| seq <= *mark)
+            })
+    }
+
+    /// The end of a cooldown is a recovery from every dispatch so far. Noted once, before
+    /// the first dispatch or result that finds it ended, or a restore or migration that
+    /// replaces it, so later dispatches are not fenced.
+    fn note_ended(&mut self, c: &Credential, model: &str, now: Instant) {
+        // The model-less key is the credential-wide one.
+        let own = (!model.is_empty()).then(|| (model, Some(model.to_owned())));
+        for (key, scope) in own.into_iter().chain([("", None)]) {
+            if let Some(s) = self.cooldowns.get_mut(&(c.id.clone(), key.to_owned()))
+                && s.deadline <= now
+                && s.ended != Some(s.deadline)
+            {
+                s.ended = Some(s.deadline);
+                self.note_recovery(&c.id, scope, self.dispatched);
+            }
+        }
+    }
+
+    /// Raises a recovery watermark to `seq`.
+    fn note_recovery(&mut self, id: &str, scope: Option<String>, seq: u64) {
+        let mark = self.recovered.entry((id.to_owned(), scope)).or_default();
+        *mark = seq.max(*mark);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1676,7 +1742,7 @@ impl Scheduler {
             }
         }
         let error = match outcome {
-            Outcome::Success => {
+            Outcome::Success | Outcome::Counted => {
                 // Active credential quota survives success on an in-flight sibling.
                 let global = (c.id.clone(), String::new());
                 if self.cooldowns.get(&global).is_some_and(|s| s.quota && s.deadline > now) {
@@ -1692,6 +1758,9 @@ impl Scheduler {
                         .is_some_and(|s| s.deadline > now && s.recorded >= seq)
                 {
                     return;
+                }
+                if matches!(outcome, Outcome::Success) {
+                    self.note_recovery(&c.id, Some(model.to_owned()), seq);
                 }
                 // A request that started before a bounded window opened leaves it for the
                 // window's own probe.
@@ -1972,6 +2041,7 @@ impl Scheduler {
             quota_kind: kind(reason),
             quota_under: quota_under.filter(|_| !quota),
             recorded: 0,
+            ended: None,
             signals: evidence(deadline).0,
             signals_account: evidence(deadline).1,
             force_until: force,
@@ -2114,6 +2184,7 @@ impl Scheduler {
             .map(|(_, m)| m.clone())
             .collect();
         self.cooldowns.retain(|(cid, _), _| cid != id);
+        self.note_recovery(id, None, self.dispatched);
         let rebind = &self.rebind;
         self.affinity
             .retain(|auth, model| auth != id || rebind.never_canonical(model));
@@ -2333,6 +2404,7 @@ impl Scheduler {
             s => u16::try_from(s).unwrap_or(0),
         };
         let key = (c.id.clone(), canonical_model(model).to_owned());
+        self.note_ended(c, &key.1, now);
         let recorded = self.cooldowns.get(&key).map_or(0, |prev| prev.recorded);
         let prev = self.cooldowns.get(&key).filter(|prev| prev.deadline > now);
         let prev_wins = prev.is_some_and(|p| p.deadline > deadline);
@@ -2420,6 +2492,7 @@ impl Scheduler {
                 quota_under: quota_under.filter(|_| !quota),
                 // Go `mergeModelState` keeps the live state's watermark.
                 recorded,
+                ended: None,
                 signals,
                 signals_account,
                 force_until: restored_force,
@@ -2496,6 +2569,11 @@ impl Scheduler {
                 revision: c.revision,
                 to: to.clone(),
             });
+            self.note_ended(c, from, now);
+            self.note_ended(c, to, now);
+            if let Some(mark) = self.recovered.remove(&(c.id.clone(), Some(from.clone()))) {
+                self.note_recovery(&c.id, Some(to.clone()), mark);
+            }
             let Some(moved) = self.cooldowns.remove(&(c.id.clone(), from.clone())) else {
                 continue;
             };
@@ -2537,6 +2615,8 @@ impl Scheduler {
 
     pub fn reconcile(&mut self, credentials: &[std::sync::Arc<Credential>]) {
         self.cooldowns
+            .retain(|(id, _), _| credentials.iter().any(|c| c.id == *id));
+        self.recovered
             .retain(|(id, _), _| credentials.iter().any(|c| c.id == *id));
         self.moved.retain(|(id, _), _| credentials.iter().any(|c| c.id == *id));
         // A session bound to a removed credential fails until its binding expires (or the
@@ -2685,6 +2765,7 @@ impl Scheduler {
             .collect();
         models.sort();
         self.cooldowns.retain(|(cid, _), _| cid != id);
+        self.note_recovery(id, None, self.dispatched);
         // A reset credential is probed again under `soonest-reset`; affinity is kept.
         self.probes.remove(id);
         models
@@ -2818,6 +2899,7 @@ mod tests {
             quota_kind: None,
             quota_under: None,
             recorded: 0,
+            ended: None,
             signals: Default::default(),
             signals_account: String::new(),
             force_until: None,
@@ -4644,6 +4726,213 @@ mod tests {
             s.cooling(&c, "other", now),
             "the sibling carries the credential's watermark"
         );
+    }
+
+    /// #313 (Go 811425bc): a failure dispatched before its credential's last reset, a
+    /// newer success or the end of a cooldown cools nothing; one dispatched after it does.
+    #[test]
+    fn a_failure_dispatched_before_a_recovery_cools_nothing() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy::default();
+        let t = Instant::now();
+        let later = t + secs(2 * H);
+        let fail = |status, scope, text: &str| {
+            let mut e = ExecError::local(status, scope, text);
+            e.retry_after = (status == 429).then(|| secs(H));
+            Outcome::Failure(e)
+        };
+        let failures = [
+            fail(429, FailureScope::Model, "limit"),
+            fail(429, FailureScope::Credential, "limit"),
+            fail(500, FailureScope::Model, "boom"),
+            fail(403, FailureScope::Credential, "forbidden"),
+        ];
+        type Recover = fn(&mut Scheduler, &Credential, &Policy, Instant);
+        let recoveries: [(&str, Recover); 4] = [
+            ("reset", |s, c, _, _| drop(s.reset(&c.id))),
+            ("management reset", |s, c, _, _| drop(s.reset_cooldowns(&c.id))),
+            ("newer success", |s, c, p, now| {
+                let seq = s.dispatch();
+                s.record_dispatched(c, "m", &Outcome::Success, p, 0, seq, now);
+            }),
+            // Nothing happens but time: the cooldown ends before `later`.
+            ("expired", |_, _, _, _| ()),
+        ];
+        for (name, recover) in recoveries {
+            for first in &failures {
+                for late in &failures {
+                    let mut s = Scheduler::default();
+                    let (old, newer) = (s.dispatch(), s.dispatch());
+                    s.record_dispatched(&c, "m", first, &p, 0, newer, t);
+                    assert!(s.cooling(&c, "m", t));
+                    // A success never ends a live credential quota, only an ended one.
+                    let now = if name.contains("reset") { t } else { later };
+                    recover(&mut s, &c, &p, now);
+                    for _ in 0..2 {
+                        s.record_dispatched(&c, "m", late, &p, 0, old, now);
+                        assert!(!s.cooling(&c, "m", now), "{name}: {first:?} then {late:?}");
+                    }
+                    let fresh = s.dispatch();
+                    s.record_dispatched(&c, "m", late, &p, 0, fresh, now);
+                    assert!(s.cooling(&c, "m", now), "{name}: a later dispatch still cools");
+                }
+            }
+        }
+        // A newer success without any cooldown before it counts too, for its model only.
+        for late in &failures {
+            let mut s = Scheduler::default();
+            let (old, other, newer) = (s.dispatch(), s.dispatch(), s.dispatch());
+            s.record_dispatched(&c, "m", &Outcome::Success, &p, 0, newer, t);
+            s.record_dispatched(&c, "m", late, &p, 0, old, t);
+            assert!(!s.cooling(&c, "m", t), "{late:?}");
+            s.record_dispatched(&c, "n", late, &p, 0, other, t);
+            assert!(s.cooling(&c, "n", t), "{late:?}: says nothing about another model");
+        }
+    }
+
+    /// #313: a cooldown's end fences what was dispatched while it ran, and nothing
+    /// dispatched after it, whichever of those fails first.
+    #[test]
+    fn an_ended_cooldown_fences_only_the_dispatches_before_its_end() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy::default();
+        let (t, later) = (Instant::now(), Instant::now() + secs(2 * H));
+        for scope in [FailureScope::Model, FailureScope::Credential] {
+            let quota = hinted(scope, secs(H));
+            let start = || {
+                let mut s = Scheduler::default();
+                let first = s.dispatch_to(&c, "m", 0, t);
+                s.record_dispatched(&c, "m", &quota, &p, 0, first, t);
+                let during = s.dispatch_to(&c, "m", 0, t);
+                (s, during)
+            };
+            // Its end is first seen by the late result itself.
+            let (mut s, during) = start();
+            s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
+            assert!(!s.cooling(&c, "m", later), "{scope:?}");
+            // Its end is first seen by the first of two later dispatches, or by one
+            // without a model.
+            for first in ["m", ""] {
+                let (mut s, during) = start();
+                s.dispatch_to(&c, first, 0, later);
+                let after = s.dispatch_to(&c, "m", 0, later);
+                s.dispatch_to(&c, "m", 0, later);
+                s.record_dispatched(&c, "m", &quota, &p, 0, during, later);
+                assert!(!s.cooling(&c, "m", later), "{scope:?} {first:?}");
+                s.record_dispatched(&c, "m", &quota, &p, 0, after, later);
+                assert!(
+                    s.cooling(&c, "m", later),
+                    "{scope:?} {first:?}: dispatched after the end"
+                );
+            }
+        }
+    }
+
+    /// #313 controls: without a recovery between them concurrent failures act as before,
+    /// and a refused token always acts.
+    #[test]
+    fn late_failures_without_a_recovery_and_refused_tokens_still_act() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy {
+            max_trusted_cooldown: Duration::ZERO,
+            ..Policy::default()
+        };
+        let now = Instant::now();
+        // The older failure states the longer limit, and extends the cooldown.
+        let mut s = Scheduler::default();
+        let (old, newer) = (s.dispatch(), s.dispatch());
+        s.record_dispatched(&c, "m", &hinted(FailureScope::Model, secs(H)), &p, 0, newer, now);
+        s.record_dispatched(&c, "m", &hinted(FailureScope::Model, secs(2 * H)), &p, 0, old, now);
+        assert_eq!(entry(&s, &c, "m").deadline, now + secs(2 * H));
+        // An older success that left the cooldown alone recovered nothing.
+        let mut s = Scheduler::default();
+        let (old, stale, newer) = (s.dispatch(), s.dispatch(), s.dispatch());
+        s.record_dispatched(&c, "m", &hinted(FailureScope::Model, secs(H)), &p, 0, newer, now);
+        s.record_dispatched(&c, "m", &Outcome::Success, &p, 0, stale, now);
+        s.record_dispatched(&c, "m", &hinted(FailureScope::Model, secs(2 * H)), &p, 0, old, now);
+        assert_eq!(entry(&s, &c, "m").deadline, now + secs(2 * H));
+        for (status, text) in [
+            (401, "unauthorized"),
+            (400, r#"{"error":"invalid_grant"}"#),
+            (401, "invalid_grant"),
+        ] {
+            let mut s = Scheduler::default();
+            let (old, newer) = (s.dispatch(), s.dispatch());
+            s.record_dispatched(&c, "m", &Outcome::Success, &p, 0, newer, now);
+            s.reset("a");
+            let refused = Outcome::Failure(ExecError::local(status, FailureScope::Credential, text));
+            s.record_dispatched(&c, "m", &refused, &p, 0, old, now);
+            assert!(s.cooling(&c, "m", now), "{status} {text}");
+        }
+    }
+
+    /// #313: a recovery follows its model's key through a migration (#95), and the end of
+    /// a restored cooldown fences only the dispatches before it.
+    #[test]
+    fn a_recovery_follows_a_moved_key_and_a_restored_cooldown() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy {
+            max_trusted_cooldown: Duration::ZERO,
+            ..Policy::default()
+        };
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut s = Scheduler::default();
+        let old = s.dispatch();
+        let picked = s.generation;
+        let success = s.dispatch();
+        s.record_dispatched(&c, "Model", &Outcome::Success, &p, picked, success, now);
+        let newer = s.dispatch();
+        s.record_dispatched(
+            &c,
+            "Model",
+            &hinted(FailureScope::Model, secs(H)),
+            &p,
+            picked,
+            newer,
+            now,
+        );
+        assert!(s.migrate_model_keys(&c, |_| "model".into(), now));
+        s.record_dispatched(
+            &c,
+            "Model",
+            &hinted(FailureScope::Model, secs(3 * H)),
+            &p,
+            picked,
+            old,
+            now,
+        );
+        assert_eq!(
+            entry(&s, &c, "model").deadline,
+            now + secs(H),
+            "the late failure adds nothing"
+        );
+
+        // Restored after a restart or while a request is in flight.
+        let saved = s.records(&c, now, wall);
+        for in_flight in [false, true] {
+            let mut restored = Scheduler::default();
+            let old = in_flight.then(|| restored.dispatch_to(&c, "model", 0, now));
+            assert!(restored.restore(&c, &saved[0], true, Duration::ZERO, now, wall));
+            let later = now + secs(2 * H);
+            let first = restored.dispatch_to(&c, "model", 0, later);
+            let quota = hinted(FailureScope::Model, secs(H));
+            if let Some(old) = old {
+                restored.record_dispatched(&c, "model", &quota, &p, 0, old, later);
+                assert!(!restored.cooling(&c, "model", later));
+            }
+            restored.record_dispatched(&c, "model", &quota, &p, 0, first, later);
+            assert!(restored.cooling(&c, "model", later));
+        }
+        // A restore that replaces an ended cooldown notes its end first.
+        let later = now + secs(2 * H);
+        let mut saved = saved[0].clone();
+        saved.next_retry_after = Some(wall + secs(H));
+        saved.quota.next_recover_at = saved.next_retry_after;
+        let during = s.dispatch_to(&c, "model", 0, now);
+        assert!(s.restore(&c, &saved, true, Duration::ZERO, later, wall));
+        let quota = hinted(FailureScope::Model, secs(3 * H));
+        s.record_dispatched(&c, "model", &quota, &p, 0, during, later);
+        assert_eq!(entry(&s, &c, "model").deadline, later + secs(H));
     }
 
     /// A restore while serving (`save-cooldown-status` turned on) that reinstalls a

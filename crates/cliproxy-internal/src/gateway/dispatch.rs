@@ -2319,7 +2319,11 @@ async fn attempt(
                             Done::Stream { headers, first, rest }
                         }
                         buffered => {
-                            lease.complete(Outcome::Success);
+                            lease.complete(if call.operation == Operation::CountTokens {
+                                Outcome::Counted
+                            } else {
+                                Outcome::Success
+                            });
                             buffered
                         }
                     });

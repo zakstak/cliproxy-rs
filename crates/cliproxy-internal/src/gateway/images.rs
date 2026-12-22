@@ -215,8 +215,8 @@ fn aspect_ratio(raw: &str, fallback: &str) -> String {
 fn aspect_ratio_from_size(size: &str, fallback: &str) -> String {
     match size.trim().go_lower().as_str() {
         "1024x1024" | "2048x2048" | "1:1" => "1:1",
-        "1792x1024" | "16:9" => "16:9",
-        "1024x1792" | "9:16" => "9:16",
+        "1792x1024" | "1920x1080" | "16:9" => "16:9",
+        "1024x1792" | "1080x1920" | "9:16" => "9:16",
         "9:20" => "9:20",
         "20:9" => "20:9",
         "1536x1024" | "3:2" => "3:2",
@@ -232,7 +232,8 @@ fn resolution(raw: &str, size: &str, fallback: &str) -> String {
     if lowered == "1k" || lowered == "2k" {
         return lowered;
     }
-    if size.trim().go_lower().contains("2048") {
+    let size = size.trim().go_lower();
+    if size == "1920x1080" || size == "1080x1920" || size.contains("2048") {
         return "2k".into();
     }
     fallback.to_owned()

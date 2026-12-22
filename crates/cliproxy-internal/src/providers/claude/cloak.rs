@@ -763,6 +763,37 @@ pub(crate) fn normalize_ttl(body: String) -> String {
     paths.iter().fold(body, |body, path| rawjson::delete(&body, path))
 }
 
+/// `scope: "global"` is valid only while every earlier marker is global too, and cloaking
+/// puts an unscoped marker first (Go 30828f57). A global marker after a narrower one loses
+/// its `scope` and nothing else. The top-level marker lands on the last block, so it comes
+/// last. `unsupported` drops every `scope: "global"`. Runs after [`enforce_cache_limit`],
+/// which bounds the deletes.
+pub(crate) fn normalize_scope(body: String, unsupported: bool) -> String {
+    if !signals::may_contain(&body, &["\"global\""]) || !rawjson::valid(&body) {
+        return body;
+    }
+    let mut paths = Vec::new();
+    let mut narrower = unsupported;
+    let mut visit = |path: String, cc: &rawjson::Value| {
+        if !valid_cache_control(cc) {
+            return;
+        }
+        if cc.get("scope").str() != "global" {
+            narrower = true;
+        } else if narrower {
+            paths.push(path);
+        }
+    };
+    for (path, block) in signals::blocks(&body) {
+        visit(
+            format!("{path}.cache_control.scope"),
+            &rawjson::get(&block, "cache_control"),
+        );
+    }
+    visit("cache_control.scope".to_owned(), &rawjson::get(&body, "cache_control"));
+    paths.iter().fold(body, |body, path| rawjson::delete(&body, path))
+}
+
 /// `enforceCacheControlLimit`: drop the earliest non-final system/tool markers, then
 /// message markers, then any remaining system/tool markers.
 ///

@@ -1415,6 +1415,9 @@ pub fn standalone_admission<'a>(
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Success,
+    /// A token count succeeded: a success that says nothing about the model's quota (a
+    /// count often sends nothing upstream), so no late failure is measured against it.
+    Counted,
     Failure(ExecError),
     /// A failure that must not change availability (compact request faults, a
     /// missing count_tokens endpoint).
@@ -1509,7 +1512,7 @@ impl Lease {
                 .scheduler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .dispatch();
+                .dispatch_to(&self.credential, &self.execution_model, self.picked, Instant::now());
         }
     }
 
@@ -2204,7 +2207,8 @@ impl CredentialStore {
             let generation = scheduler.reserve_probe(c, m, now);
             // The key admission gave the pick, which its probe reservation used: admitting
             // the credential again would resolve its models a second time per request.
-            (Arc::clone(c), m.clone(), lcp, generation, scheduler.dispatch())
+            let seq = scheduler.dispatch_to(c, m, generation, now);
+            (Arc::clone(c), m.clone(), lcp, generation, seq)
         };
         let (credential, execution_model, lcp, picked, seq) = credential;
         Ok(Lease {
@@ -2530,13 +2534,16 @@ impl CredentialStore {
 
     fn record_model(&self, lease: &Lease, model: &str, outcome: &Outcome) {
         let slot = match outcome {
-            Outcome::Success => 0,
+            Outcome::Success | Outcome::Counted => 0,
             Outcome::Failure(_) | Outcome::Neutral(_) => 1,
             Outcome::Cancelled => 2,
         };
         self.stats[slot].fetch_add(1, Ordering::Relaxed);
         if !matches!(outcome, Outcome::Cancelled) {
-            self.note_activity(&lease.credential.id, matches!(outcome, Outcome::Success));
+            self.note_activity(
+                &lease.credential.id,
+                matches!(outcome, Outcome::Success | Outcome::Counted),
+            );
         }
         let inner = self.read();
         // Outcomes from credentials deleted/re-created during an attempt must not
@@ -5301,6 +5308,29 @@ pub(crate) mod tests {
         retried.redispatch();
         retried.complete(Outcome::Success);
         assert!(rt.store.select(selection).is_some(), "a later dispatch clears it");
+    }
+
+    /// #313: a request dispatched before an operator's reset fails after it: the reset
+    /// stands. Its 401 still cools the credential, whose token it refused.
+    #[test]
+    fn a_failure_dispatched_before_a_reset_keeps_the_credential_selectable() {
+        let selection = Selection::new("claude", "m");
+        let store = CredentialStore::new(vec![cred("a.json", "claude", false)]);
+        let fail = |status| Outcome::Failure(ExecError::local(status, FailureScope::Model, "failed"));
+        let [late, retried, refused, newer] = [(); 4].map(|()| store.select(selection.clone()).unwrap());
+        newer.complete(fail(500));
+        assert!(store.select(selection.clone()).is_none(), "cooling");
+        assert_eq!(store.reset_cooldowns("a.json"), ["m"]);
+        late.complete(fail(500));
+        assert!(store.select(selection.clone()).is_some(), "the reset stands");
+        refused.complete(fail(401));
+        assert!(store.select(selection.clone()).is_none(), "the token was refused");
+        // A lease dispatched again after the reset is no longer late.
+        store.reset_cooldowns("a.json");
+        let mut retried = retried;
+        retried.redispatch();
+        retried.complete(fail(500));
+        assert!(store.select(selection).is_none(), "a later dispatch cools");
     }
 
     /// A request picked before a bounded window opened succeeds after it (a stream that
