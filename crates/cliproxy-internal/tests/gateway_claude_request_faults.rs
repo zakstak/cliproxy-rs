@@ -278,6 +278,111 @@ async fn other_400s_stay_request_faults() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #313: Cloudflare's 1010 (the client's signature) and a 405 (the endpoint) say nothing
+/// about the key: the client gets them, without failover or cooldown. Any other 403
+/// still cools the key and fails over, and so does an operator's rule for these two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_block_and_a_405_are_request_faults() {
+    const FORCED: &str = "continue-and-cooldown";
+    for (n, (status, body, rule, fault)) in [
+        (403, "error code: 1010", None, true),
+        (405, "Method Not Allowed", None, true),
+        (403, "error code: 1020", None, false),
+        (403, "error code: 1010", Some(FORCED), false),
+        (405, "Method Not Allowed", Some(FORCED), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for stream in [false, true] {
+            let case = format!("{status} {body} {rule:?} stream={stream}");
+            let dir = auth_dir(&format!("signature-{n}-{stream}"));
+            let (upstream_url, m) = mock(move |key, _| {
+                if key == "sk-fake-a" {
+                    (StatusCode::from_u16(status).unwrap(), body).into_response()
+                } else {
+                    ok()
+                }
+            })
+            .await;
+            let mut extra = json!({"priority": 1});
+            if let Some(action) = rule {
+                extra["request_scoped_errors"] = json!([{"status": status, "match": [body], "action": action}]);
+            }
+            let a = api_key(&dir, "claude-a.json", "sk-fake-a", &upstream_url, extra);
+            let b = api_key(&dir, "claude-b.json", "sk-fake-b", &upstream_url, json!({}));
+            let rt = runtime(
+                &dir,
+                "",
+                vec![a, b],
+                executors(ClaudeExecutor::new("http://127.0.0.1:1").unwrap()),
+            );
+            let url = app(&rt).await;
+            let (got, _, text) = post(&url, "/v1/messages", messages(MODEL, "hi", stream)).await;
+            let cooling = rt.store().cooldowns("claude-a.json");
+            if fault {
+                assert_eq!(got, status, "{case}: {text}");
+                assert!(text.contains(body), "{case}: {text}");
+                assert_eq!(calls(&m), ["/v1/messages sk-fake-a"], "{case}");
+                assert!(cooling.is_empty(), "{case}: {cooling:?}");
+            } else {
+                assert_eq!(
+                    calls(&m),
+                    ["/v1/messages sk-fake-a", "/v1/messages sk-fake-b"],
+                    "{case}"
+                );
+                assert_eq!(cooling.len(), 1, "{case}: {cooling:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// #313: a token count answered while a message is in flight is no recovery: the
+/// message's 429 still cools the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_count_does_not_hide_an_older_429() {
+    let dir = auth_dir("count-in-flight");
+    let (arrived, answer) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (seen, wait) = (arrived.clone(), answer.clone());
+    let limited = move || {
+        let (seen, wait) = (seen.clone(), wait.clone());
+        async move {
+            seen.notify_one();
+            wait.notified().await;
+            error(
+                429,
+                r#"{"error":{"type":"rate_limit_error","message":"limit"}}"#,
+                vec![],
+            )
+        }
+    };
+    let upstream_url = serve(axum::Router::new().route("/v1/messages", axum::routing::post(limited))).await;
+    let a = api_key(&dir, "claude-a.json", "sk-fake-a", &upstream_url, json!({}));
+    let rt = runtime(
+        &dir,
+        "",
+        vec![a],
+        executors(ClaudeExecutor::new("http://127.0.0.1:1").unwrap()),
+    );
+    let url = app(&rt).await;
+    let message = tokio::spawn({
+        let url = url.clone();
+        async move { post(&url, "/v1/messages", messages(MODEL, "hi", false)).await }
+    });
+    arrived.notified().await;
+    // This origin's counts are local, so only the message reaches the mock.
+    let (status, _, body) = post(&url, "/v1/messages/count_tokens", messages(MODEL, "hi", false)).await;
+    assert_eq!(status, 200, "{body}");
+    answer.notify_one();
+    assert_eq!(message.await.unwrap().0, 429);
+    assert_eq!(rt.store().cooldowns("claude-a.json").len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An OAuth login whose upstream refuses its token, with a token endpoint on the mock.
 async fn oauth_login(
     name: &str,

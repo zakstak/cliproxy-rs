@@ -107,3 +107,24 @@ async fn raw_image_stream_errors_start_on_an_event_boundary_and_end_the_body() {
         }
     }
 }
+
+/// #318: 1080p sizes are 16:9 or 9:16 at 2K for generations and edits. As with every known
+/// size, an explicit resolution wins over the size and the size wins over an aspect ratio.
+#[test]
+fn xai_1080p_sizes_map_to_ratio_and_2k() {
+    for (fields, ratio, resolution) in [
+        (r#""size":"1920x1080""#, "16:9", "2k"),
+        (r#""size":" 1080X1920 ""#, "9:16", "2k"),
+        (r#""size":"1920x1080","resolution":"1k""#, "16:9", "1k"),
+        (r#""size":"1920x1080","aspect_ratio":"1:1""#, "16:9", "2k"),
+    ] {
+        for generation in [true, false] {
+            let o = xai_json_options(format!("{{{fields}}}").as_bytes(), generation);
+            assert_eq!(
+                (o.aspect_ratio.as_str(), o.resolution.as_str()),
+                (ratio, resolution),
+                "{fields}"
+            );
+        }
+    }
+}

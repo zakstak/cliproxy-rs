@@ -19,7 +19,9 @@
 //! turn:
 //! - WebSocket (Codex credential with `websockets: true`): the client's frames pass
 //!   through with `previous_response_id` and incremental input, pinned to that credential's
-//!   socket. A continuation that cannot run there closes with 1012 so the client replays.
+//!   socket. A continuation that cannot run there closes with 1012 so the client replays,
+//!   and so does a Codex client's later turn that a subscription limit rejects while
+//!   another credential can serve it ([`TurnCtx::suppress`]).
 //! - HTTP: the handler keeps the transcript and sends each turn as a full request.
 //!
 //! Response steering (`codex.response-steering`): a turn served by a Codex credential in
@@ -92,6 +94,8 @@ pub fn routes() -> Router<Arc<Runtime>> {
 const CLOSE_REASON_MAX: usize = 123;
 /// Close code 1012 (service restart): the client must replay over HTTP.
 const CLOSE_SERVICE_RESTART: u16 = 1012;
+/// Most unfinished responses a steering connection tracks for its replay decision.
+const MAX_RUNNING: usize = 16;
 /// The reason of the 1012 close that ends a connection for a shutdown.
 const CLOSE_SHUTDOWN_REASON: &str = "server shutting down";
 /// Close code 1009 (message too big).
@@ -608,8 +612,9 @@ struct Connection {
     /// The turn's selected credential runs full duplex (`codexDuplexStream`); its stream
     /// owns the connection's closure.
     duplex: Arc<AtomicBool>,
-    /// The turn is a native continuation that attempted its pinned credential, so a
-    /// 401/429 makes the client replay over HTTP (1012) rather than close on the loss.
+    /// The turn is a native continuation, or a Codex client's later create, that attempted
+    /// its pinned credential, so a 401/429 may make the client replay over HTTP (1012):
+    /// the turn decides, rather than the loss closing the connection.
     replays: Arc<AtomicBool>,
     /// The turn's request got its stream: an attempt was served. Until then a session loss
     /// belongs to a socket the turn's own attempt already gave up (its failure is the
@@ -1282,13 +1287,25 @@ struct TurnCtx {
     /// The attempt that answered ran on the native WebSocket route (#24): its events are
     /// the upstream's frames, relayed as they are.
     native_served: bool,
+    /// An earlier turn of this connection completed on the serving upstream socket.
+    later: bool,
+    /// The client received part of the turn's response: a `response.*` event other than
+    /// `response.metadata`, which carries no response content.
+    delivered: bool,
     tool_turn: Option<TurnCache>,
 }
 
 impl TurnCtx {
-    /// `replayPinnedAuthFailure`: a continuation cannot rotate credentials in place.
-    fn suppress(&self, status: u16) -> bool {
-        self.native && self.requires_current && self.pinned_attempted && matches!(status, 401 | 429)
+    /// `replayPinnedAuthFailure`: a continuation cannot rotate credentials in place. A
+    /// Codex client's subscription limit on a Codex socket asks for the replay on every
+    /// later turn, a create without `previous_response_id` and a steering connection's
+    /// turns included, but never once the turn reached the client
+    /// (docs/codex/CONTRACT.md "Socket and account ownership").
+    fn suppress(&self, failure: &Failure, codex_client: bool) -> bool {
+        if codex_client && self.codex_socket && failure.limit.is_some() {
+            return self.later && !self.delivered;
+        }
+        self.native && self.requires_current && self.pinned_attempted && matches!(failure.status, 401 | 429)
     }
 }
 
@@ -1298,8 +1315,8 @@ enum Forwarded {
         id: String,
         pending: Vec<String>,
     },
-    /// A pinned continuation's 401/429: [`Connection::turn`] decides between the replay
-    /// close and the final limit.
+    /// A failure the client may replay ([`TurnCtx::suppress`]): [`Connection::turn`]
+    /// decides between the replay close and the final limit.
     Suppressed(Failure),
     End,
 }
@@ -1704,6 +1721,8 @@ impl Connection {
             preserve_output: false,
             codex_socket: false,
             native_served: false,
+            later: native,
+            delivered: false,
             tool_turn: None,
         };
         let next_last_request = if native || fallback_error.is_some() {
@@ -1744,7 +1763,7 @@ impl Connection {
                 let failure = Failure::from_dispatch(&error);
                 // A pinned continuation's credential failure also lost the session's
                 // socket; the client still needs the replay signal, not the loss close.
-                if ctx.suppress(failure.status) {
+                if ctx.suppress(&failure, self.codex_client) {
                     Forwarded::Suppressed(failure)
                 } else if let Some(loss) = self.upstream_loss() {
                     close_for_upstream_loss(socket, &loss, self.codex_client).await;
@@ -1856,12 +1875,27 @@ impl Connection {
         self.losses.as_ref()?.pending()
     }
 
-    /// A pinned continuation reached a subscription limit and no other credential can
-    /// take the conversation over: a native Codex client gets the limit instead of the
-    /// replay close, which would only send the whole transcript back to exhausted
-    /// accounts. The continuation itself never moves to another credential.
+    /// A later turn reached a subscription limit and no other credential can take the
+    /// conversation over: a native Codex client gets the limit instead of the replay
+    /// close, which would only send the whole transcript back to exhausted accounts. The
+    /// turn itself never moves to another credential.
     fn limit_is_final(&self, failure: &Failure, pinned: &str, model: &str) -> bool {
-        self.codex_client && failure.limit.is_some() && self.available(model).iter().all(|c| c.id == pinned)
+        if !self.codex_client || failure.limit.is_none() {
+            return false;
+        }
+        let registry = self.rt.registry();
+        let aliases = crate::runtime::registry::global_aliases(&self.rt.config());
+        let selection = crate::runtime::Selection {
+            providers: self.providers(model).0,
+            model: resolve_auto(&self.rt, &registry, model),
+            exclude: vec![pinned.to_owned()],
+            ..Default::default()
+        };
+        let admit = crate::runtime::admission(&registry, &aliases, &selection, &self.rt.executors);
+        let policy = self.rt.policy();
+        // `session-affinity-rebind-on: never` refuses the conversation on another account.
+        policy.session_affinity_rebind.never(&selection.model)
+            || !self.rt.store().any_ready(&selection, &policy, &admit)
     }
 
     /// `responsesWebsocketAuthAvailableForModel`: enabled and not cooling for the model.
@@ -2006,7 +2040,7 @@ impl Connection {
             let (selected, rt, pinned) = (selected.clone(), self.rt.clone(), self.pinned.clone());
             let session = self.session.clone();
             let native_request = ctx.native_request;
-            let continuation = ctx.native && ctx.requires_current;
+            let replayable = ctx.native && (ctx.requires_current || self.codex_client);
             let (duplex, replays, steering) = (self.duplex.clone(), self.replays.clone(), self.steering);
             Box::new(move |credential: &Credential| {
                 let mut s = selected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2015,7 +2049,7 @@ impl Connection {
                 rt.executors.session_attempt(&session);
                 s.last.clone_from(&credential.id);
                 s.pinned_attempted |= !pinned.is_empty() && credential.id == pinned;
-                replays.store(continuation && s.pinned_attempted, Ordering::Release);
+                replays.store(replayable && s.pinned_attempted, Ordering::Release);
                 s.mode = if rt.executors.session_upstream(credential) {
                     Mode::Websocket
                 } else {
@@ -2119,6 +2153,9 @@ impl Connection {
         // the connection's end.
         let duplex = self.duplex.load(Ordering::Acquire);
         let mut duplex_established = false;
+        // Responses a duplex stream started and has not ended, by ID. Once it is full,
+        // nothing leaves it, so a limit is no longer replayed.
+        let mut running = std::collections::HashSet::new();
         // The last payload sent was an upstream context-window `response.failed`, which
         // the executor follows with its own classified error (`preserved_failure`).
         let mut preserved_event = false;
@@ -2265,7 +2302,7 @@ impl Connection {
                     }
                     let status = u16::try_from(status).ok().filter(|s| *s > 0).unwrap_or(500);
                     let failure = Failure::from_event(status, payload.trim());
-                    if ctx.suppress(status) {
+                    if ctx.suppress(&failure, self.codex_client) {
                         return Forwarded::Suppressed(failure);
                     }
                     close_for_failure(socket, &failure, self.codex_client).await;
@@ -2273,7 +2310,25 @@ impl Connection {
                 }
                 // Codex acknowledges `response.interrupt` with an interrupted
                 // `response.incomplete`; the connection stays open for the next request.
-                if native_terminal.unwrap_or(completion || kind == "response.incomplete") {
+                let ends = native_terminal.unwrap_or(completion || kind == "response.incomplete");
+                if duplex && (ends || kind == "response.failed") {
+                    // The connection's next turn runs in this same stream. A failure that
+                    // rejects a create names no running response.
+                    if running.len() < MAX_RUNNING {
+                        running.remove(native_id.as_deref().unwrap_or_default());
+                    }
+                    ctx.later = true;
+                    ctx.delivered = !running.is_empty();
+                } else if kind.starts_with("response.")
+                    && kind != "response.metadata"
+                    && !kind.starts_with("response.steer.")
+                {
+                    ctx.delivered = true;
+                    if duplex && kind == "response.created" && running.len() < MAX_RUNNING {
+                        running.insert(native_id.clone().unwrap_or_default());
+                    }
+                }
+                if ends {
                     // The executor also admits later frames after a first terminal
                     // without `response.created` (`Duplex::first_terminal`). Keep the
                     // relay's recoverable-error state in step with it.
@@ -2330,7 +2385,7 @@ impl Connection {
     async fn failed(&self, socket: &mut Sink, ctx: &TurnCtx, error: &ExecError, preserved_event: bool) -> Forwarded {
         let failure = Failure::from_exec(error);
         // Replay before the session-loss close, as at the turn's start.
-        if ctx.suppress(failure.status) {
+        if ctx.suppress(&failure, self.codex_client) {
             return Forwarded::Suppressed(failure);
         }
         // The client already has the upstream's event for this failure (a context-window

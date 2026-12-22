@@ -182,6 +182,10 @@ pub fn is_credit_balance_too_low(status: u16, text: &str) -> bool {
 /// reading of one failure ([`sourced_request_fault`]) decides ahead of it where the
 /// failure is at hand.
 pub fn is_request_fault(status: u16, text: &str) -> bool {
+    // A 405 (Go c59cd6c1) is about the endpoint or method, whatever its body names.
+    if status == 405 {
+        return true;
+    }
     if status == 402 || status == 429 || is_credit_balance_too_low(status, text) {
         return false;
     }
@@ -192,7 +196,9 @@ pub fn is_request_fault(status: u16, text: &str) -> bool {
     {
         return false;
     }
-    if is_claude_thread_not_found(status, text) {
+    // Cloudflare's 1010 (Go 6cbfa06e) rejects the client's signature, such as its
+    // `User-Agent`, whatever the credential.
+    if is_claude_thread_not_found(status, text) || (status == 403 && text.trim() == "error code: 1010") {
         return true;
     }
     if let Some(body) = &body {
@@ -276,7 +282,10 @@ pub fn is_request_invalid(e: &ExecError) -> bool {
     }
     let status = go_status(e);
     let text = error_text(e);
-    if is_cloudflare(status, &text) || is_invalid_grant(status, &text) || is_model_support(status, &text) {
+    if is_cloudflare(status, &text)
+        || is_invalid_grant(status, &text)
+        || (status != 405 && is_model_support(status, &text))
+    {
         return false;
     }
     is_request_fault(status, &text)
@@ -780,6 +789,31 @@ mod tests {
         )));
         assert!(!is_request_fault(500, &json));
         assert!(is_request_invalid(&upstream(422, "bad")));
+        // #313: a 405 is about the endpoint, and Cloudflare's plain-text 1010 about the
+        // client's signature. Any other 403 stays the credential's.
+        for (status, body, fault) in [
+            (405, "Method Not Allowed", true),
+            (405, "", true),
+            (405, r#"{"error":{"code":"model_not_found"}}"#, true),
+            (405, "<title>Just a moment...</title> cloudflare", false),
+            (403, "error code: 1010", true),
+            (403, " error code: 1010\r\n", true),
+            (403, "error code: 10100", false),
+            (403, "error code: 1020", false),
+            (403, "blocked, error code: 1010", false),
+            (403, r#"{"error":"error code: 1010"}"#, false),
+            (403, r#""error code: 1010""#, false),
+            (
+                403,
+                "<title>Just a moment...</title> cloudflare error code: 1010",
+                false,
+            ),
+            (503, "error code: 1010", false),
+        ] {
+            let e = upstream(status, body);
+            assert_eq!(is_request_invalid(&e), fault, "{status} {body}");
+            assert_eq!(skips_cooldown(&e), fault, "{status} {body}");
+        }
         // Model-not-found is a capability mismatch, even on 400.
         assert!(!is_request_invalid(&upstream(
             400,

@@ -66,6 +66,7 @@ mod claude_property_keys;
 mod claude_responses;
 mod claude_responses_response;
 mod claude_schema;
+mod claude_structured_output;
 pub(crate) mod client;
 mod codex_chat_request;
 mod codex_chat_response;

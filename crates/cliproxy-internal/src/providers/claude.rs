@@ -1038,6 +1038,72 @@ fn sanitize_for_upstream(mut body: String, base_model: &str, preserve_empty_thin
     body
 }
 
+/// Anthropic refuses zero-length text blocks (Go ffbb016c), so they leave the messages,
+/// with any marker they carry (an empty block cannot be cached), and so does an assistant
+/// turn that held nothing else. Any other turn of only empty text stays as sent: without
+/// its blocks Anthropic refuses it too.
+///
+/// Runs with [`sanitize_for_upstream`] before cloaking, which places system turns after
+/// the leading user turns: a turn dropped later could leave one between two user turns,
+/// which Anthropic refuses.
+fn drop_empty_text(body: String) -> String {
+    if !body.contains(r#""""#) || !rawjson::valid(&body) {
+        return body;
+    }
+    let Some(cuts) = empty_text_cuts(&body) else {
+        return body;
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    for cut in cuts {
+        out.push_str(&body[at..cut.start]);
+        at = cut.end;
+    }
+    out.push_str(&body[at..]);
+    out
+}
+
+/// The byte ranges [`drop_empty_text`] removes, in order. `None` leaves the body alone.
+fn empty_text_cuts(body: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    // Each dropped item goes with one separator: the one before it, or the one after it
+    // while no earlier item is kept.
+    let cut = |items: &[rawjson::Value], dropped: &[bool], cuts: &mut Vec<_>| {
+        let mut kept_end = None;
+        for (i, item) in items.iter().enumerate() {
+            let start = rawjson::offset(body, item)?;
+            let end = start + item.json().len();
+            if !dropped[i] {
+                kept_end = Some(end);
+            } else if let Some(previous) = kept_end {
+                cuts.push(previous..end);
+                kept_end = Some(end);
+            } else {
+                let next = items.get(i + 1).map_or(Some(end), |next| rawjson::offset(body, next))?;
+                cuts.push(start..next);
+            }
+        }
+        Some(())
+    };
+    let messages = rawjson::get(body, "messages").items();
+    let mut turns = Vec::with_capacity(messages.len());
+    let mut cuts = Vec::new();
+    for message in &messages {
+        let blocks = message.get("content").items();
+        let empty: Vec<bool> = blocks
+            .iter()
+            .map(|b| b.get("type").str() == "text" && b.get("text").json() == r#""""#)
+            .collect();
+        let all = !empty.is_empty() && empty.iter().all(|e| *e);
+        if !all {
+            cut(&blocks, &empty, &mut cuts)?;
+        }
+        turns.push(all && message.get("role").str() == "assistant");
+    }
+    cut(&messages, &turns, &mut cuts)?;
+    cuts.sort_by_key(|cut| cut.start);
+    Some(cuts)
+}
+
 /// `extractAndRemoveBetas`.
 fn extract_betas(body: String) -> (Vec<String>, String) {
     let v = rawjson::get(&body, "betas");
@@ -1284,6 +1350,9 @@ impl<'a> Ctx<'a> {
         let mut body = translated;
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
+        if self.first_party {
+            body = drop_empty_text(sanitize_for_upstream(body, &self.base_model, self.is_compat));
+        }
         // A Claude client's own thinking, untouched by a model suffix or the summary
         // pipeline (both absent counts): forced tool use leaves it as sent. Values, not
         // bytes: the thinking pipeline may re-encode the caller's object unchanged.
@@ -1335,6 +1404,10 @@ impl<'a> Ctx<'a> {
                     explicit,
                 },
             );
+            // The first user turn now holds more than the empty text it may have had.
+            if self.first_party {
+                body = drop_empty_text(body);
+            }
             // Cross-model refusal fallback is opt-in (Go v8.0.67 fa11a573): without
             // `upstream.claude.server-side-fallback` the request keeps the caller's
             // `fallbacks`, or none. A caller's value, even `[]` or `"default"`, is kept.
@@ -1474,7 +1547,9 @@ impl<'a> Ctx<'a> {
                 reverse = Arc::new(aliases);
             }
         }
-        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
+        if !self.first_party {
+            body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
+        }
         if self.cli_profile {
             body = self.apply_identity(&body, &session_id)?;
         }
@@ -1495,6 +1570,7 @@ impl<'a> Ctx<'a> {
         if self.compaction_summary {
             body = compaction::finalize(body);
         }
+        body = cloak::normalize_scope(body, false);
         // 868e137: the payload rules match the fully prepared body and apply once. Only
         // header extraction, signing and read-only checks follow.
         let (edited, touched) = crate::protocol::payload::apply_tracked(
@@ -1601,6 +1677,8 @@ impl<'a> Ctx<'a> {
         let mut body = utf8(translated).into_owned();
         body = set_string_if_different(body, "model", &self.base_model);
         body = self.apply_thinking(req, body)?;
+        // Only Anthropic's own origin is counted upstream.
+        body = drop_empty_text(sanitize_for_upstream(body, &self.base_model, self.is_compat));
         if self.rebuild_mid_system() {
             body = rebuild_mid_system(&body);
         }
@@ -1611,6 +1689,8 @@ impl<'a> Ctx<'a> {
                 return Err(ExecError::local(400, FailureScope::Request, message));
             }
             body = cloak::relocate_system_for_count(&body, strict, explicit);
+            // The first user turn now holds more than the empty text it may have had.
+            body = drop_empty_text(body);
             if !words.is_empty()
                 && let Some(m) = cloak::SensitiveWords::new(&words)
             {
@@ -1630,7 +1710,6 @@ impl<'a> Ctx<'a> {
                 .unwrap_or(alias::DEFAULT_SECRET);
             body = alias::remap(&body, secret).0;
         }
-        body = sanitize_for_upstream(body, &self.base_model, self.is_compat);
         body = cloak::strip_prompt_cache_options(body);
         if self.first_party || self.cli_profile {
             for field in ["metadata", "context_management", "diagnostics"] {
@@ -1640,6 +1719,9 @@ impl<'a> Ctx<'a> {
         if self.cli_profile {
             body = strip_attribution_system(&body);
         }
+        // The proxy's own count betas leave out prompt-caching-scope, so Anthropic refuses
+        // any scope beside them. A count does not depend on it.
+        body = cloak::normalize_scope(body, cloak || (self.cli_profile && !confirmed));
         validate_mid_system(&body, confirmed, self.first_party)?;
         body = cloak::strip_prompt_cache_options(self.count_rules(req, body, baseline));
         let (headers, order) = self

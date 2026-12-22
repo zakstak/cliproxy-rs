@@ -11,6 +11,7 @@ use crate::translation::{
     claude_chat_request::{apply_effort, text_part},
     claude_property_keys::PropertyKeys,
     claude_schema::{self, ToolSchema},
+    claude_structured_output,
     common::{self, trim_space},
     media::{ClaudeDocument, claude_document},
 };
@@ -399,6 +400,7 @@ pub(crate) fn convert(
         }
         _ => {}
     }
+    claude_structured_output::apply(&mut out, model, &format);
     let out = thinking::apply_translated_summary_to_claude(ctx.registry, &out, &raw, "openai-response", model);
     drops.result().map(|()| out)
 }

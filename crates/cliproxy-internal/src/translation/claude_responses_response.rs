@@ -248,11 +248,14 @@ impl Usage {
 /// documents `max_tokens` and `model_context_window_exceeded` as truncated output and
 /// `refusal` as a safety stop (anthropic-sdk-python `types/message.py`); the
 /// Responses `incomplete_details.reason` values for those are `max_output_tokens` and
-/// `content_filter`. The response stays a successful `response.incomplete` that keeps
-/// its output and usage, never an error.
+/// `content_filter`. `schema_enforcement_failed`, whose JSON is cut short or absent,
+/// has no value of its own and reads as truncated too. The response stays a successful
+/// `response.incomplete` that keeps its output and usage, never an error.
 fn incomplete_details(stop: &[u8]) -> Option<&'static str> {
     match String::from_utf8_lossy(trim_space(stop)).go_lower().as_str() {
-        "max_tokens" | "model_context_window_exceeded" => Some(r#"{"reason":"max_output_tokens"}"#),
+        "max_tokens" | "model_context_window_exceeded" | "schema_enforcement_failed" => {
+            Some(r#"{"reason":"max_output_tokens"}"#)
+        }
         "refusal" => Some(r#"{"reason":"content_filter"}"#),
         _ => None,
     }
