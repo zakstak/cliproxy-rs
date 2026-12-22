@@ -39,6 +39,9 @@ struct Args {
     /// Configure File Path
     #[arg(long, default_value = "")]
     config: String,
+    /// Check the config file, report errors and unknown settings, and exit without starting or writing anything
+    #[arg(long)]
+    check_config: bool,
     /// Write process logs to this file (10 MiB rotation), without a shell wrapper.
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -266,7 +269,8 @@ fn go_parse_bool(v: &str) -> Option<bool> {
 /// Go `argvEnablesBoolFlag`: a pre-parse scan (stops at the first non-flag) used to
 /// keep stdout clean for `--discover-json`.
 fn argv_enables_bool_flag(args: &[String], name: &str) -> bool {
-    const BOOL_FLAGS: [&str; 16] = [
+    const BOOL_FLAGS: [&str; 17] = [
+        "check-config",
         "codex-login",
         "codex-device-login",
         "claude-login",
@@ -506,6 +510,26 @@ fn shutdown_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
     rx
 }
 
+/// `-check-config`: what loading `path` and starting on it would refuse, without
+/// [`Config::load`]'s write of the hashed management key. Unknown settings are reported,
+/// next to an error too, but are no error.
+fn check_config(path: &Path) -> anyhow::Result<()> {
+    let context = || format!("failed to load config {}", path.display());
+    let text = std::fs::read_to_string(path).with_context(context)?;
+    if let Ok(document) = cliproxy_internal::config::ConfigDocument::parse(&text) {
+        for key in cliproxy_internal::config::unknown_keys(document.value()) {
+            println!("unknown setting (no effect): {key}");
+        }
+    }
+    let config = Config::parse(&text).with_context(context)?;
+    cliproxy_internal::storage::HistorySettings::from_config(&config)?;
+    cliproxy_internal::gateway::listener::tls_acceptor(&config)?;
+    // A missing directory is no error: the start creates it.
+    auth_dir_exists(&config.auth_dir)?;
+    println!("{}: no errors", path.display());
+    Ok(())
+}
+
 /// Go `LoadConfigOptional`: in cloud deploy mode a missing, empty or undecodable file
 /// is an empty config (the server then stands by).
 fn load_config(path: &Path, optional: bool) -> anyhow::Result<Config> {
@@ -590,6 +614,22 @@ fn main() -> anyhow::Result<()> {
     let working_dir = prescan_value(&raw[1..], "working-dir");
     if let Some(dir) = &working_dir {
         std::env::set_current_dir(dir).with_context(|| format!("change to working directory {dir:?}"))?;
+    }
+    // Before anything that writes, starts threads or reads `.env`: the full parse decides
+    // whether the flag is on, or refuses the command line.
+    let named = |arg: &String| arg.trim_start_matches('-').split('=').next() == Some("check-config");
+    if raw[1..].iter().any(named) {
+        let mut cmd = Args::command();
+        let flags = go_flags(&cmd, raw.clone()).unwrap_or_else(|e| flag_error(&mut cmd, &e));
+        let args = Args::parse_from(flags);
+        if args.check_config {
+            let path = if args.config.is_empty() {
+                "config.yaml"
+            } else {
+                &args.config
+            };
+            return check_config(Path::new(path));
+        }
     }
     // Next, relative to that directory, so every line from here on reaches the file:
     // sizing the runtime can warn.
@@ -809,6 +849,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // Go ConfigureLogOutput and SetLogLevel, before any login command.
     cliproxy_internal::gateway::logging::configure(&config);
     tracing::info!("{}", banner());
+    config.warn_unknown_keys();
     let ran = command(&args, &config).await;
     if !matches!(ran, Ok(Ran::Nothing)) {
         return ran.map(|_| ());
@@ -1107,23 +1148,29 @@ fn standalone_base_url((addr, tls): (SocketAddr, bool)) -> Result<String, String
     Ok(format!("http://{}", SocketAddr::new(ip, addr.port())))
 }
 
-/// Go `Service.ensureAuthDir`.
-fn ensure_auth_dir(dir: &Path) -> anyhow::Result<()> {
+/// Whether `dir` is there; an error when it cannot serve as the auth directory.
+fn auth_dir_exists(dir: &Path) -> anyhow::Result<bool> {
     match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => anyhow::bail!("cliproxy: auth path exists but is not a directory: {}", dir.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
-            builder
-                .create(dir)
-                .with_context(|| format!("cliproxy: failed to create auth directory {}", dir.display()))?;
-            tracing::info!("created missing auth directory: {}", dir.display());
-            Ok(())
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("cliproxy: error checking auth directory {}", dir.display())),
     }
+}
+
+/// Go `Service.ensureAuthDir`.
+fn ensure_auth_dir(dir: &Path) -> anyhow::Result<()> {
+    if auth_dir_exists(dir)? {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+    builder
+        .create(dir)
+        .with_context(|| format!("cliproxy: failed to create auth directory {}", dir.display()))?;
+    tracing::info!("created missing auth directory: {}", dir.display());
+    Ok(())
 }
 
 /// The served routes. In Home mode the config comes from Home and every management
