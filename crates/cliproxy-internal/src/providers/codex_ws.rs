@@ -348,9 +348,6 @@ impl Upstream {
     /// (<https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation>).
     /// The frame itself never changes.
     fn effort_update(&self, usage: &crate::execution::UsageSink, frame: &str) -> String {
-        if !usage.enabled() {
-            return String::new();
-        }
         let own = crate::protocol::thinking::configuration_update_effort(frame.as_bytes());
         if !own.is_empty() {
             return own;
@@ -1735,9 +1732,6 @@ impl Turn {
                 .and_then(crate::providers::codex_event::Event::response_id),
             _ => None,
         };
-        if let Some(id) = &terminal_id {
-            self.conn.remember_effort(id, &self.effort);
-        }
         match reading {
             Reading::Passed { decoded } => passed(text, raw_len, decoded),
             Reading::Failure { mut error, body: None } => {
@@ -1832,6 +1826,9 @@ impl Turn {
     /// acknowledgement: the turn keeps reading, at most [`Pool::ack_wait`], for that
     /// acknowledgement alone. Otherwise the turn stops reading here.
     fn settle(&mut self, id: Option<&str>) -> bool {
+        if let Some(id) = id {
+            self.conn.remember_effort(id, &self.effort);
+        }
         match id {
             Some(id) if self.conn.finish(id) => {
                 self.drain = Some((id.to_owned(), tokio::time::Instant::now() + self.ack_wait));
