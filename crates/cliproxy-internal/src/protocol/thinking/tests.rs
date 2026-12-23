@@ -2,6 +2,7 @@
 //! Synthetic capabilities test proxy policy, not live provider acceptance.
 use super::*;
 use crate::catalog::ThinkingSupport;
+use crate::format::Format;
 use serde_json::{Value, json};
 
 fn budget_model() -> ModelCaps {
@@ -195,6 +196,38 @@ fn reasoning_extraction_and_strip_preserve_the_other_request_fields() {
         assert_eq!(json::get(&stripped, "other").int(), 1);
         assert!(!extract_thinking_config(&stripped, provider).is_set());
     }
+}
+
+/// pi's request on a current Claude model (`packages/ai/src/api/anthropic-messages.ts`):
+/// `low` pinned at the top for the prompt cache, the real effort in the last system turn.
+#[test]
+fn claude_message_effort_is_the_effort_of_the_turn() {
+    let body = br#"{"model":"m","max_tokens":64,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"system","content":[],"output_config":{"effort":"medium"}},{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"high"}}]}"#;
+    assert_eq!(extract_reasoning_effort(body, "claude", "m"), "high");
+    assert_eq!(extract_reasoning_effort(body, "claude", "m(low)"), "low");
+    assert_eq!(extract_translated_reasoning_effort(body, "claude"), "high");
+
+    let ctx = crate::translation::RequestCtx {
+        registry: None,
+        model: "m",
+        stream: true,
+        tool_search: false,
+        system_turns: false,
+    };
+    let model = level_model();
+    let apply = |out: &[u8], to: &str| {
+        apply_thinking_with_model_info(out, body, "level-model", "claude", to, to, Some(&model)).unwrap()
+    };
+    let effort = |out: &[u8], path: &str| json::get(out, path).str().into_owned();
+    let strict = crate::translation::codex_request(Format::Claude, &ctx, body)
+        .unwrap()
+        .unwrap();
+    assert_eq!(effort(&strict, "reasoning.effort"), "high");
+    let shared = crate::translation::claude_to_codex_with_compat(&ctx, body).unwrap();
+    assert_eq!(effort(&shared, "reasoning.effort"), "high");
+    assert_eq!(effort(&apply(&shared, "xai"), "reasoning.effort"), "high");
+    // Claude reads the system turn itself, so its cached prefix keeps the pinned value.
+    assert_eq!(effort(&apply(body, "claude"), "output_config.effort"), "low");
 }
 
 #[test]

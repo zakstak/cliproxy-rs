@@ -1307,6 +1307,58 @@ async fn system_placement_keeps_effort_and_validates_the_final_model() {
     );
 }
 
+/// A message typed while Claude Code 2.1.357 runs a tool: its text follows the
+/// `tool_result` in the same user turn, and `ultrathink` in it adds a system turn that
+/// raises the effort (loopback capture, texts shortened). An OAuth login sends every turn
+/// from the first answer on unchanged.
+#[tokio::test]
+async fn mid_turn_user_messages_keep_their_place_and_effort() {
+    let cfg = Config::parse("").unwrap();
+    let credential = harness_credential();
+    let turns = serde_json::json!([
+        {"role":"user","content":[{"type":"text","text":"Run the slow thing"}]},
+        {"role":"system","content":"# Environment","output_config":{"effort":"medium"}},
+        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"sleep 4"}}]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_01","content":"done","is_error":false},
+            {"type":"text","text":"The user sent a new message while you were working:\nultrathink also update the changelog"}
+        ]},
+        {"role":"system","content":[{"type":"text","text":"Reason thoroughly.","cache_control":{"type":"ephemeral"}}],"output_config":{"effort":"xhigh"}}
+    ]);
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5"] {
+        let body = serde_json::json!({
+            "model":model,"max_tokens":64,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},
+            "tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":turns
+        });
+        let prepared = prepare_native_contract(&body.to_string(), Default::default(), &credential, &cfg, false)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_str(&prepared.body).unwrap();
+        let messages = sent["messages"].as_array().unwrap();
+        let answer = messages.iter().position(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(
+            messages[answer - 1]["output_config"]["effort"],
+            "medium",
+            "{messages:?}"
+        );
+        let (user, system) = (&messages[answer + 1], &messages[answer + 2]);
+        assert_eq!(messages.len(), answer + 3, "{messages:?}");
+        assert_eq!(user["content"][0]["type"], "tool_result");
+        assert_eq!(user["content"][1]["text"], turns[3]["content"][1]["text"]);
+        assert_eq!(system["role"], "system");
+        assert_eq!(system["output_config"]["effort"], "xhigh");
+        assert_eq!(system["content"][0]["text"], "Reason thoroughly.");
+        assert_eq!(sent["output_config"]["effort"], "xhigh");
+        let betas = prepared
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default();
+        assert!(betas.contains("per-turn-control-2026-07-01"), "{model}: {betas}");
+    }
+}
+
 /// A decoded HTTP error keeps its status/body. Fast mode returns it directly and
 /// stays request-scoped, while decoding failures must never masquerade as success.
 #[tokio::test]
