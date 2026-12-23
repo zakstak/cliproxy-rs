@@ -146,7 +146,14 @@ fn per_turn_timing_model(m: &str) -> bool {
 }
 
 fn include_per_turn_control(body: &str, r: &Requested) -> bool {
-    r.contains(PER_TURN_CONTROL) || per_turn_control_model(&model(body))
+    // Anthropic refuses a message's own effort without a beta that allows it. Claude Code
+    // 2.1.357 sends such a message with this one on Opus 5.6 and Sonnet 5.6.
+    r.contains(PER_TURN_CONTROL)
+        || per_turn_control_model(&model(body))
+        || rawjson::get(body, "messages")
+            .values()
+            .iter()
+            .any(|m| m.get("output_config.effort").exists())
 }
 fn include_per_turn_timing(body: &str, r: &Requested) -> bool {
     if r.contains(PER_TURN_TIMING) {

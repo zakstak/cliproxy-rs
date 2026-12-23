@@ -407,6 +407,23 @@ pub(crate) fn is_responses_format(format: &str) -> bool {
     format == "codex" || format == "openai-response"
 }
 
+/// The effort a Claude request's last `role: system` message with an `output_config.effort`
+/// sets. pi keeps the top-level effort at `low` for the prompt cache and sends the real one
+/// here; Claude Code sends the same value in both places.
+pub(crate) fn claude_message_effort(body: &[u8]) -> Option<String> {
+    let mut effort = None;
+    json::get(body, "messages").each(|_, message| {
+        if &*message.get("role").bytes() == b"system" {
+            let value = message.get("output_config.effort");
+            if value.kind == json::Kind::String && !value.str().trim().is_empty() {
+                effort = Some(value.str().trim().go_lower());
+            }
+        }
+        true
+    });
+    effort
+}
+
 /// The last `configuration_update` input item's `reasoning.effort`.
 pub(crate) fn extract_configuration_update_config(body: &[u8]) -> Config {
     if body.is_empty() || !json::valid(body) {

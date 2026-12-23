@@ -1002,7 +1002,9 @@ fn convert(model: &str, raw: &[u8], preserve: bool, strict: bool) -> Result<Vec<
             b"adaptive" | b"auto" => {
                 // Claude 4.6 adaptive thinking may carry its effort in output_config.
                 let explicit = root.get("output_config.effort");
-                let explicit = if explicit.kind == Kind::String {
+                let explicit = if let Some(effort) = crate::protocol::thinking::claude_message_effort(raw) {
+                    effort.into_bytes()
+                } else if explicit.kind == Kind::String {
                     go_lower(trim_space(&explicit.s))
                 } else {
                     vec![]

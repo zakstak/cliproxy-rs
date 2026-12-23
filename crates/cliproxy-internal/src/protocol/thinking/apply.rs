@@ -10,9 +10,9 @@ use super::summary::{
 use super::validate::{is_budget_capable_provider, is_level_supported, is_same_provider_family, validate_config};
 use super::{
     Config, Error, LEVEL_AUTO, LEVEL_HIGH, LEVEL_MAX, LEVEL_NONE, LEVEL_XHIGH, Mode, ModelCaps, SuffixResult,
-    convert_budget_to_level, convert_level_to_budget, extract_configuration_update_config, is_responses_format,
-    is_user_defined_model, lookup_model_info, parse_level_suffix, parse_numeric_suffix, parse_special_suffix,
-    parse_suffix, strip_configuration_updates, strip_responses_effort, strip_thinking_config,
+    claude_message_effort, convert_budget_to_level, convert_level_to_budget, extract_configuration_update_config,
+    is_responses_format, is_user_defined_model, lookup_model_info, parse_level_suffix, parse_numeric_suffix,
+    parse_special_suffix, parse_suffix, strip_configuration_updates, strip_responses_effort, strip_thinking_config,
 };
 use crate::catalog::dynamic::Registry;
 use crate::protocol::json;
@@ -333,7 +333,7 @@ fn run(
     } else {
         let mut config = source_config;
         if !config.is_set() && !updates_changed && resolved_flag && !source.is_empty() {
-            config = extract_source_thinking_config(source, &from);
+            config = extract_source_thinking_config(source, &from, &target);
         }
         if !config.is_set() {
             config = extract_thinking_config(&body, &target);
@@ -428,8 +428,13 @@ fn map_configured_high_intent(level: &str, info: &ModelCaps) -> String {
         .map_or(level.clone(), |c| (*c).to_owned())
 }
 
-fn extract_source_thinking_config(body: &[u8], provider: &str) -> Config {
+fn extract_source_thinking_config(body: &[u8], provider: &str, target: &str) -> Config {
     let provider = provider.trim().go_lower();
+    // Claude itself reads the message effort; its top-level one stays as the client's
+    // cached prefix has it.
+    if provider == "claude" && target != "claude" {
+        return extract_claude_turn_config(body);
+    }
     if provider == "openai-response" {
         return extract_codex_config(body);
     }
@@ -569,6 +574,7 @@ fn extract_for_usage(body: &[u8], provider: &str) -> Config {
         "codex" | "xai" | "openai-response" => extract_codex_usage_config(body),
         // between_tools is how claude-sonnet-5-5 turns thinking off.
         "claude" if json::get(body, "thinking.type").str() == "between_tools" => Config::none(),
+        "claude" => extract_claude_turn_config(body),
         p => extract_thinking_config(body, p),
     }
 }
@@ -630,6 +636,17 @@ fn extract_claude_config(body: &[u8]) -> Config {
         return Config::auto();
     }
     Config::default()
+}
+
+/// The effort of the current turn: with adaptive thinking, a message's own effort wins
+/// over the top-level one.
+fn extract_claude_turn_config(body: &[u8]) -> Config {
+    if matches!(&*json::get(body, "thinking.type").str(), "adaptive" | "auto")
+        && let Some(effort) = claude_message_effort(body)
+    {
+        return level_or_special(&effort);
+    }
+    extract_thinking_config(body, "claude")
 }
 
 /// Gemini/Antigravity: `thinkingLevel` (Gemini 3) before `thinkingBudget` (2.5).
