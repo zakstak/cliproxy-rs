@@ -641,7 +641,7 @@ fn extract_claude_config(body: &[u8]) -> Config {
 /// The effort of the current turn: with adaptive thinking, a message's own effort wins
 /// over the top-level one.
 fn extract_claude_turn_config(body: &[u8]) -> Config {
-    if json::get(body, "thinking.type").str() == "adaptive"
+    if matches!(&*json::get(body, "thinking.type").str(), "adaptive" | "auto")
         && let Some(effort) = claude_message_effort(body)
     {
         return level_or_special(&effort);

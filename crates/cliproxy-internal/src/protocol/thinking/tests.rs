@@ -206,6 +206,11 @@ fn claude_message_effort_is_the_effort_of_the_turn() {
     assert_eq!(extract_reasoning_effort(body, "claude", "m"), "high");
     assert_eq!(extract_reasoning_effort(body, "claude", "m(low)"), "low");
     assert_eq!(extract_translated_reasoning_effort(body, "claude"), "high");
+    let text = std::str::from_utf8(body).unwrap();
+    let auto = text.replace("adaptive", "auto");
+    assert_eq!(extract_reasoning_effort(auto.as_bytes(), "claude", "m"), "high");
+    let number = text.replace(r#""effort":"high""#, r#""effort":5"#);
+    assert_eq!(extract_reasoning_effort(number.as_bytes(), "claude", "m"), "medium");
 
     let ctx = crate::translation::RequestCtx {
         registry: None,

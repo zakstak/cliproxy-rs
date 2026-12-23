@@ -414,9 +414,9 @@ pub(crate) fn claude_message_effort(body: &[u8]) -> Option<String> {
     let mut effort = None;
     json::get(body, "messages").each(|_, message| {
         if &*message.get("role").bytes() == b"system" {
-            let value = message.get("output_config.effort").str().trim().go_lower();
-            if !value.is_empty() {
-                effort = Some(value);
+            let value = message.get("output_config.effort");
+            if value.kind == json::Kind::String && !value.str().trim().is_empty() {
+                effort = Some(value.str().trim().go_lower());
             }
         }
         true
