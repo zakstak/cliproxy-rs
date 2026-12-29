@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::providers::codex_oauth::CodexOAuth;
+use crate::providers::codex_refresh::{NANOS_PER_SECOND as NANOS, expiry_refresh_at, utc_nanos};
 
 pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const DEFAULT_IDENTIFIER: &str = "CLIProxyAPI";
@@ -24,6 +25,7 @@ pub const REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
 pub const DIRECT_TOKEN_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const EXPIRY_MARGIN: TimeDelta = TimeDelta::minutes(3);
+const REFRESH_LEAD_SECONDS: i64 = 5 * 60;
 
 /// `oauth.providers.codex.signin-with-chatgpt-identifier`, trimmed, else `CLIProxyAPI`
 /// (Go `EffectiveSignInWithChatGPTIdentifier`): the agent name the consent screen shows
@@ -136,13 +138,8 @@ type Time = chrono::DateTime<chrono::Utc>;
 /// reads here (a millisecond Unix value up to `i64::MAX` is some 292 million years out),
 /// and a range failure must not read as Go's zero time.
 type GoTime = i128;
-const NANOS: i128 = 1_000_000_000;
 /// Go's zero time, 0001-01-01T00:00:00Z: `IsZero` treats it as unset.
 const ZERO: GoTime = -62_135_596_800 * NANOS;
-
-fn go_now(now: Time) -> GoTime {
-    i128::from(now.timestamp()) * NANOS + i128::from(now.timestamp_subsec_nanos())
-}
 
 /// Go's `int64(f)` for a JSON number (decoded as float64). Go leaves an out-of-range
 /// result to the platform: amd64 gives `math.MinInt64`, arm64 saturates as Rust does.
@@ -462,14 +459,15 @@ pub fn status(credential: &crate::credential::Credential, rejected: bool, now: T
         return "invalid";
     }
     match partition(credential).and_then(real_expiry) {
-        Some(expiry) if expiry > go_now(now) => "valid",
+        Some(expiry) if expiry > utc_nanos(now) => "valid",
         _ => "invalid",
     }
 }
 
 /// Go `CodexSIWCNeedsRefresh`: `None` when the partition cannot refresh (no refresh
-/// token or client ID), else whether it is due at `now`: no access token, five minutes
-/// before its expiry, five minutes after its last refresh, or now when neither is known.
+/// token or client ID). The five-minute lead is subject to the same proactive backoff
+/// as the outer token. An unknown expiry uses five minutes after the last refresh,
+/// and a missing access token or two unknown timestamps make refresh due now.
 pub fn refresh_due(credential: &crate::credential::Credential, now: Time) -> Option<bool> {
     let siwc = partition(credential)?;
     if text(siwc, "refresh_token").is_empty() || text(siwc, "client_id").is_empty() {
@@ -478,12 +476,12 @@ pub fn refresh_due(credential: &crate::credential::Credential, now: Time) -> Opt
     if text(siwc, "access_token").is_empty() {
         return Some(true);
     }
-    let (now, lead) = (go_now(now), 5 * 60 * NANOS);
-    if let Some(expiry) = expiry(siwc) {
-        return Some(expiry - lead <= now);
-    }
+    let now = utc_nanos(now);
     let last = lookup_time(siwc, &["last_refresh", "lastRefresh"]).filter(|t| *t != ZERO);
-    Some(last.is_none_or(|last| last + lead <= now))
+    if let Some(expiry) = expiry(siwc) {
+        return Some(now >= expiry_refresh_at(expiry, last, REFRESH_LEAD_SECONDS));
+    }
+    Some(last.is_none_or(|last| last + i128::from(REFRESH_LEAD_SECONDS) * NANOS <= now))
 }
 
 /// The partition's request token is present and not expired at `now`.
@@ -491,7 +489,7 @@ pub(crate) fn access_usable(credential: &crate::credential::Credential, now: Tim
     !access_token(credential).is_empty()
         && partition(credential)
             .and_then(expiry)
-            .is_none_or(|exp| exp > go_now(now))
+            .is_none_or(|exp| exp > utc_nanos(now))
 }
 
 /// The `siwc` patch of a refresh: the stored partition with the refreshed fields over it.

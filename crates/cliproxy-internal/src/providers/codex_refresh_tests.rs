@@ -50,6 +50,82 @@ fn sent_to(mock: &Mock) -> Vec<String> {
     mock.take().into_iter().map(|c| c.path).collect()
 }
 
+#[test]
+fn proactive_refresh_uses_saved_time_for_each_partition() {
+    use chrono::{DateTime, TimeDelta};
+
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let stamp = |offset: TimeDelta| (now + offset).to_rfc3339();
+    let stored = serde_json::json!({
+        "type": "codex",
+        "access_token": "outer-at",
+        "refresh_token": "outer-rt",
+        "expired": stamp(TimeDelta::hours(30)),
+        "last_refresh": stamp(TimeDelta::hours(-2)),
+        "siwc": {
+            "access_token": "siwc-at",
+            "refresh_token": "siwc-rt",
+            "client_id": "oaiapp_fake",
+            "expired": stamp(TimeDelta::minutes(4)),
+            "last_refresh": stamp(TimeDelta::zero()),
+        },
+    });
+    // Build a fresh credential from the stored fields, as on a restart.
+    let c = credential(stored.as_object().unwrap());
+    assert_eq!(due_partitions(&c, now + TimeDelta::seconds(119)), (false, false));
+    assert_eq!(due_partitions(&c, now + TimeDelta::minutes(2)), (false, true));
+    assert_eq!(
+        due_partitions(&c, now + TimeDelta::hours(14) - TimeDelta::seconds(1)),
+        (false, true)
+    );
+    assert_eq!(due_partitions(&c, now + TimeDelta::hours(14)), (true, true));
+
+    // The rejected serving partition refreshes even while both timers would wait.
+    assert_eq!(
+        rejected_partitions(&c, &c, &DiskRotation::default(), now),
+        (true, false)
+    );
+    let mut siwc_active = stored.clone();
+    siwc_active["use_siwc"] = true.into();
+    let c = credential(siwc_active.as_object().unwrap());
+    assert_eq!(
+        rejected_partitions(&c, &c, &DiskRotation::default(), now),
+        (false, true)
+    );
+
+    let mut missing = stored;
+    missing.as_object_mut().unwrap().remove("access_token");
+    missing["siwc"].as_object_mut().unwrap().remove("access_token");
+    let c = credential(missing.as_object().unwrap());
+    assert_eq!(due_partitions(&c, now), (true, true));
+}
+
+#[test]
+fn proactive_refresh_delay_respects_the_minimum_and_expiry() {
+    use chrono::{DateTime, TimeDelta};
+
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let due_in = |lifetime| {
+        let stored = serde_json::json!({
+            "type": "codex",
+            "siwc": {
+                "access_token": "siwc-at",
+                "refresh_token": "siwc-rt",
+                "client_id": "oaiapp_fake",
+                "expired": (now + TimeDelta::seconds(lifetime)).to_rfc3339(),
+                "lastRefresh": now.to_rfc3339(),
+            },
+        });
+        credential(stored.as_object().unwrap())
+    };
+    for (lifetime, wait) in [(45, 30), (10, 10)] {
+        let c = due_in(lifetime);
+        assert_eq!(due_partitions(&c, now + TimeDelta::seconds(wait - 1)), (false, false));
+        assert_eq!(due_partitions(&c, now + TimeDelta::seconds(wait)), (false, true));
+    }
+    assert_eq!(due_partitions(&due_in(0), now), (false, true));
+}
+
 /// The classifications follow their sources exactly: first-party codex-rs for the outer
 /// ChatGPT OAuth refresh, OpenAI's SIWC error table for the SIWC one.
 #[test]
