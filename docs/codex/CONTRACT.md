@@ -1325,14 +1325,18 @@ client as sent ([Responses and failures](#responses-and-failures)).
   pick, with a message that says so. After a pick on an upstream socket, a prewarm goes
   to the provider on that socket. Go answers such a prewarm locally with a made-up
   `resp_prewarm_` response; other providers keep that behaviour.
-- An interrupt (`response.interrupt`) has no upstream socket to go to. For the running
-  response, the proxy cancels the HTTP request, sends
+- An interrupt (`response.interrupt`) on this route is handled locally. For the running
+  response, the proxy matches the interrupt's ID to `response.created`, cancels the HTTP
+  request, sends
   `{"type":"response.interrupt.accepted","response_id":...}` with the interrupt's ID, and
   then sends a `response.incomplete` with that ID, `status: "incomplete"`, the reason
   `interrupted` and the output items the provider already delivered. The proxy adds no
   usage and no text, and never sends a successful completion. An interrupt for the
-  response the connection just finished gets the acknowledgement alone. The pinned
-  client reads only the ID, the reason and the usage of an interrupted response
+  response the connection just finished gets the acknowledgement alone. The proxy
+  holds up to four distinct IDs received before `response.created` within the
+  WebSocket input budget and refuses an ID that would exceed either limit.
+  Only the matching ID can cancel the HTTP request. The pinned client reads only the
+  ID, the reason and the usage of an interrupted response
   (`sse/responses.rs:451-518`), and ends the turn with `end_turn: false`. These events
   answer the client's cancel handshake. They are not provider output, and nothing
   further reaches the upstream (#1,

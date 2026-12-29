@@ -261,6 +261,107 @@ async fn an_http_turn_acknowledges_its_local_interrupt() {
     assert_eq!(*calls.lock().unwrap(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_interrupts_only_end_the_named_http_response() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream = serve(axum::Router::new().fallback(move || {
+        let call = calls.fetch_add(1, Ordering::Relaxed) + 1;
+        async move {
+            let created = CREATED_R1.replace("r1", &format!("r{call}"));
+            let mut head = format!("event: response.created\ndata: {created}\n\n");
+            if call < 3 {
+                let completed = COMPLETED_R1.replace("r1", &format!("r{call}"));
+                head.push_str(&format!("event: response.completed\ndata: {completed}\n\n"));
+                return ([("content-type", "text/event-stream")], axum::body::Body::from(head));
+            }
+            head.push_str(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial\"}\n\n",
+            );
+            let head = futures_util::stream::once(async move { Ok::<_, std::io::Error>(head) });
+            let body = axum::body::Body::from_stream(head.chain(futures_util::stream::pending()));
+            ([("content-type", "text/event-stream")], body)
+        }
+    }))
+    .await;
+    let mut client = proxy(&upstream, false).await;
+    for _ in 0..2 {
+        client.send(CREATE).await;
+        assert_eq!(client.read_kind().await, "response.created");
+        assert_eq!(client.read_kind().await, "response.completed");
+    }
+    client.send(CREATE).await;
+    assert_eq!(client.read_kind().await, "response.created");
+    assert_eq!(client.read_kind().await, "response.output_text.delta");
+    client.send(INTERRUPT_R1).await;
+    client
+        .send(r#"{"type":"response.interrupt","response_id":"unknown"}"#)
+        .await;
+    client.send(r#"{"type":"response.interrupt","response_id":"r2"}"#).await;
+    assert_eq!(
+        client.read().await,
+        r#"{"type":"response.interrupt.accepted","response_id":"r2"}"#
+    );
+    client
+        .send(r#"{"type":"response.interrupt","response_id":"r\u0033"}"#)
+        .await;
+    assert_eq!(
+        client.read().await,
+        r#"{"type":"response.interrupt.accepted","response_id":"r3"}"#
+    );
+    let incomplete: serde_json::Value = serde_json::from_str(&client.read().await).unwrap();
+    assert_eq!(incomplete["type"], "response.incomplete");
+    assert_eq!(incomplete["response"]["id"], "r3");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_interrupt_before_response_created_preempts_the_remaining_events() {
+    use crate::gateway::websocket::gate;
+
+    let id = format!("early-{}", uuid::Uuid::new_v4().simple());
+    let marker = format!("metadata-{id}");
+    let body = format!(
+        "event: response.metadata\ndata: {{\"type\":\"response.metadata\",\"marker\":\"{marker}\"}}\n\n\
+         event: response.created\ndata: {}\n\n\
+         event: response.completed\ndata: {}\n\n",
+        CREATED_R1.replace("r1", &id),
+        COMPLETED_R1.replace("r1", &id)
+    );
+    let upstream = serve(axum::Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body) }
+    }))
+    .await;
+    let mut client = proxy(&upstream, false).await;
+    let write = gate::arm("write", &marker);
+    let delivery = gate::arm("deliver", &id);
+    client.send(CREATE).await;
+    let ready = tokio::time::timeout(Duration::from_secs(5), write.reached.acquire()).await;
+    if ready.is_ok() {
+        client.send(INTERRUPT_R1).await;
+        client
+            .send(&format!(r#"{{"type":"response.interrupt","response_id":"{id}"}}"#))
+            .await;
+    }
+    let delivered = tokio::time::timeout(Duration::from_secs(5), delivery.reached.acquire()).await;
+    gate::disarm(&delivery);
+    gate::disarm(&write);
+    ready.expect("stream is forwarding before creation").unwrap().forget();
+    delivered
+        .expect("interrupt reached the proxy before creation")
+        .unwrap()
+        .forget();
+    assert_eq!(client.read_kind().await, "response.metadata");
+    assert_eq!(client.read_kind().await, "response.created");
+    let ack: serde_json::Value = serde_json::from_str(&client.read().await).unwrap();
+    assert_eq!(ack["type"], "response.interrupt.accepted");
+    assert_eq!(ack["response_id"], id);
+    let incomplete: serde_json::Value = serde_json::from_str(&client.read().await).unwrap();
+    assert_eq!(incomplete["type"], "response.incomplete");
+    assert_eq!(incomplete["response"]["id"], id);
+}
+
 /// An HTTP upstream whose first response streams `response.created` and an item and
 /// then never ends; later responses complete. Returns the URL and the call count.
 async fn hanging_http_upstream() -> (String, Arc<Mutex<usize>>) {
