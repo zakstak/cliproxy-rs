@@ -4114,11 +4114,17 @@ mod tests {
         ));
         let tracker = Tracker::start(rt, &facts, &credential_for("claude"), "m");
         let sink = tracker.sink();
-        let clients = crate::providers::proxy::GoClients::new(Default::default()).timed();
+        // The receiving window alone cannot stop the client from handing off the
+        // whole body when the kernel autotunes a large send buffer on loopback.
+        let client = crate::providers::proxy::watch_connections(
+            wreq::Client::builder().no_proxy().tcp_send_buffer_size(64_usize << 10),
+        )
+        .build()
+        .unwrap();
         let sent = crate::providers::proxy::send_routed(
             &|_| {
                 Ok(crate::providers::proxy::Route {
-                    client: clients.get(&crate::providers::proxy::Proxy::Direct),
+                    client: client.clone(),
                     order: None,
                 })
             },
@@ -4167,8 +4173,9 @@ mod tests {
             assert!(timings.get(stale).is_none(), "{stale}: {record}");
         }
 
-        // More than the client and the sockets hold, so the second upload cannot finish.
-        let body = bytes::Bytes::from(vec![b'x'; 6 << 20]);
+        // Larger than the HTTP write buffer, both bounded socket queues and
+        // the 64 KiB the second hop reads before closing.
+        let body = bytes::Bytes::from(vec![b'x'; 1 << 20]);
         let record = timed_exchange(&rt, &format!("{upstream}/temporary"), body, None).await;
         let timings = &record["timings"];
         assert_eq!(record["failed"], true, "{record}");
