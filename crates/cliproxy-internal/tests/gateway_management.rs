@@ -1001,6 +1001,50 @@ async fn a_save_keeps_unknown_settings() {
     server.abort();
 }
 
+#[tokio::test]
+async fn raw_config_download_serves_the_exact_disk_snapshot() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new("raw-config");
+    let (base, server) = fixture.server().await;
+    let url = format!("{base}/v8/management/config.yaml");
+    let client = wreq::Client::new();
+    let path = fixture.dir.join("config.yaml");
+    let fixtures: [(&str, &[u8]); 2] = [
+        ("true", b"# operator note\r\nport: 8317\r\n"),
+        ("1", b"# damaged file\nserver: [\xff\n"),
+    ];
+    for (raw, stored) in fixtures {
+        std::fs::write(&path, stored).unwrap();
+        let response = client
+            .get(format!("{url}?raw={raw}"))
+            .bearer_auth("fake-management-only")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let hash: String = Sha256::digest(stored)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(response.headers()["etag"].to_str().unwrap(), format!("\"{hash}\""));
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), stored);
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+    }
+    let projected = client
+        .get(&url)
+        .bearer_auth("fake-management-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(projected.status(), 500);
+    let unauthorized = client.get(format!("{url}?raw=true")).send().await.unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    server.abort();
+}
+
 /// Go v8.0.35 `TestConfigV8ETagIfMatch`: reads carry the file's SHA-256 as a strong
 /// ETag, and a write whose `If-Match` names another version fails with 412.
 #[tokio::test]
