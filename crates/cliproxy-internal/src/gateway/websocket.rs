@@ -896,7 +896,7 @@ async fn read_input(
             Some(Err(_)) | None => break gorilla_close(1006, "unexpected EOF"),
         };
         let frame = budgets.retain(frame);
-        match control.interrupt(&frame).await {
+        match control.interrupt(&frame, &budgets).await {
             Some(Ok(())) => continue,
             Some(Err(write)) => break write,
             None => {}
@@ -1008,33 +1008,49 @@ mod frame_budget_tests {
 }
 
 /// `responsesLocalInterrupt`: the reader hands an interrupt to the turn in flight when
-/// no upstream socket can take it, which ends an HTTP turn locally.
+/// no upstream socket can take it. Only the named response can end locally.
 #[derive(Default)]
 struct LocalInterrupt {
     state: std::sync::Mutex<LocalState>,
     ready: Notify,
 }
 
+/// Distinct response IDs held before a turn's `response.created`.
+const EARLY_INTERRUPTS: usize = 4;
+
 #[derive(Default)]
 struct LocalState {
-    /// A turn is forwarding.
-    forwarding: bool,
-    /// The first interrupt delivered to it.
+    phase: LocalPhase,
+    /// The response ID of the first matching interrupt.
     pending: Option<String>,
     /// The response the connection last sent a terminal event for.
     finished: String,
 }
 
+#[derive(Default)]
+enum LocalPhase {
+    #[default]
+    Idle,
+    Starting(Vec<Bytes>),
+    Live(String),
+    /// The terminal write is in progress or the stream is draining. A matching
+    /// interrupt may need acknowledgement after the write.
+    Ending(String),
+}
+
 /// Where [`LocalInterrupt::deliver`] put an interrupt.
-#[derive(PartialEq, Eq)]
 enum Local {
-    /// The turn in flight ends with it.
+    /// The turn took it, or held it until `response.created`.
     Delivered,
+    /// The interrupt names some other response.
+    Ignored,
     /// It names the response the connection already finished: there is nothing left to
     /// stop, so the reader acknowledges it at once.
     Finished,
     /// No turn takes it.
     Refused,
+    /// The turn cannot hold another early ID within its count or byte budget.
+    Full,
 }
 
 impl LocalInterrupt {
@@ -1044,8 +1060,33 @@ impl LocalInterrupt {
 
     /// The turn starts forwarding; the returned guard ends it.
     fn begin(&self) -> LocalTurn<'_> {
-        self.state().forwarding = true;
+        self.state().phase = LocalPhase::Starting(Vec::new());
         LocalTurn(self)
+    }
+
+    /// Bind the turn before the client can see its `response.created`.
+    fn created(&self, id: String) {
+        let mut state = self.state();
+        state.pending = match &state.phase {
+            LocalPhase::Starting(early) if early.iter().any(|queued| queued.as_ref() == id.as_bytes()) => {
+                Some(id.clone())
+            }
+            _ => None,
+        };
+        if state.finished == id {
+            state.finished.clear();
+        }
+        state.phase = LocalPhase::Live(id);
+    }
+
+    /// A terminal event has won. A pending interrupt for this ID may only be
+    /// acknowledged, and a failed response passes an empty ID to discard it.
+    fn ending(&self, id: &str) {
+        let mut state = self.state();
+        if state.pending.as_deref() != Some(id) {
+            state.pending = None;
+        }
+        state.phase = LocalPhase::Ending(id.to_owned());
     }
 
     /// The connection sent the terminal event of response `id`.
@@ -1053,29 +1094,43 @@ impl LocalInterrupt {
         id.clone_into(&mut self.state().finished);
     }
 
-    fn deliver(&self, payload: &str) -> Local {
-        let id = field(payload, "response_id");
+    fn deliver(&self, id: &str, budgets: &FrameBudgets) -> Local {
         let mut state = self.state();
         if !state.finished.is_empty() && state.finished == id {
             return Local::Finished;
         }
-        if !state.forwarding {
-            return Local::Refused;
+        match &mut state.phase {
+            LocalPhase::Idle => Local::Refused,
+            LocalPhase::Starting(early) if early.iter().any(|queued| queued.as_ref() == id.as_bytes()) => {
+                Local::Delivered
+            }
+            LocalPhase::Starting(early) if early.len() >= EARLY_INTERRUPTS || budgets.spent() => Local::Full,
+            LocalPhase::Starting(early) => {
+                // The reader drops the interrupt frame after handling it, but the
+                // decoded ID still counts as waiting input until creation or turn end.
+                early.push(budgets.retain(Bytes::copy_from_slice(id.as_bytes())));
+                Local::Delivered
+            }
+            LocalPhase::Live(active) | LocalPhase::Ending(active) if active == id => {
+                if state.pending.is_none() {
+                    state.pending = Some(id.to_owned());
+                    self.ready.notify_one();
+                }
+                Local::Delivered
+            }
+            LocalPhase::Live(_) | LocalPhase::Ending(_) => Local::Ignored,
         }
-        if state.pending.is_none() {
-            state.pending = Some(payload.to_owned());
-            self.ready.notify_one();
-        }
-        #[cfg(test)]
-        gate::reached("deliver", payload);
-        Local::Delivered
+    }
+
+    fn take_pending(&self) -> Option<String> {
+        self.state().pending.take()
     }
 
     async fn next(&self) -> String {
         loop {
             let ready = self.ready.notified();
-            if let Some(payload) = self.state().pending.take() {
-                return payload;
+            if let Some(id) = self.take_pending() {
+                return id;
             }
             ready.await;
         }
@@ -1111,7 +1166,7 @@ struct LocalTurn<'a>(&'a LocalInterrupt);
 impl Drop for LocalTurn<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state();
-        state.forwarding = false;
+        state.phase = LocalPhase::Idle;
         state.pending = None;
     }
 }
@@ -1140,7 +1195,7 @@ impl Control {
     /// written. The frame itself bypasses request normalization and the timeline's
     /// request parts, and goes upstream as received: Go's `json.Valid` accepts any
     /// bytes inside a string, so a binary frame need not be UTF-8.
-    async fn interrupt(&self, frame: &[u8]) -> Option<Result<(), String>> {
+    async fn interrupt(&self, frame: &[u8], budgets: &FrameBudgets) -> Option<Result<(), String>> {
         if !crate::protocol::json::std_valid(frame) {
             return None;
         }
@@ -1168,18 +1223,37 @@ impl Control {
                 }
                 "handled"
             }
-            Err(InterruptError::NoActive) => match self.local.deliver(&String::from_utf8_lossy(frame)) {
-                Local::Delivered => "local_http",
-                Local::Finished => {
-                    let ack = interrupt_accepted(&field(&String::from_utf8_lossy(frame), "response_id"));
-                    let sent = self.writer.lock().await.send(Message::Text(ack.into())).await;
-                    if let Err(error) = sent {
-                        return Some(Err(error.to_string()));
+            Err(InterruptError::NoActive) => {
+                // `forward` verified that the decoded ID is a non-blank string. An
+                // invalid UTF-8 ID cannot be the ID of a local text response.
+                let id = crate::protocol::json::get(frame, "response_id").bytes();
+                let Ok(id) = std::str::from_utf8(&id) else {
+                    self.diagnostic(frame, "ignored");
+                    return Some(Ok(()));
+                };
+                let delivery = self.local.deliver(id, budgets);
+                #[cfg(test)]
+                gate::reached("deliver", &String::from_utf8_lossy(frame));
+                match delivery {
+                    Local::Delivered => "local_http",
+                    Local::Ignored => "ignored",
+                    Local::Finished => {
+                        let ack = interrupt_accepted(id);
+                        let sent = self.writer.lock().await.send(Message::Text(ack.into())).await;
+                        if let Err(error) = sent {
+                            return Some(Err(error.to_string()));
+                        }
+                        "handled"
                     }
-                    "handled"
+                    Local::Refused => return Some(self.reject(frame, InterruptError::NoActive).await),
+                    Local::Full => {
+                        let error = InterruptError::Rejected(
+                            "response.interrupt waiting limit reached before response.created".into(),
+                        );
+                        return Some(self.reject(frame, error).await);
+                    }
                 }
-                Local::Refused => return Some(self.reject(frame, InterruptError::NoActive).await),
-            },
+            }
             // The key was revoked while the interrupt waited for the socket: nothing was
             // written (N1 #111 W2).
             Err(InterruptError::Refused(refusal)) => {
@@ -2166,12 +2240,12 @@ impl Connection {
                 // Dropping the stream cancels the upstream request. A turn that already
                 // gave its client a context-window `response.failed` has its terminal
                 // event; an interrupt cannot add a second one.
-                payload = self.local.next(), if !preserved_event => {
+                id = self.local.next(), if !preserved_event => {
                     if !completed {
-                        return interrupted(socket, &self.local, &payload, &turn).await;
+                        return interrupted(socket, &self.local, id, &turn).await;
                     }
                     // The terminal event already went out: only the acknowledgement is left.
-                    if !send_text(socket, interrupt_accepted(&field(&payload, "response_id"))).await {
+                    if !send_text(socket, interrupt_accepted(&id)).await {
                         return Forwarded::End;
                     }
                     continue;
@@ -2274,10 +2348,20 @@ impl Connection {
                 } else {
                     rawjson::get(&payload, "type").str().to_owned()
                 };
-                if kind == "response.created" {
+                let created = kind == "response.created";
+                if created {
                     duplex_established = duplex;
                     completed = false;
                     turn.reset();
+                    let id = native_id.clone().unwrap_or_else(|| {
+                        let id = crate::protocol::json::get(payload.as_bytes(), "response.id");
+                        if id.kind == crate::protocol::json::Kind::String {
+                            id.str().into_owned()
+                        } else {
+                            String::new()
+                        }
+                    });
+                    self.local.created(id);
                 }
                 turn.collect(&payload);
                 let completion = kind == "response.completed" || kind == "response.done";
@@ -2342,6 +2426,11 @@ impl Connection {
                 } else {
                     crate::protocol::codex_client::is_context_window_failure(payload.as_bytes())
                 };
+                if preserved_event || kind == "response.failed" {
+                    self.local.ending("");
+                } else if ends {
+                    self.local.ending(&completed_id);
+                }
                 // The executor follows such an event with its classified error at once
                 // (providers `Frame::Failed`): taken before the write, it reaches the
                 // scheduler even when the client interrupts or leaves during the write,
@@ -2373,8 +2462,16 @@ impl Connection {
                 if let Some(error) = committed {
                     return self.failed(socket, ctx, &error, true).await;
                 }
-                if completed {
+                if ends {
                     self.local.finish(&completed_id);
+                }
+                if created {
+                    // A matching interrupt can have arrived before `response.created`.
+                    // It wins before any further event in this same chunk.
+                    let interrupt = self.local.take_pending();
+                    if let Some(id) = interrupt {
+                        return interrupted(socket, &self.local, id, &turn).await;
+                    }
                 }
             }
         }
@@ -2410,8 +2507,8 @@ impl Connection {
 /// completes with that output, so the transcript records it. Current Codex also waits
 /// for `response.interrupt.accepted`, which the proxy sends first: it is the one that
 /// stops this turn (docs/DIFFERENCES-FROM-GO.md).
-async fn interrupted(socket: &mut Sink, local: &LocalInterrupt, payload: &str, turn: &Turn) -> Forwarded {
-    let id = field(payload, "response_id");
+async fn interrupted(socket: &mut Sink, local: &LocalInterrupt, id: String, turn: &Turn) -> Forwarded {
+    local.ending(&id);
     if !send_text(socket, interrupt_accepted(&id)).await {
         return Forwarded::End;
     }
