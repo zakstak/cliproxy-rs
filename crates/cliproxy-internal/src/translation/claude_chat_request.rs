@@ -152,6 +152,7 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
         });
         let mut emitted: HashSet<Vec<u8>> = HashSet::new();
         let mut acc = common::ClaudeMessages::default();
+        let mut conversation_started = false;
         messages.each(|_, message| {
             let role = message.get("role").bytes().into_owned();
             let content = message.get("content");
@@ -176,8 +177,12 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
                             *last = common::attach_cache_control(std::mem::take(last), &message);
                         }
                     }
+                    if ctx.system_turns && conversation_started && system.len() > start {
+                        acc.queue_system(system.split_off(start));
+                    }
                 }
                 b"user" | b"assistant" => {
+                    conversation_started = true;
                     let mut blocks: Vec<Vec<u8>> = vec![];
                     if preserve_thinking && role == b"assistant" {
                         let reasoning = message.get("reasoning_content");
@@ -217,6 +222,7 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
                     acc.append(&common::attach_message_cache_control(msg, &message));
                 }
                 b"tool" => {
+                    conversation_started = true;
                     let raw_id = message.get("tool_call_id").bytes().into_owned();
                     let id = common::sanitize_claude_tool_id(&raw_id);
                     if !raw_id.is_empty() && !emitted.insert(raw_id.clone()) {
@@ -236,7 +242,9 @@ fn convert(ctx: &RequestCtx<'_>, raw: &[u8], preserve_thinking: bool) -> Result<
             }
             true
         });
-        message_blocks = acc.messages();
+        let (messages, unplaced_system) = acc.finish();
+        message_blocks = messages;
+        system.extend(unplaced_system);
     }
     let instruction = common::claude_structured_output_instruction(&root.get("response_format"));
     if !instruction.is_empty() {

@@ -162,11 +162,10 @@ pub struct RequestCtx<'a> {
     /// `upstream.claude.tool-search` as pinned for this request (Go
     /// `WithClientToolSearch`): Codex client tool_search on the Responses -> Claude pair.
     pub tool_search: bool,
-    /// Responses -> Claude: text-only system and developer items after the conversation
-    /// starts stay in place as `role: system` turns instead of joining the top-level
-    /// `system`, and so do later `additional_tools` instead of joining `tools`, which
-    /// keeps the prompt-cache prefix of earlier turns. The Claude executor sets it only
-    /// where such a turn reaches Claude as sent.
+    /// Responses and Chat -> Claude: late system and developer instructions stay in
+    /// place as `role: system` turns. For Responses this also places later
+    /// `additional_tools` inline. The Claude executor sets this only when the wire
+    /// accepts those turns.
     pub system_turns: bool,
 }
 

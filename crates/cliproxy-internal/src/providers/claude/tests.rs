@@ -4071,12 +4071,27 @@ async fn proxy_written_thinking_gives_way_to_forced_tools_on_claude_clients() {
 /// One Responses request through the full Messages preparation, on `cfg`: whether it
 /// kept mid-session items in place, and the request sent.
 async fn prepare_responses(credential: &Credential, cfg: &Config, body: &Value) -> (bool, Prepared) {
+    let (system_turns, _, prepared) = prepare_translated(credential, cfg, body, Format::OpenAIResponse).await;
+    (system_turns, prepared)
+}
+
+async fn prepare_translated(
+    credential: &Credential,
+    cfg: &Config,
+    body: &Value,
+    format: Format,
+) -> (bool, Bytes, Prepared) {
     let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
     let body = body.to_string();
-    let case = serde_json::json!({"request_body": body, "request_headers": [], "path": "/v1/responses"});
+    let path = match format {
+        Format::OpenAI => "/v1/chat/completions",
+        Format::OpenAIResponse => "/v1/responses",
+        _ => panic!("unexpected translated format"),
+    };
+    let case = serde_json::json!({"request_body": body, "request_headers": [], "path": path});
     let mut req = request(&case);
-    req.source_format = Format::OpenAIResponse;
-    req.response_format = Format::OpenAIResponse;
+    req.source_format = format;
+    req.response_format = format;
     let model = rawjson::string(&body, "model");
     (req.model, req.requested_model) = (model.clone(), model);
     let ctx = Ctx::new(&executor, credential, &req, cfg);
@@ -4101,7 +4116,7 @@ async fn prepare_responses(credential: &Credential, cfg: &Config, body: &Value) 
     )
     .unwrap();
     let prepared = ctx.prepare_messages(&req, &translated, &original, false).await.unwrap();
-    (system_turns, prepared)
+    (system_turns, translated, prepared)
 }
 
 /// What the prompt cache keys on, without what moves between turns by design: cache
@@ -4173,6 +4188,67 @@ async fn mid_session_developer_item_keeps_the_cached_prefix() {
         ],
         "{sent}"
     );
+}
+
+#[tokio::test]
+async fn late_chat_instructions_keep_the_cached_prefix_on_supported_models() {
+    let credential = harness_credential();
+    let cfg = Config::parse("").unwrap();
+    let first = serde_json::json!({"model": "claude-opus-4-8", "messages": [
+        {"role": "system", "content": "leading"},
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "two"},
+        {"role": "user", "content": "three"},
+    ]});
+    let mut second = first.clone();
+    second["messages"].as_array_mut().unwrap().extend([
+        serde_json::json!({"role": "assistant", "content": "four"}),
+        serde_json::json!({"role": "developer", "content": "late"}),
+        serde_json::json!({"role": "user", "content": "five"}),
+    ]);
+    let (_, _, sent1) = prepare_translated(&credential, &cfg, &first, Format::OpenAI).await;
+    let (in_place, _, sent2) = prepare_translated(&credential, &cfg, &second, Format::OpenAI).await;
+    let (system1, messages1) = cached_prefix(&sent1.body);
+    let (system2, messages2) = cached_prefix(&sent2.body);
+    assert!(in_place);
+    assert_eq!(system1, system2);
+    assert_eq!(messages1, messages2[..messages1.len()]);
+    assert_eq!(
+        messages2[messages1.len()..],
+        [
+            serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": "four"}]}),
+            serde_json::json!({"role": "user", "content": [{"type": "text", "text": "five"}]}),
+            serde_json::json!({"role": "system", "content": [{"type": "text", "text": "late"}]}),
+        ]
+    );
+
+    for (model, followed_by_user) in [("claude-opus-4-8", false), ("claude-sonnet-4-6", true)] {
+        let mut fallback = second.clone();
+        fallback["model"] = model.into();
+        if !followed_by_user {
+            fallback["messages"].as_array_mut().unwrap().pop();
+        }
+        // Cloaking has its own placement for the top-level system blocks. Check
+        // the translator's fallback before that existing transformation.
+        let (_, translated, _) = prepare_translated(&credential, &cfg, &fallback, Format::OpenAI).await;
+        let translated: Value = serde_json::from_slice(&translated).unwrap();
+        assert!(
+            translated["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["text"] == "late"),
+            "{model}: {translated}"
+        );
+        assert!(
+            translated["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "system"),
+            "{model}: {translated}"
+        );
+    }
 }
 
 /// #183: a mid-session item keeps the top-level path wherever the cloaked wire would not
