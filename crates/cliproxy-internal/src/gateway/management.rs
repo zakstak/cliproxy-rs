@@ -732,6 +732,15 @@ pub(crate) async fn config(
 ) -> Response {
     // gin's *path parameter is the decoded path.
     let path = percent_decode(uri.path());
+    if method == Method::GET && path == "/v8/management/config.yaml" {
+        let query = auth_files::Query::parse(uri.query().map(str::to_owned));
+        let raw = query.first("raw").trim();
+        if raw == "1" || raw.eq_ignore_ascii_case("true") {
+            return tokio::task::spawn_blocking(move || raw_config_yaml(&state))
+                .await
+                .unwrap_or_else(|_| error(500, "internal_error"));
+        }
+    }
     let if_match: Vec<_> = headers
         .get_all(header::IF_MATCH)
         .iter()
@@ -840,6 +849,29 @@ pub(crate) fn config_sync(
 ) -> Response {
     let _guard = state.disk.lock().unwrap_or_else(PoisonError::into_inner);
     config_sync_locked(state, path, method, if_match, body, false)
+}
+
+/// Read the stored bytes and their ETag from the same snapshot, without parsing YAML.
+fn raw_config_yaml(state: &Management) -> Response {
+    let _guard = state.disk.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(raw) = std::fs::read(&state.path) else {
+        return error(500, "read_failed");
+    };
+    let media = if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
+        "application/yaml; charset=utf-16"
+    } else {
+        "application/yaml; charset=utf-8"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(media)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::ETAG, config_etag(&raw)),
+        ],
+        raw,
+    )
+        .into_response()
 }
 
 /// The stored config as Go's `ConfigV8` prepares it before reading a body: the file
