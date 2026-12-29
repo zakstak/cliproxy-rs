@@ -1,14 +1,14 @@
 //! One config subscriber lifetime (Go `RunConfigSubscriberLifetime`): GET the
-//! authoritative config, SUBSCRIBE with the membership arguments, check the ACK, rebuild
-//! the command pool and probe it, then receive config and cluster updates until the
-//! heartbeat is lost. Reconnection belongs to the caller, which starts each retry on a
-//! fresh [`Client::new_lifetime`].
+//! authoritative config, SUBSCRIBE with the membership arguments and monitor the
+//! acknowledged subscription while probing the rebuilt command pool. Reconnection
+//! belongs to the caller, which starts each retry on a fresh [`Client::new_lifetime`].
 
 use crate::text::GoStr;
+use std::future::Future;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::home::client::{CHANNEL_CLUSTER, CHANNEL_CONFIG, Client, Recovery};
+use crate::home::client::{CHANNEL_CLUSTER, CHANNEL_CONFIG, Client};
 use crate::home::error::{Error, Result};
 use crate::home::resp::{Conn, Value};
 
@@ -194,29 +194,22 @@ impl Client {
         }
 
         self.promote_subscription();
-        let probe = tokio::select! {
-            _ = shutdown.cancelled() => return self.end_lifetime(Error::Cancelled),
-            probe = self.ping() => probe,
-        };
-        if let Err(error) = probe {
-            if live() {
-                self.mark_reconnect_failure("command probe");
-            }
-            return self.end_lifetime(error);
-        }
-        self.set_recovery(Recovery::Stable);
-        self.reset_reconnect_failures();
-        self.set_heartbeat(true);
-        on_ready();
-        self.follow_subscription(&mut conn, pool.closed(), shutdown, &mut on_config)
-            .await
+        self.follow_subscription(
+            &mut conn,
+            pool.closed(),
+            shutdown,
+            &mut on_config,
+            self.ping(),
+            on_ready,
+        )
+        .await
     }
 
     /// Applies config and cluster updates until the heartbeat is lost, the subscription
     /// fails or `shutdown` fires, then ends the lifetime.
     ///
-    /// Liveness has an absolute deadline: the last pong (before the first one, the moment
-    /// the lifetime became ready) plus the heartbeat timeout currently configured. Only a
+    /// Liveness has an absolute deadline: the last pong (before the first one, the
+    /// subscription ACK) plus the heartbeat timeout currently configured. Only a
     /// pong moves it. Config, cluster and subscription events do not, so steady pub/sub
     /// traffic cannot hide a Home that stopped sending pongs (Go v8.0.67 `c9dad847`).
     async fn follow_subscription(
@@ -225,15 +218,41 @@ impl Client {
         closed: &CancellationToken,
         shutdown: &CancellationToken,
         on_config: &mut impl FnMut(&[u8]) -> std::result::Result<(), String>,
+        probe: impl Future<Output = Result<()>>,
+        on_ready: impl FnOnce(),
     ) -> Result<()> {
+        tokio::pin!(probe);
+        let mut on_ready = Some(on_ready);
         let mut last_pong = Instant::now();
         loop {
             // Read every turn: a config update that changes the heartbeat timeout moves
             // the current deadline without renewing it.
             let (_, heartbeat_timeout) = self.subscription_parameters();
-            let event = tokio::select! {
-                _ = shutdown.cancelled() => return self.end_lifetime(Error::Cancelled),
-                event = self.receive(conn, closed, last_pong + heartbeat_timeout) => event,
+            let deadline = last_pong + heartbeat_timeout;
+            let receive = self.receive(conn, closed, deadline);
+            tokio::pin!(receive);
+            let event = loop {
+                // Completing the probe must leave any partly decoded RESP frame intact.
+                tokio::select! {
+                    _ = shutdown.cancelled() => return self.end_lifetime(Error::Cancelled),
+                    event = &mut receive => break event,
+                    result = &mut probe, if on_ready.is_some() => {
+                        if shutdown.is_cancelled() {
+                            return self.end_lifetime(Error::Cancelled);
+                        }
+                        if Instant::now() >= deadline {
+                            break Err(Error::Timeout);
+                        }
+                        if let Err(error) = result {
+                            self.mark_reconnect_failure("command probe");
+                            return self.end_lifetime(error);
+                        }
+                        if let Err(error) = self.activate_subscription(closed) {
+                            break Err(error);
+                        }
+                        (on_ready.take().expect("pending command probe"))();
+                    }
+                }
             };
             let event = match event {
                 Ok(event) => event,
@@ -273,7 +292,9 @@ impl Client {
                 }
                 Event::Pong => {
                     last_pong = Instant::now();
-                    self.reset_reconnect_failures();
+                    if self.heartbeat_ok() {
+                        self.reset_reconnect_failures();
+                    }
                 }
                 Event::Subscription { .. } => {}
             }
@@ -288,8 +309,10 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncWriteExt, DuplexStream};
+    use tokio::sync::oneshot;
 
     use super::*;
+    use crate::home::client::Recovery;
     use crate::home::config::{CredentialConcurrency, HomeConfig};
     use crate::home::{fake, resp};
 
@@ -402,7 +425,14 @@ mod tests {
                     Ok(())
                 };
                 let result = client
-                    .follow_subscription(&mut conn, &closed, &shutdown, &mut apply)
+                    .follow_subscription(
+                        &mut conn,
+                        &closed,
+                        &shutdown,
+                        &mut apply,
+                        std::future::pending(),
+                        || unreachable!("the subscription is already ready"),
+                    )
                     .await;
                 (result, Instant::now())
             }
@@ -429,6 +459,62 @@ mod tests {
             fake::message("cluster", br#"{"ok":true,"nodes":[]}"#),
             resp::encode(&["subscribe", "config"]),
         ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pongs_renew_membership_during_probe_without_publishing_readiness() {
+        let client = lifetime(3);
+        client.set_managed_lifetime(true);
+        client.mark_takeover_eligible();
+        client.mark_reconnect_failure("test");
+        let (local, mut home) = tokio::io::duplex(1024);
+        let (probe_reply, probe) = oneshot::channel();
+        let (on_ready, mut ready) = oneshot::channel();
+        let (on_config, config) = oneshot::channel();
+        let start = Instant::now();
+        let run = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let mut conn = Conn::new(Box::new(local));
+                let mut on_config = Some(on_config);
+                client
+                    .follow_subscription(
+                        &mut conn,
+                        &CancellationToken::new(),
+                        &CancellationToken::new(),
+                        &mut |raw| {
+                            on_config.take().unwrap().send(raw.to_vec()).unwrap();
+                            Ok(())
+                        },
+                        async { probe.await.unwrap() },
+                        || on_ready.send(()).unwrap(),
+                    )
+                    .await
+            }
+        });
+
+        tokio::time::sleep_until(start + Duration::from_secs(2)).await;
+        home.write_all(&fake::pong()).await.unwrap();
+        settle().await;
+        tokio::time::sleep_until(start + Duration::from_secs(4)).await;
+        assert!(!run.is_finished(), "the pong extended the deadline past 3s");
+        assert!(!client.heartbeat_ok(), "the command probe is still pending");
+        assert_eq!(client.reconnect_failures(), 1);
+        assert!(matches!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+        let frame = fake::message("config", b"port: 2\n");
+        home.write_all(&frame[..8]).await.unwrap();
+        settle().await;
+        probe_reply.send(Ok(())).unwrap();
+        ready.await.unwrap();
+        assert!(client.heartbeat_ok());
+        assert_eq!(client.recovery(), Recovery::Stable);
+        assert_eq!(client.reconnect_failures(), 0);
+        home.write_all(&frame[8..]).await.unwrap();
+        assert_eq!(config.await.unwrap(), b"port: 2");
+        let error = run.await.unwrap().unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+        assert_eq!(Instant::now() - start, Duration::from_secs(5));
     }
 
     /// Config, cluster and subscription events every second do not renew a 3s heartbeat.
