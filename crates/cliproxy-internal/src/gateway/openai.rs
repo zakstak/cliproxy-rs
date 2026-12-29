@@ -923,21 +923,23 @@ impl ResponsesSse {
             }
             return Some(self.error_payload(&payload));
         }
-        let event_type = if terminal(&event) || kind.is_empty() {
-            event.clone()
+        let terminal_name = terminal(&event);
+        let mismatched_terminal = terminal_name && !kind.is_empty() && !terminal(&kind);
+        let event_type = if (terminal_name && !mismatched_terminal) || kind.is_empty() {
+            event.as_str()
         } else {
-            kind.clone()
+            kind.as_str()
         };
         if !event_type.is_empty() {
-            self.last_event = event_type.clone();
+            event_type.clone_into(&mut self.last_event);
         }
-        if error_event(&event_type) {
+        if error_event(event_type) {
             return Some(self.error_payload(&payload));
         }
-        if terminal(&event_type) {
-            self.terminal_event = event_type.clone();
+        if terminal(event_type) {
+            event_type.clone_into(&mut self.terminal_event);
         }
-        match event_type.as_str() {
+        match event_type {
             "response.output_item.done" => {
                 let item = json::get(&payload, "item");
                 if item.is_object() && !item.get("type").str().is_empty() {
@@ -970,6 +972,9 @@ impl ResponsesSse {
                 }
             }
             _ => {}
+        }
+        if mismatched_terminal {
+            return Some(frame_with_event(&frame, event_type));
         }
         Some(frame)
     }
@@ -1025,6 +1030,23 @@ fn frame_with_data(frame: &[u8], payload: &[u8]) -> Bytes {
         out.push(b'\n');
     }
     out.push(b'\n');
+    Bytes::from(out)
+}
+
+/// Replace the event name while preserving the data and other SSE fields.
+fn frame_with_event(frame: &[u8], name: &str) -> Bytes {
+    let mut out = Vec::with_capacity(frame.len() + name.len());
+    if !name.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'\n');
+    }
+    for line in frame.split_inclusive(|&byte| byte == b'\n') {
+        let field = line.trim_ascii();
+        if field != b"event" && !field.starts_with(b"event:") {
+            out.extend_from_slice(line);
+        }
+    }
     Bytes::from(out)
 }
 
@@ -1394,6 +1416,48 @@ mod tests {
         assert_eq!(
             String::from_utf8(done[0].to_vec()).unwrap(),
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\\u003c1\",\"usage\":{\"x\":1.50},\"output\":[{\"type\":\"reasoning\"},{\"type\": \"message\", \"id\":\"m\\u00e9\"}]},\"sequence_number\":7}\n\n"
+        );
+    }
+
+    #[test]
+    fn responses_framer_uses_the_payload_type_over_a_terminal_event_name() {
+        const DELTA: &str = r#"{"type":"response.output_text.delta","delta":"hello"}"#;
+        const DONE: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        for event in [
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+            "response.done",
+            "response.error",
+            "error",
+        ] {
+            let mut framer = ResponsesSse::new(false);
+            let delta = format!("event: {event}\r\nid: 10\r\ndata: {DELTA}\r\n\r\n");
+            assert_eq!(
+                framer.chunk(Bytes::from(delta)),
+                [Bytes::from(format!(
+                    "event: response.output_text.delta\nid: 10\r\ndata: {DELTA}\r\n\r\n"
+                ))],
+                "{event}"
+            );
+            assert_eq!(
+                framer.chunk(Bytes::from_static(DONE)),
+                [Bytes::from_static(DONE)],
+                "{event}"
+            );
+            assert_eq!(framer.end(), [Bytes::from_static(b"\n")], "{event}");
+        }
+
+        let mut framer = ResponsesSse::new(false);
+        let payload = r#"{"type":"response.output_text.delta\nevent: error"}"#;
+        framer.chunk(Bytes::from(format!("event: response.done\ndata: {DELTA}\n\n")));
+        let end = framer.end();
+        assert!(String::from_utf8_lossy(&end[0]).contains("upstream stream closed before a terminal event"));
+
+        let mut framer = ResponsesSse::new(false);
+        assert_eq!(
+            framer.chunk(Bytes::from(format!("event: response.done\ndata: {payload}\n\n"))),
+            [Bytes::from(format!("data: {payload}\n\n"))]
         );
     }
 
