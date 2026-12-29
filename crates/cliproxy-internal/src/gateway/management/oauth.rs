@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::execution::ExecError;
 use crate::providers::proxy::Proxy;
-use axum::extract::{RawQuery, State};
+use axum::extract::{OriginalUri, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::FutureExt;
@@ -40,6 +40,7 @@ struct Session {
     provider: String,
     status: String,
     completed: bool,
+    claude_save: Option<ClaudeSave>,
     expires: Instant,
     callback: Option<Callback>,
     /// A v8 Sign in with ChatGPT binding (Go `oauthSession.SIWC`).
@@ -86,6 +87,7 @@ impl Sessions {
                 provider,
                 status: String::new(),
                 completed: false,
+                claude_save: None,
                 expires: Instant::now() + SESSION_TTL,
                 callback: None,
                 siwc: None,
@@ -115,7 +117,12 @@ impl Sessions {
     }
 
     pub(super) fn complete(&self, state: &str) {
+        self.complete_login(state, None);
+    }
+
+    fn complete_login(&self, state: &str, claude_save: Option<ClaudeSave>) {
         if let Some(s) = self.lock().get_mut(state.trim()).filter(|s| !s.completed) {
+            s.claude_save = claude_save;
             s.status.clear();
             s.callback = None;
             s.siwc_committing = false;
@@ -201,6 +208,7 @@ impl Sessions {
                 provider: "codex".into(),
                 status: String::new(),
                 completed: false,
+                claude_save: None,
                 expires: Instant::now() + ttl,
                 callback: None,
                 siwc: Some(flow),
@@ -565,9 +573,49 @@ pub(crate) async fn import(
     }
 }
 
+/// The saved Claude file and whether this login's bytes reached the runtime.
+#[derive(Clone)]
+struct ClaudeSave {
+    auth_id: String,
+    sha256: Option<[u8; 32]>,
+    adopted: bool,
+}
+
+impl ClaudeSave {
+    fn from_file(auth_dir: &Path, path: &Path) -> Option<Self> {
+        use crate::config::credentials::{AuthFile, read_auth_file};
+        use sha2::{Digest, Sha256};
+
+        let auth_id = path.strip_prefix(auth_dir).ok()?.to_string_lossy().into_owned();
+        let sha256 = match read_auth_file(path) {
+            AuthFile::Bytes(bytes) => Some(Sha256::digest(&bytes).into()),
+            _ => None,
+        };
+        Some(Self {
+            auth_id,
+            sha256,
+            adopted: false,
+        })
+    }
+
+    fn observe_adoption(&mut self, store: &crate::runtime::CredentialStore) {
+        if self.adopted {
+            return;
+        }
+        let Some(sha256) = self.sha256 else { return };
+        let Some(credential) = store.get(&self.auth_id) else {
+            return;
+        };
+        self.adopted = credential.provider.eq_ignore_ascii_case("claude")
+            && store
+                .provenance(&self.auth_id)
+                .is_some_and(|file| file.revision == credential.revision && file.sha256 == sha256);
+    }
+}
+
 /// How a login ended, for the session (Go's `SetOAuthSessionError` texts).
 enum Outcome {
-    Saved,
+    Saved(Option<ClaudeSave>),
     /// The session stopped being pending: nothing is saved or reported.
     Cancelled,
     Failed(String),
@@ -585,19 +633,24 @@ async fn save_if_pending<T: Send + 'static>(
 ) -> Outcome {
     let auth_dir = state.rt.config().auth_dir.clone();
     let (worker, sid, owner) = (state.clone(), sid.to_owned(), provider.to_owned());
-    let saved = tokio::task::spawn_blocking(move || {
+    let saved = tokio::task::spawn_blocking(move || -> Result<Outcome, String> {
         let _guard = worker.disk.lock().unwrap_or_else(PoisonError::into_inner);
         // The session is checked right before the write.
         if !worker.oauth.is_pending(&sid, &owner) {
-            return Ok(None);
+            return Ok(Outcome::Cancelled);
         }
         assert!(!worker.login_panic, "injected login panic");
-        write(auth_dir, value).map(Some)
+        let path = write(auth_dir.clone(), value)?;
+        let claude_save = if owner == "anthropic" {
+            ClaudeSave::from_file(&auth_dir, &path)
+        } else {
+            None
+        };
+        Ok(Outcome::Saved(claude_save))
     })
     .await;
     match saved {
-        Ok(Ok(Some(_))) => Outcome::Saved,
-        Ok(Ok(None)) => Outcome::Cancelled,
+        Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => {
             tracing::error!("failed to save {provider} token: {e}");
             let refused = [
@@ -626,20 +679,26 @@ fn resume_panic(e: tokio::task::JoinError) {
 
 async fn settle(state: &Arc<Management>, sid: &str, outcome: Outcome) {
     match outcome {
-        Outcome::Saved => {
+        Outcome::Saved(mut claude_save) => {
             // `disk` can be held by a save that waits on the store's async I/O, so it is
             // never taken on a runtime worker.
             let worker = state.clone();
             let published = tokio::task::spawn_blocking(move || {
                 let _guard = worker.disk.lock().unwrap_or_else(PoisonError::into_inner);
                 worker.publish((*worker.rt.config()).clone(), None);
+                if let Some(saved) = &mut claude_save {
+                    saved.observe_adoption(worker.rt.store());
+                }
+                claude_save
             })
             .await;
-            if let Err(e) = published {
-                resume_panic(e);
-                return fail_session(state, sid, "Failed to save authentication tokens");
+            match published {
+                Ok(claude_save) => state.oauth.complete_login(sid, claude_save),
+                Err(e) => {
+                    resume_panic(e);
+                    return fail_session(state, sid, "Failed to save authentication tokens");
+                }
             }
-            state.oauth.complete(sid);
         }
         Outcome::Cancelled => {}
         Outcome::Failed(message) => return fail_session(state, sid, &message),
@@ -763,8 +822,15 @@ async fn start_claude(state: Arc<Management>, webui: bool, target: Option<Target
                     .await;
                     let old = legacy.lock().unwrap_or_else(PoisonError::into_inner).take();
                     match (saved, old) {
-                        (Outcome::Saved, Some(old)) => {
-                            remove_legacy(&worker, old, "Claude", "Failed to save authentication tokens").await
+                        (Outcome::Saved(claude_save), Some(old)) => {
+                            remove_legacy(
+                                &worker,
+                                old,
+                                "Claude",
+                                "Failed to save authentication tokens",
+                                claude_save,
+                            )
+                            .await
                         }
                         (saved, _) => saved,
                     }
@@ -799,6 +865,7 @@ async fn remove_legacy(
     (legacy, checked): (PathBuf, Option<Vec<u8>>),
     provider: &str,
     failure: &str,
+    claude_save: Option<ClaudeSave>,
 ) -> Outcome {
     let worker = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
@@ -815,10 +882,10 @@ async fn remove_legacy(
     })
     .await;
     match removed {
-        Ok(Ok(true)) => Outcome::Saved,
+        Ok(Ok(true)) => Outcome::Saved(claude_save),
         Ok(Ok(false)) => {
             tracing::warn!("legacy {provider} credential changed after the login merged it; kept");
-            Outcome::Saved
+            Outcome::Saved(claude_save)
         }
         Ok(Err(e)) => {
             tracing::error!("canonical {provider} credential saved but legacy credential cleanup failed: {e}");
@@ -1106,8 +1173,8 @@ async fn start_xai(state: Arc<Management>, target: Option<Target>, proxy: Proxy)
                 let old = legacy.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let refusal = refusal.lock().unwrap_or_else(PoisonError::into_inner).take();
                 match (saved, old, refusal) {
-                    (Outcome::Saved, Some(old), _) => {
-                        remove_legacy(&worker, old, "xAI", "Failed to save token to file").await
+                    (Outcome::Saved(claude_save), Some(old), _) => {
+                        remove_legacy(&worker, old, "xAI", "Failed to save token to file", claude_save).await
                     }
                     (Outcome::Failed(_), _, Some(reason)) => {
                         Outcome::Failed(format!("Failed to save token to file: {reason}"))
@@ -1250,7 +1317,11 @@ fn stop_forwarder(state: &Management, port: u16, id: u64) {
 }
 
 /// Go `GetAuthStatus`.
-pub(crate) async fn status(State(state): State<Arc<Management>>, RawQuery(raw): RawQuery) -> Response {
+pub(crate) async fn status(
+    State(state): State<Arc<Management>>,
+    OriginalUri(uri): OriginalUri,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let q = Query::parse(raw);
     let sid = q.first("state").trim().to_owned();
     if sid.is_empty() {
@@ -1259,10 +1330,37 @@ pub(crate) async fn status(State(state): State<Arc<Management>>, RawQuery(raw): 
     if !valid_state(&sid) {
         return status_error(StatusCode::BAD_REQUEST, "invalid state");
     }
-    match state.oauth.details(&sid) {
+    let session = state
+        .oauth
+        .lock()
+        .get(&sid)
+        .map(|s| (s.status.clone(), s.completed, s.claude_save.clone()));
+    match session {
         None => status_error(StatusCode::OK, "unknown or expired state"),
-        Some((_, _, true)) => reply(StatusCode::OK, [("status", "ok".into())]),
-        Some((_, status, _)) if !status.is_empty() => status_error(StatusCode::OK, &status),
+        Some((_, true, Some(mut saved))) if uri.path() == "/v8/management/oauth/status" => {
+            let previously_adopted = saved.adopted;
+            saved.observe_adoption(state.rt.store());
+            if saved.adopted
+                && !previously_adopted
+                && let Some(session) = state.oauth.lock().get_mut(&sid)
+                && let Some(completion) = &mut session.claude_save
+                && completion.auth_id == saved.auth_id
+                && completion.sha256 == saved.sha256
+            {
+                completion.adopted = true;
+            }
+            reply(
+                StatusCode::OK,
+                [
+                    ("status", "ok".into()),
+                    ("auth_id", saved.auth_id.into()),
+                    ("saved", true.into()),
+                    ("adopted", saved.adopted.into()),
+                ],
+            )
+        }
+        Some((_, true, _)) => reply(StatusCode::OK, [("status", "ok".into())]),
+        Some((status, _, _)) if !status.is_empty() => status_error(StatusCode::OK, &status),
         Some(_) => reply(StatusCode::OK, [("status", "wait".into())]),
     }
 }
@@ -1469,13 +1567,13 @@ mod tests {
         ));
         let state = Management::new(rt, config);
         let legacy = dir.join("claude-a@example.invalid.json");
-        let saved = |outcome: Outcome| matches!(outcome, Outcome::Saved);
+        let saved = |outcome: Outcome| matches!(outcome, Outcome::Saved(_));
 
         std::fs::write(&legacy, r#"{"type":"claude","email":"a@example.invalid"}"#).unwrap();
         let checked = checked_legacy(Some(legacy.clone())).unwrap();
         let uploaded = r#"{"type":"claude","email":"a@example.invalid","note":"uploaded"}"#;
         std::fs::write(&legacy, uploaded).unwrap();
-        assert!(saved(remove_legacy(&state, checked, "Claude", "failed").await));
+        assert!(saved(remove_legacy(&state, checked, "Claude", "failed", None).await));
         assert_eq!(
             std::fs::read_to_string(&legacy).unwrap(),
             uploaded,
@@ -1483,20 +1581,51 @@ mod tests {
         );
 
         let checked = checked_legacy(Some(legacy.clone())).unwrap();
-        assert!(saved(remove_legacy(&state, checked.clone(), "Claude", "failed").await));
+        assert!(saved(
+            remove_legacy(&state, checked.clone(), "Claude", "failed", None).await
+        ));
         assert!(!legacy.exists(), "the file the save merged is removed");
         assert!(
-            saved(remove_legacy(&state, checked, "Claude", "failed").await),
+            saved(remove_legacy(&state, checked, "Claude", "failed", None).await),
             "a file already gone"
         );
         // Without a snapshot (the read after the save failed), nothing is deleted, not
         // even a file whose bytes would match an empty snapshot.
         std::fs::write(&legacy, b"").unwrap();
         assert!(saved(
-            remove_legacy(&state, (legacy.clone(), None), "Claude", "failed").await
+            remove_legacy(&state, (legacy.clone(), None), "Claude", "failed", None).await
         ));
         assert!(legacy.exists(), "an unverified file is kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_save_observes_only_the_saved_version_in_the_runtime() {
+        use crate::credential::Credential;
+        use crate::runtime::CredentialStore;
+        use std::collections::BTreeMap;
+
+        let directory = Path::new("mock-auths");
+        let file = directory.join("claude-fake.json");
+        let metadata = serde_json::Map::from_iter([("type".into(), "claude".into())]);
+        let credential = Credential::from_file(directory, &file, metadata).unwrap();
+        let mut saved = ClaudeSave {
+            auth_id: credential.id.clone(),
+            sha256: Some([2; 32]),
+            adopted: false,
+        };
+        let store = CredentialStore::new(vec![credential]);
+        store.note_loaded(&BTreeMap::from([(file.clone(), [1; 32])]));
+        saved.observe_adoption(&store);
+        assert!(!saved.adopted, "an older credential under the same ID is still loaded");
+
+        store.note_loaded(&BTreeMap::from([(file.clone(), [2; 32])]));
+        saved.observe_adoption(&store);
+        assert!(saved.adopted);
+
+        store.note_loaded(&BTreeMap::from([(file, [3; 32])]));
+        saved.observe_adoption(&store);
+        assert!(saved.adopted, "a later update does not undo the recorded adoption");
     }
 
     /// #90: a targeted save needs the target to still be the provider's credential and

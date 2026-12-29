@@ -23,7 +23,7 @@
     | { kind: "starting" }
     | { kind: "waiting"; session: Session }
     | { kind: "verifying" }
-    | { kind: "done"; account: Data | null }
+    | { kind: "done"; account: Data | null; pendingAdoption?: boolean }
     | { kind: "failed"; why: string };
 
   let dialog = $state<HTMLDialogElement>();
@@ -72,6 +72,9 @@
     return t ? `${t[0].toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? "" : "."}` : "";
   };
   /** One line per step for screen readers; the step's own content is not a live region. */
+  const doneLabel = $derived(
+    step.kind === "done" && step.pendingAdoption ? `${P} sign-in saved` : target ? "Signed in again" : `${P} account connected`,
+  );
   const announce = $derived(
     step.kind === "starting"
       ? `Asking the server for a ${P} sign-in address.`
@@ -80,9 +83,7 @@
         : step.kind === "verifying"
           ? "Approved. Reading the account's limits."
           : step.kind === "done"
-            ? target
-              ? "Signed in again."
-              : `${P} account connected.`
+            ? `${doneLabel}.`
             : step.kind === "failed"
               ? `${target ? "Not signed in" : "No account was added"}. ${sentence(step.why)}`
               : "",
@@ -124,18 +125,27 @@
       pollingError = r.status === "unreachable" ? String(r.error) : "";
       if (r.status === "wait" || r.status === "unreachable") return;
       if (r.status !== "ok") return void (step = { kind: "failed", why: String(r.error || "The sign-in did not finish.") });
-      finish();
+      finish(r);
     }, 2000);
     return () => clearInterval(timer);
   });
   /** After the server confirms: find the account and read its limits once. */
-  async function finish() {
+  async function finish(result: Data) {
+    const authId = typeof result.auth_id === "string" ? result.auth_id : "";
+    if (result.saved === true && result.adopted === false) {
+      step = { kind: "done", account: null, pendingAdoption: true };
+      return;
+    }
     step = { kind: "verifying" };
     await app.accounts.load(true);
     if (!alive) return;
     const list = app.accounts.data || [];
     const fresh = list.filter((a) => !before.has(a.name) && provider(a) === p);
-    const account = target ? list.find((a) => a.name === target.name && a.auth_index === target.auth_index) : fresh.length === 1 ? fresh[0] : undefined;
+    const account = authId
+      ? list.find((a) => a.id === authId && provider(a) === p)
+      : target
+        ? list.find((a) => a.name === target.name && a.auth_index === target.auth_index)
+        : fresh.length === 1 ? fresh[0] : undefined;
     if (account && canCheck(account) && !wait(account)) await check(account);
     if (alive) step = { kind: "done", account: account ?? null };
   }
@@ -145,7 +155,7 @@
       const r = await api(`/oauth/session?state=${encodeURIComponent(step.session.state)}`, "DELETE");
       if (r.cancelled === false) {
         const ended = await api(`/oauth/status?state=${encodeURIComponent(step.session.state)}`);
-        if (ended.status === "ok") await finish();
+        if (ended.status === "ok") await finish(ended);
         else if (ended.status !== "wait") step = { kind: "failed", why: String(ended.error || "The sign-in ended without adding an account.") };
         return false;
       }
@@ -282,8 +292,12 @@
       <p class="row" data-step-lead tabindex="-1"><span class="dot ok"></span>Approved on {owner}'s page, and the token is saved.</p>
       <p class="row"><span class="dot live pulse"></span>Reading the account's limits. This is a usage read, not a model request.</p>
     {:else if step.kind === "done"}
-      <p class="row" data-step-lead tabindex="-1"><span class="dot ok"></span><strong>{target ? "Signed in again" : `${P} account connected`}{step.account ? `: ${credName(step.account)}` : ""}</strong></p>
-      {#if target}<p class="small muted">The account's file holds the new sign-in. Its settings are unchanged.</p>{/if}
+      <p class="row" data-step-lead tabindex="-1"><span class={step.pendingAdoption ? "dot warn" : "dot ok"}></span><strong>{doneLabel}{step.account ? `: ${credName(step.account)}` : ""}</strong></p>
+      {#if step.pendingAdoption}
+        <p class="small muted">The proxy has the saved credential on disk and has yet to load it.</p>
+      {:else if target}
+        <p class="small muted">The account's file holds the new sign-in. Its settings are unchanged.</p>
+      {/if}
       {#if reading && "windows" in reading}
         <div class="stack" style="gap:8px">
           {#each reading.windows as w}<Meter name={w.label} used={w.used} note={Date.parse(w.reset) > app.now ? `resets in ${span(Date.parse(w.reset) - app.now)}` : ""} why={w.detail} />{/each}
