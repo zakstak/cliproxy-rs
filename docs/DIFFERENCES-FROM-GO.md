@@ -604,6 +604,11 @@ How a streamed request settles: its usage record and the status that record carr
 whether the scheduler counts a success, a failure or a cancellation
 ([#262](https://github.com/zakstak/cliproxy-rs/issues/262)). Each request settles once.
 
+- On Responses HTTP streams that use the proxy's SSE framer, a nonterminal JSON event
+  with a terminal SSE name keeps its JSON type. The proxy corrects the event name so a
+  client still receives the eventual completion. Go v8.0.35 treats the SSE name as
+  authoritative in this case. Go v8.1.40 also uses the JSON type. See
+  [#332](https://github.com/zakstak/cliproxy-rs/issues/332).
 - A Claude stream completes only on `message_stop`, as in Go. An `error` event, such as
   Anthropic's mid-stream `overloaded_error`, reaches the client as before; the proxy then
   stops reading and the request is a 502 failure that carries the event. A body that ends
