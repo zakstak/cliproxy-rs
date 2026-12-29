@@ -3227,6 +3227,10 @@ async fn fake_logins() -> (
     Arc<std::sync::Mutex<Vec<(String, String)>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, Uri},
+    };
     use base64::Engine;
     let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
     let record = seen.clone();
@@ -3242,7 +3246,7 @@ async fn fake_logins() -> (
         b64(&json!({"alg": "none"})),
         b64(&json!({"email": "x@example.invalid", "sub": "xai-user-1"}))
     );
-    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
         let record = record.clone();
         let id_token = id_token.clone();
         let xai_id_token = xai_id_token.clone();
@@ -3251,13 +3255,25 @@ async fn fake_logins() -> (
                 .lock()
                 .unwrap()
                 .push((uri.path().to_owned(), String::from_utf8_lossy(&body).into_owned()));
+            let other_claude = if uri.path() == "/v1/oauth/token" {
+                serde_json::from_slice::<Value>(&body).is_ok_and(|grant| grant["code"] == "other-code")
+            } else {
+                headers
+                    .get("authorization")
+                    .is_some_and(|token| token == "Bearer sk-ant-oat-other")
+            };
+            let (claude_at, claude_id, claude_email) = if other_claude {
+                ("sk-ant-oat-other", "acct-2", "b@example.invalid")
+            } else {
+                ("sk-ant-oat-fake", "acct-1", "a@example.invalid")
+            };
             let v = match uri.path() {
                 "/oauth/token" => json!({"id_token": id_token, "access_token": "fake-codex-at",
                     "refresh_token": "fake-codex-rt", "expires_in": 3600}),
-                "/v1/oauth/token" => json!({"access_token": "sk-ant-oat-fake", "refresh_token": "fake-r",
-                    "expires_in": 3600, "account": {"uuid": "acct-1", "email_address": "a@example.invalid"},
+                "/v1/oauth/token" => json!({"access_token": claude_at, "refresh_token": "fake-r",
+                    "expires_in": 3600, "account": {"uuid": claude_id, "email_address": claude_email},
                     "organization": {"uuid": "org-1", "name": "Org"}}),
-                "/api/oauth/profile" => json!({"account": {"uuid": "acct-1", "email": "a@example.invalid"},
+                "/api/oauth/profile" => json!({"account": {"uuid": claude_id, "email": claude_email},
                     "organization": {"uuid": "org-1", "name": "Org"}}),
                 // xAI: discovery names auth.x.ai endpoints, which the test seam redirects here.
                 "/.well-known/openid-configuration" => json!({
@@ -3561,32 +3577,87 @@ async fn codex_login_completes_through_the_main_listener_callback() {
     fake_server.abort();
 }
 
-/// Claude: a pasted callback URL posted to `/oauth/callback` finishes the login.
+/// Claude: concurrent pasted callbacks belong to their own sessions, and a
+/// subsequent login for the same account reports its existing credential ID.
 #[tokio::test]
 async fn claude_login_completes_from_a_posted_redirect_url() {
     let (fake, _seen, fake_server) = fake_logins().await;
     let f = Fixture::new("claudelogin");
     let (base, _state, server) = login_server(&f, &fake).await;
-    let started = oauth_get(&base, "/oauth/auth-url?provider=claude").await;
-    let state = started["state"].as_str().unwrap().to_owned();
-    let r: Value = wreq::Client::new()
-        .post(format!("{base}/v8/management/oauth/callback"))
-        .json(&json!({"provider": "claude",
-            "redirect_url": format!("http://localhost:54545/callback?code=fake-code&state={state}")}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r, json!({"status": "ok"}), "the callback needs no management key");
-    assert_eq!(final_status(&base, &state, 10).await, json!({"status": "ok"}));
+    let start = || async {
+        oauth_get(&base, "/oauth/auth-url?provider=claude").await["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let callback = |state: String, code: &'static str| {
+        let base = &base;
+        async move {
+            let response: Value = wreq::Client::new()
+                .post(format!("{base}/v8/management/oauth/callback"))
+                .json(&json!({"provider": "claude",
+                    "redirect_url": format!("http://localhost:54545/callback?code={code}&state={state}")}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                response,
+                json!({"status": "ok"}),
+                "the callback needs no management key"
+            );
+            final_status(base, &state, 10).await
+        }
+    };
+    let (state_a, state_b) = tokio::join!(start(), start());
+    assert_ne!(state_a, state_b);
+    let (a, b) = tokio::join!(callback(state_a.clone(), "fake-code"), callback(state_b, "other-code"));
     let creds = f.rt.store().snapshot();
-    let claude = creds
-        .iter()
-        .find(|c| c.provider == "claude")
-        .expect("saved and published");
-    assert_eq!(claude.str("access_token"), Some("sk-ant-oat-fake"));
+    for (result, email) in [(&a, "a@example.invalid"), (&b, "b@example.invalid")] {
+        let credential = creds
+            .iter()
+            .find(|c| c.provider == "claude" && c.str("email") == Some(email))
+            .expect("saved and published");
+        assert_eq!(
+            *result,
+            json!({"status":"ok", "auth_id":credential.id, "saved":true, "adopted":true})
+        );
+    }
+    let legacy = call(
+        &base,
+        wreq::Method::GET,
+        &format!("/v0/management/get-auth-status?state={state_a}"),
+        "",
+    )
+    .await;
+    assert_eq!(legacy.0, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&legacy.1).unwrap(),
+        json!({"status":"ok"})
+    );
+
+    let reused = callback(start().await, "fake-code").await;
+    assert_eq!(reused, a, "the second sign-in reuses the same credential");
+    assert_eq!(
+        f.rt.store()
+            .snapshot()
+            .iter()
+            .filter(|c| c.provider == "claude")
+            .count(),
+        2
+    );
+
+    let auth_dir = f.rt.config().auth_dir.clone();
+    std::fs::rename(&auth_dir, f.dir.join("saved-auths")).unwrap();
+    std::fs::write(&auth_dir, b"not a directory").unwrap();
+    let failed = callback(start().await, "fake-code").await;
+    assert_eq!(
+        failed,
+        json!({"status":"error", "error":"Failed to save authentication tokens"})
+    );
+
     server.abort();
     fake_server.abort();
 }
@@ -6098,11 +6169,12 @@ async fn targeted_relogin_updates_the_accounts_own_file_and_keeps_its_settings()
         assert_eq!(started["status"], "ok", "{provider}: {started}");
         let state = started["state"].as_str().unwrap().to_owned();
         finish_login(&f, &base, provider, &state).await;
-        assert_eq!(
-            final_status(&base, &state, 15).await,
-            json!({"status": "ok"}),
-            "{provider}"
-        );
+        let expected = if *provider == "claude" {
+            json!({"status":"ok", "auth_id":name, "saved":true, "adopted":true})
+        } else {
+            json!({"status":"ok"})
+        };
+        assert_eq!(final_status(&base, &state, 15).await, expected, "{provider}");
         let saved = read_json(&f.dir.join("auth").join(name));
         assert_eq!(saved["access_token"], *token, "{provider}: new tokens");
         for (key, want) in [
