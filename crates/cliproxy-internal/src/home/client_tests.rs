@@ -1163,6 +1163,35 @@ async fn membership_acknowledgements_preserve_takeover_across_probe_failure() {
 }
 
 #[tokio::test]
+async fn a_silent_subscription_times_out_while_the_command_probe_waits() {
+    let home = FakeHome::start(|args| match args[0].as_str() {
+        "get" => fake::bulk("port: 1\n"),
+        "subscribe" => fake::subscribe_ack(),
+        "ping" => Reply::Hang,
+        _ => fake::raw("-ERR unexpected\r\n"),
+    })
+    .await;
+    let client = Client::with_options(
+        home.config(),
+        Duration::from_secs(30),
+        "11111111-2222-3333-4444-555555555555".into(),
+    );
+    short_heartbeat(&client, 7);
+    let shutdown = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.run_config_subscriber_lifetime(&shutdown, |_| Ok(()), || panic!("not ready")),
+    )
+    .await
+    .expect("heartbeat deadline ends the lifetime before the unresponsive command probe");
+    assert!(result.unwrap_err().is_timeout());
+    assert_eq!(home.count("ping"), 1);
+    assert_eq!(client.recovery(), Recovery::TakeoverEligible);
+    assert!(!client.heartbeat_ok());
+    assert!(client.fenced());
+}
+
+#[tokio::test]
 async fn invalid_acks_and_legacy_rejections_end_the_lifetime() {
     let wrong = subscriber_home(
         "*3\r\n$9\r\nsubscribe\r\n$7\r\ncluster\r\n:1\r\n",

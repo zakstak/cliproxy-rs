@@ -459,9 +459,12 @@ impl Client {
 
     /// Go `Close`: permanently ends this lifetime's dispatch and connections.
     pub fn close(&self) {
-        self.0.fenced.store(true, Ordering::SeqCst);
-        self.set_heartbeat(false);
-        let pools = Self::detach(&mut self.state(), true);
+        let pools = {
+            let mut state = self.state();
+            self.0.fenced.store(true, Ordering::SeqCst);
+            self.set_heartbeat(false);
+            Self::detach(&mut state, true)
+        };
         self.0.fence.cancel();
         for pool in pools {
             pool.close();
@@ -598,6 +601,19 @@ impl Client {
         if let Some(pool) = pool {
             pool.close();
         }
+    }
+
+    /// Makes the acknowledged subscription ready after a successful command probe.
+    /// The state lock serializes promotion with fencing and target changes.
+    pub(crate) fn activate_subscription(&self, closed: &CancellationToken) -> Result<()> {
+        let mut state = self.state();
+        if self.fenced() || closed.is_cancelled() {
+            return Err(Error::DispatchFenced);
+        }
+        self.set_recovery(Recovery::Stable);
+        state.reconnect_failures = 0;
+        self.set_heartbeat(true);
+        Ok(())
     }
 
     async fn command_with<A: AsRef<[u8]>>(&self, args: &[A], timeout: Duration) -> Result<Value> {
