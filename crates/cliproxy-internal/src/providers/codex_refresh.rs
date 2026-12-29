@@ -12,6 +12,26 @@ use serde_json::{Map, Value};
 
 use crate::providers::codex_oauth::{self, CodexOAuth, GrantError};
 
+pub(super) const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+pub(super) fn utc_nanos(time: chrono::DateTime<Utc>) -> i128 {
+    i128::from(time.timestamp()) * NANOS_PER_SECOND + i128::from(time.timestamp_subsec_nanos())
+}
+
+/// Proactive refresh time in Unix nanoseconds. A refresh that left the token inside
+/// its lead window waits half the remaining lifetime, at least 30 seconds and at
+/// most until expiry. The saved refresh timestamp makes this survive a restart.
+pub(super) fn expiry_refresh_at(expiry: i128, last_refresh: Option<i128>, lead_seconds: i64) -> i128 {
+    let lead = i128::from(lead_seconds) * NANOS_PER_SECOND;
+    let due = expiry - lead;
+    let Some(last) = last_refresh.filter(|last| (due..expiry).contains(last)) else {
+        return due;
+    };
+    let remaining = expiry - last;
+    let minimum = (30 * NANOS_PER_SECOND).min(lead);
+    last + (remaining / 2).max(minimum).min(remaining)
+}
+
 /// The refresh tokens of one credential that a token endpoint refused for good (a
 /// terminal [`GrantError`]), by partition, as SHA-256 hashes. A refused token is never
 /// sent again: the partition counts as having no refresh credential until its refresh

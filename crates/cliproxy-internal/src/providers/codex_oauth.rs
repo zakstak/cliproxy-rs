@@ -919,21 +919,30 @@ pub(crate) fn parse_time(value: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
-/// `Manager.shouldRefresh` with the Codex lead (96h). Without an expiry, `last_refresh`
-/// older than the lead (or missing) is due.
+/// The outer Codex token refreshes 96h before expiry. A recent refresh inside the
+/// lead window can defer the next one. Without an expiry, `last_refresh` older than
+/// the lead (or missing) is due.
 // ponytail: refresh_interval_seconds overrides and unauthorized/invalid-grant lifecycle
 // gating live in the runtime scheduler (M4-0027).
 pub(crate) fn refresh_due(credential: &Credential, now: DateTime<Utc>) -> bool {
+    use super::codex_refresh::{expiry_refresh_at, utc_nanos};
+
     if refresh_token(credential).is_empty() {
         return false;
     }
-    if let Some(expiry) = expiry(credential) {
-        return expiry - now <= REFRESH_LEAD;
+    if credential
+        .str("access_token")
+        .is_none_or(|token| token.trim().is_empty())
+    {
+        return true;
     }
-    ["last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"]
+    let last = ["last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"]
         .iter()
-        .find_map(|k| credential.metadata.get(*k).and_then(parse_time))
-        .is_none_or(|last| now - last >= REFRESH_LEAD)
+        .find_map(|k| credential.metadata.get(*k).and_then(parse_time));
+    if let Some(expiry) = expiry(credential) {
+        return utc_nanos(now) >= expiry_refresh_at(utc_nanos(expiry), last.map(utc_nanos), REFRESH_LEAD.num_seconds());
+    }
+    last.is_none_or(|last| now - last >= REFRESH_LEAD)
 }
 
 /// The access token is present and not expired.
