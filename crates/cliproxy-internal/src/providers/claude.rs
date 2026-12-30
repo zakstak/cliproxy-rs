@@ -1827,8 +1827,8 @@ impl<'a> Ctx<'a> {
                 .is_some_and(|k| k.rebuild_mid_system_message)
     }
 
-    /// Whether a Responses request keeps its mid-session system items in place as
-    /// `role: system` turns ([`crate::translation::RequestCtx::system_turns`], Go 27762819).
+    /// Whether a translated Responses or Chat request keeps mid-session instructions
+    /// as `role: system` turns ([`crate::translation::RequestCtx::system_turns`]).
     /// Only the cloaked wire sends the turns as they are: an uncloaked request keeps
     /// the caller's own shape, strict cloaking drops caller system text,
     /// `rebuild-mid-system-message` folds the turns into `system`, and a legacy model
@@ -1836,7 +1836,7 @@ impl<'a> Ctx<'a> {
     /// the Messages beta list, so without them a request that adds one keeps everything
     /// top-level.
     fn system_turns(&self, req: &ExecRequest, count: bool) -> bool {
-        if req.source_format != Format::OpenAIResponse
+        if !matches!(req.source_format, Format::OpenAIResponse | Format::OpenAI)
             || self.rebuild_mid_system()
             || cloak::legacy_model(&self.base_model)
         {
@@ -1844,7 +1844,11 @@ impl<'a> Ctx<'a> {
         }
         let confirmed = detect::detect(&req.headers, &utf8(&req.original_body), count, &self.settings).confirmed;
         let (cloak, strict, ..) = self.wire_policy(confirmed);
-        cloak && !strict && ((!count && self.first_party) || !adds_tools_mid_conversation(&utf8(&req.body)))
+        cloak
+            && !strict
+            && (req.source_format == Format::OpenAI
+                || (!count && self.first_party)
+                || !adds_tools_mid_conversation(&utf8(&req.body)))
     }
 
     /// `upstream.claude.tool-search` of this run's config snapshot: Go pins it in the

@@ -359,6 +359,7 @@ pub struct ClaudeMessages {
     role: Vec<u8>,
     content: Vec<Vec<u8>>,
     tool_use: Vec<Vec<u8>>,
+    system_turns: Vec<Vec<Vec<u8>>>,
 }
 
 impl ClaudeMessages {
@@ -399,13 +400,26 @@ impl ClaudeMessages {
             gj::set_str(&mut message, "role", &self.role);
             gj::set_raw(&mut message, "content", gj::join(&parts));
             self.messages.push(message);
+            if self.role == b"user" {
+                for blocks in self.system_turns.drain(..) {
+                    let mut turn = br#"{"role":"system","content":[]}"#.to_vec();
+                    gj::set_raw(&mut turn, "content", gj::join(&blocks));
+                    self.messages.push(turn);
+                }
+            }
         }
         self.role.clear();
     }
 
-    pub fn messages(mut self) -> Vec<Vec<u8>> {
+    /// Claude accepts an inline system turn after a user message. Hold these blocks
+    /// until the current or next user message is emitted.
+    pub fn queue_system(&mut self, blocks: Vec<Vec<u8>>) {
+        self.system_turns.push(blocks);
+    }
+
+    pub fn finish(mut self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         self.flush();
-        self.messages
+        (self.messages, self.system_turns.into_iter().flatten().collect())
     }
 }
 
