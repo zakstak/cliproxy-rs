@@ -1,0 +1,26 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Set up worktree",
+      "command": "cargo fetch --locked && npm ci --prefix ui",
+      "icon": "configure",
+      "runOnWorktreeCreate": true
+    },
+    {
+      "name": "Lint",
+      "command": "cargo fmt --all --check && CARGO_BUILD_JOBS=2 nice -n 19 cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "icon": "lint"
+    },
+    {
+      "name": "Test",
+      "command": "ui/scripts/isolated.sh 'CARGO_BUILD_JOBS=2 nice -n 19 cargo test --offline --workspace --locked'",
+      "icon": "test"
+    },
+    {
+      "name": "Test UI",
+      "command": "ui/scripts/isolated.sh 'cd ui && npm run check && npm test'",
+      "icon": "test"
+    }
+  ]
+}
